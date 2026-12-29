@@ -49,6 +49,8 @@ const treasuryTransferColumns = `
 	COALESCE(submitted_by_principal_id, ''),
 	COALESCE(charge_bearer, ''), COALESCE(fee_policy_id::text, ''), COALESCE(fee_method, ''),
 	max_fee::text, additional_payer_debit::text, max_payer_debit::text,
+	COALESCE(approval_rail_profile_id, ''), COALESCE(approval_rail_profile_digest, ''),
+	COALESCE(dispatch_rail_profile_id, ''), COALESCE(dispatch_rail_profile_digest, ''),
 	created_at, updated_at`
 
 func scanTreasuryTransfer(row pgx.Row, t *domain.TreasuryTransfer) error {
@@ -81,6 +83,7 @@ func scanTreasuryTransferRaw(row pgx.Row, t *domain.TreasuryTransfer, maxFee, pa
 		&t.TransferType, &t.SourceTypeEnablementID, &t.TargetTypeEnablementID,
 		&t.SubmittedByPrincipalID,
 		&t.ChargeBearer, &t.FeePolicyID, &t.FeeMethod, maxFee, payerDebit, maxDebit,
+		&t.ApprovalRailProfileID, &t.ApprovalRailProfileDigest, &t.DispatchRailProfileID, &t.DispatchRailProfileDigest,
 		&t.CreatedAt, &t.UpdatedAt)
 }
 
@@ -332,8 +335,14 @@ func (s *PgStore) ApproveTreasuryTransfer(ctx context.Context, p domain.ApproveT
 	}
 	// TR-15: approving a transfer whose value date has passed would approve
 	// a payment that cannot be sent as approved (the execute step refuses
-	// it too); the maker cancels it and raises a new one.
-	if domain.ValueDatePassed(existing.ValueDate, time.Now()) {
+	// it too); the maker cancels it and raises a new one. TR-15b4c: passed
+	// in every time zone; passed in the paying rail's own is the calendar's
+	// refusal, made before this.
+	at := p.At
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if domain.ValueDatePassedEverywhere(existing.ValueDate, at) {
 		return nil, domain.ErrValueDatePassed
 	}
 
@@ -347,6 +356,10 @@ func (s *PgStore) ApproveTreasuryTransfer(ctx context.Context, p domain.ApproveT
 		// ZS-FIN-CTO-003 Q7: the charge bearer is chosen before approval.
 		if existing.ChargeBearer == "" {
 			return nil, domain.ErrChargeBearerRequired
+		}
+		// ZS-FIN-CTO-003 Q4 (TR-15b4b): approved only against the certified rail calendar the value date was checked on.
+		if !p.Rail.Bound() {
+			return nil, domain.ErrRailCalendarNotBound
 		}
 	}
 
@@ -379,22 +392,24 @@ func (s *PgStore) ApproveTreasuryTransfer(ctx context.Context, p domain.ApproveT
 			UPDATE treasury_transfers SET status=$3, checker_principal_id=$4, source_type_enablement_id=NULLIF($5, '')::uuid,
 			    target_type_enablement_id=NULLIF($6, '')::uuid, fee_policy_id=NULLIF($7, '')::uuid, fee_method=NULLIF($8, ''),
 			    max_fee=NULLIF($9, '')::numeric, additional_payer_debit=COALESCE(NULLIF($10, '')::numeric, 0),
-			    max_payer_debit=NULLIF($11, '')::numeric, updated_at=now()
+			    max_payer_debit=NULLIF($11, '')::numeric, approval_rail_profile_id=$12, approval_rail_profile_digest=$13, updated_at=now()
 			WHERE transfer_id=$1 AND tenant_id=$2 AND status='PENDING_APPROVAL'
 			RETURNING `+treasuryTransferColumns,
 			p.TransferID, p.TenantID, domain.TransferApproved, p.CheckerPrincipalID, srcEnablement, tgtEnablement,
 			feeArg(policy != nil, func() string { return policy.PolicyID }), feeArg(policy != nil, func() string { return policy.FeeMethod }),
 			feeArg(policy != nil, func() string { return string(basis.MaxFee) }), feeArg(policy != nil, func() string { return string(basis.AdditionalPayerDebit) }),
-			feeArg(policy != nil, func() string { return string(basis.MaxPayerDebit) }))
+			feeArg(policy != nil, func() string { return string(basis.MaxPayerDebit) }), p.Rail.ProfileID, p.Rail.ProfileDigest)
 		if err := scanTreasuryTransfer(row, &t); err != nil {
 			return err
 		}
-		// Enqueue treasury_transfer.approved event
+		// Enqueue treasury_transfer.approved event (1.1.0: the rail calendar this approval relied on, TR-15b4b)
 		return s.enqueueTreasuryTransferEvent(ctx, tx, "approved", "treasury_transfer.approved", &t, p.CheckerPrincipalID, map[string]any{
 			"transfer_id":       t.TransferID,
 			"tenant_id":         t.TenantID,
 			"status":            t.Status,
 			"checker_principal": t.CheckerPrincipalID,
+			"rail_calendar":     t.ApprovalRail(),
+			"value_date":        t.ValueDate,
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -553,7 +568,11 @@ func (s *PgStore) RejectTreasuryTransfer(ctx context.Context, p domain.RejectTre
 //
 // TR-16: actorPrincipalID is the principal who executed the transfer; the
 // payment attempt id is in the event's data, not its correlation id.
-func (s *PgStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
+func (s *PgStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string, rail domain.RailCalendarEvidence) (*domain.TreasuryTransfer, error) {
+	// ZS-FIN-CTO-003 Q4 (TR-15b4b): released only against the certified rail calendar in force at release.
+	if !rail.Bound() {
+		return nil, domain.ErrRailCalendarNotBound
+	}
 	var t domain.TreasuryTransfer
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		// ZS-FIN-CTO-003 Q3: the executor is none of the maker, approver or authorizer (rechecked under the row lock).
@@ -566,20 +585,23 @@ func (s *PgStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferI
 			return domain.ErrExecutorNotIndependent
 		}
 		row := tx.QueryRow(ctx, `
-			UPDATE treasury_transfers SET status=$3, payment_attempt_id=$4, submitted_by_principal_id=$5, updated_at=now()
+			UPDATE treasury_transfers SET status=$3, payment_attempt_id=$4, submitted_by_principal_id=$5,
+			    dispatch_rail_profile_id=$6, dispatch_rail_profile_digest=$7, updated_at=now()
 			WHERE transfer_id=$1 AND tenant_id=$2
 				AND ((status='APPROVED' AND NOT is_cross_entity) OR (status='AUTHORIZED' AND is_cross_entity))
 			RETURNING `+treasuryTransferColumns,
-			transferID, tenantID, domain.TransferSubmitted, paymentAttemptID, actorPrincipalID)
+			transferID, tenantID, domain.TransferSubmitted, paymentAttemptID, actorPrincipalID, rail.ProfileID, rail.ProfileDigest)
 		if err := scanTreasuryTransfer(row, &t); err != nil {
 			return err
 		}
-		// Enqueue treasury_transfer.submitted event
+		// Enqueue treasury_transfer.submitted event (1.1.0: the rail calendar in force at release, TR-15b4b)
 		return s.enqueueTreasuryTransferEvent(ctx, tx, "submitted", "treasury_transfer.submitted", &t, actorPrincipalID, map[string]any{
 			"transfer_id":        t.TransferID,
 			"tenant_id":          t.TenantID,
 			"status":             t.Status,
 			"payment_attempt_id": t.PaymentAttemptID,
+			"rail_calendar":      t.DispatchRail(),
+			"value_date":         t.ValueDate,
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -848,11 +870,18 @@ func (s *PgStore) ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveT
 			// attempt. Unless BNK-07 recorded the return, the old payment
 			// may still be live, and the new one waits for BNK-07
 			// (prior_payment_open; ZS-SVC-E-001 §2 invariant 16).
+			//
+			// TR-15b4b: the rail calendars the last approval and release
+			// relied on go with them (migration 000039 requires it); the new
+			// approval and release are checked again. The returned cycle's
+			// pairs stay on its approved / submitted events.
 			row = tx.QueryRow(ctx, `
 				UPDATE treasury_transfers
 				SET status=$3, resolution_note=$4, updated_at=now(),
 				    checker_principal_id='', authorizer_principal_id='',
 				    payment_attempt_id='',
+				    approval_rail_profile_id=NULL, approval_rail_profile_digest=NULL,
+				    dispatch_rail_profile_id=NULL, dispatch_rail_profile_digest=NULL,
 				    settled_at=NULL, settlement_payment_id='', settlement_finality_source='',
 				    payment_generation=payment_generation+1,
 				    prior_payment_open=(return_source <> $5), return_source=''
@@ -998,44 +1027,16 @@ func (s *PgStore) ApplyPaymentFinalityInTx(ctx context.Context, tx pgx.Tx, tenan
 	}
 	switch f.Status {
 	case domain.PaymentSettled:
-		switch t.Status {
-		case domain.TransferRejected, domain.TransferCancelled, domain.TransferReturned:
-			if t.ReturnSource == domain.ReturnSourceBank {
-				// BNK-07 reaches RETURNED/CANCELLED only after SETTLED,
-				// never the reverse: this is the earlier report arriving
-				// late.
-				return "settlement-after-return-ignored", nil
-			}
-			// TR-06: an operator's return, a rejection or a cancellation
-			// is not the bank's word that no money moved.
-			return "", fmt.Errorf("%w: transfer %s is %s, BNK-07 payment %s is SETTLED", domain.ErrReturnedPaymentSettled, t.TransferID, t.Status, f.PaymentID)
-		case domain.TransferCompleted:
-			return "already-completed", nil
-		case domain.TransferDraft, domain.TransferPendingApproval:
-			// Never submitted to BNK-06, or resubmitted after a return
-			// (whose old settlement report this is): not this transfer's
-			// payment as it stands.
-			return "", fmt.Errorf("%w: BNK-07 reports payment %s SETTLED, but the transfer is %s", domain.ErrInvalidTransferTransition, f.PaymentID, t.Status)
-		}
-		if t.SettledAt == nil {
-			row := tx.QueryRow(ctx, `
-				UPDATE treasury_transfers
-				SET settled_at=$3, settlement_payment_id=$4, settlement_finality_source=$5, updated_at=now()
-				WHERE transfer_id=$1 AND tenant_id=$2 AND settled_at IS NULL
-				RETURNING `+treasuryTransferColumns,
-				t.TransferID, tenantID, f.ObservedAt, f.PaymentID, f.FinalitySource)
-			if err := scanTreasuryTransfer(row, &t); err != nil {
-				return "", err
-			}
-		}
-		completed, err := completeIfSettledInTx(ctx, s, tx, &t)
+		ref, err := s.applyPaymentSettledInTx(ctx, tx, tenantID, &t, f)
 		if err != nil {
 			return "", err
 		}
-		if completed {
-			return "completed", nil
+		// TR-05c3: the payment that settled the transfer, settled or confirmed by a statement line (TR-05c2), evidences
+		// the transfer's debit leg with the bank's dates; whatever else the report did.
+		if err := recordDebitLegInTx(ctx, tx, &t, f); err != nil {
+			return "", err
 		}
-		return "settlement-recorded", nil
+		return ref, nil
 
 	case domain.PaymentRejected, domain.PaymentReturned, domain.PaymentCancelled:
 		switch {
@@ -1067,6 +1068,48 @@ func (s *PgStore) ApplyPaymentFinalityInTx(ctx context.Context, tx pgx.Tx, tenan
 		}
 	}
 	return "no-finality", nil
+}
+
+// applyPaymentSettledInTx applies BNK-07's SETTLED report to the transfer (locked by the caller) and says what it did.
+func (s *PgStore) applyPaymentSettledInTx(ctx context.Context, tx pgx.Tx, tenantID string, t *domain.TreasuryTransfer, f domain.PaymentFinality) (string, error) {
+	switch t.Status {
+	case domain.TransferRejected, domain.TransferCancelled, domain.TransferReturned:
+		if t.ReturnSource == domain.ReturnSourceBank {
+			// BNK-07 reaches RETURNED/CANCELLED only after SETTLED,
+			// never the reverse: this is the earlier report arriving
+			// late.
+			return "settlement-after-return-ignored", nil
+		}
+		// TR-06: an operator's return, a rejection or a cancellation
+		// is not the bank's word that no money moved.
+		return "", fmt.Errorf("%w: transfer %s is %s, BNK-07 payment %s is SETTLED", domain.ErrReturnedPaymentSettled, t.TransferID, t.Status, f.PaymentID)
+	case domain.TransferCompleted:
+		return "already-completed", nil
+	case domain.TransferDraft, domain.TransferPendingApproval:
+		// Never submitted to BNK-06, or resubmitted after a return
+		// (whose old settlement report this is): not this transfer's
+		// payment as it stands.
+		return "", fmt.Errorf("%w: BNK-07 reports payment %s SETTLED, but the transfer is %s", domain.ErrInvalidTransferTransition, f.PaymentID, t.Status)
+	}
+	if t.SettledAt == nil {
+		row := tx.QueryRow(ctx, `
+			UPDATE treasury_transfers
+			SET settled_at=$3, settlement_payment_id=$4, settlement_finality_source=$5, updated_at=now()
+			WHERE transfer_id=$1 AND tenant_id=$2 AND settled_at IS NULL
+			RETURNING `+treasuryTransferColumns,
+			t.TransferID, tenantID, f.ObservedAt, f.PaymentID, f.FinalitySource)
+		if err := scanTreasuryTransfer(row, t); err != nil {
+			return "", err
+		}
+	}
+	completed, err := completeIfSettledInTx(ctx, s, tx, t)
+	if err != nil {
+		return "", err
+	}
+	if completed {
+		return "completed", nil
+	}
+	return "settlement-recorded", nil
 }
 
 // applySupersededPaymentInTx handles BNK-07's report about a payment a

@@ -46,10 +46,12 @@ func requestedTransferType(w http.ResponseWriter, raw string, crossEntity bool) 
 	return t, true
 }
 
-// TypeRegisterDispatchPolicy is the release check of a transfer's type (Q1/Q2) followed by the calendar check (Q4).
-// No certified calendar exists yet, so a transfer whose type is in order is still refused with cutoff_unverified.
+// TypeRegisterDispatchPolicy is the release check of a transfer's type (Q1/Q2) and fee policy (Q5) followed by the
+// certified bank and rail calendar (Q4, TR-15b4b). Without a calendar, a transfer whose type is in order is still
+// refused with cutoff_unverified.
 type TypeRegisterDispatchPolicy struct {
 	store TypeRegisterStore
+	rails RailCalendar
 }
 
 // TypeRegisterStore is what the release check reads: the enablements and the fee policy an approval relied on.
@@ -58,37 +60,48 @@ type TypeRegisterStore interface {
 	TransferFeePolicyValid(ctx context.Context, tenantID, policyID string, now time.Time) (bool, error)
 }
 
-// NewTypeRegisterDispatchPolicy builds the policy over the store.
-func NewTypeRegisterDispatchPolicy(store TypeRegisterStore) *TypeRegisterDispatchPolicy {
-	return &TypeRegisterDispatchPolicy{store: store}
+// NewTypeRegisterDispatchPolicy builds the policy over the store and banking-connector-svc's rail calendar (nil: no
+// calendar, nothing is released).
+func NewTypeRegisterDispatchPolicy(store TypeRegisterStore, rails RailCalendar) *TypeRegisterDispatchPolicy {
+	return &TypeRegisterDispatchPolicy{store: store, rails: rails}
 }
 
-func (p *TypeRegisterDispatchPolicy) CheckDispatch(ctx context.Context, t *domain.TreasuryTransfer, now time.Time) error {
+func (p *TypeRegisterDispatchPolicy) CheckDispatch(ctx context.Context, t *domain.TreasuryTransfer, source *domain.BankAccount, correlationID string, now time.Time) (domain.RailCalendarEvidence, error) {
+	none := domain.RailCalendarEvidence{}
 	if err := domain.ValidateTransferTypeForAccounts(t.TransferType, t.IsCrossEntity); err != nil {
-		return err
+		return none, err
 	}
 	if t.SourceTypeEnablementID == "" || (t.TransferType == domain.TransferTypeIntercompanyFund && t.TargetTypeEnablementID == "") {
-		return fmt.Errorf("%w: the transfer's approval recorded no enablement", domain.ErrTypeEnablementNotActive)
+		return none, fmt.Errorf("%w: the transfer's approval recorded no enablement", domain.ErrTypeEnablementNotActive)
 	}
 	active, err := p.store.TransferTypeEnablementsActive(ctx, t.TenantID, t.SourceTypeEnablementID, t.TargetTypeEnablementID)
 	if err != nil {
-		return err
+		return none, err
 	}
 	if !active {
-		return fmt.Errorf("%w: an enablement this transfer was approved under has been revoked or replaced; it needs a new approval", domain.ErrTypeEnablementNotActive)
+		return none, fmt.Errorf("%w: an enablement this transfer was approved under has been revoked or replaced; it needs a new approval", domain.ErrTypeEnablementNotActive)
 	}
 	// ZS-FIN-CTO-003 Q5: the fee policy the approval bound is resolved again at release.
 	if t.FeePolicyID == "" {
-		return fmt.Errorf("%w: the transfer's approval recorded no fee policy", domain.ErrFeePolicyNotActive)
+		return none, fmt.Errorf("%w: the transfer's approval recorded no fee policy", domain.ErrFeePolicyNotActive)
 	}
 	valid, err := p.store.TransferFeePolicyValid(ctx, t.TenantID, t.FeePolicyID, now)
 	if err != nil {
-		return err
+		return none, err
 	}
 	if !valid {
-		return fmt.Errorf("%w: it was revoked or has expired; the transfer needs a new approval", domain.ErrFeePolicyNotActive)
+		return none, fmt.Errorf("%w: it was revoked or has expired; the transfer needs a new approval", domain.ErrFeePolicyNotActive)
 	}
-	return domain.ErrDispatchCutoffUnverified
+	// ZS-FIN-CTO-003 Q4 (TR-15b4b): checked at approval and again now. The approval must have relied on a certified
+	// calendar; the release is decided by the calendar in force now (a superseding profile included): due today in the
+	// rail's time zone, before its cut-off, value date guaranteed.
+	if p.rails == nil {
+		return none, domain.ErrDispatchCutoffUnverified
+	}
+	if !t.ApprovalRail().Bound() {
+		return none, domain.ErrRailCalendarNotBound
+	}
+	return checkRailCalendar(ctx, p.rails, t, source, correlationID, true, now)
 }
 
 func (h *Handler) writeTypeEnablementErr(w http.ResponseWriter, err error) {

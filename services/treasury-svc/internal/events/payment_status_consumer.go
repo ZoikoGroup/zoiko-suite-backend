@@ -73,6 +73,12 @@ type paymentExecutionState struct {
 	FinalitySource  string    `json:"FinalitySource"`
 	HasOpenConflict bool      `json:"HasOpenConflict"`
 	UpdatedAt       time.Time `json:"UpdatedAt"`
+
+	// TR-05c3: the statement line's settlement evidence (payment-status-svc TR-05c2, schema 1.1.0); absent unless a
+	// statement line settled or confirmed the payment. The value date is the bank's, absent when it gave none.
+	SettlementBookingDate       *string `json:"SettlementBookingDate"`
+	SettlementValueDate         *string `json:"SettlementValueDate"`
+	SettlementEvidenceReference *string `json:"SettlementEvidenceReference"`
 }
 
 type PaymentStatusConsumer struct {
@@ -231,12 +237,15 @@ func (c *PaymentStatusConsumer) apply(ctx context.Context, tx pgx.Tx, msg inbox.
 	ref, err := c.writer.ApplyPaymentFinalityInTx(ctx, tx, envelopeTenant, domain.PaymentFinality{
 		TransferID: transferID, Generation: generation, PaymentID: st.PaymentID, Status: st.Status, HasOpenConflict: st.HasOpenConflict,
 		FinalitySource: st.FinalitySource, ObservedAt: st.UpdatedAt, SourceEventID: msg.EventID, SourcePayloadHash: msg.PayloadHash,
+		SettlementBookingDate: st.SettlementBookingDate, SettlementValueDate: st.SettlementValueDate,
+		SettlementEvidenceReference: st.SettlementEvidenceReference,
 	})
 	switch {
 	case errors.Is(err, domain.ErrTransferNotFound),
 		errors.Is(err, domain.ErrSettledTransferReversed),
 		errors.Is(err, domain.ErrReturnedPaymentSettled),
-		errors.Is(err, domain.ErrInvalidTransferTransition):
+		errors.Is(err, domain.ErrInvalidTransferTransition),
+		errors.Is(err, domain.ErrLegEvidenceConflict):
 		return "", inbox.Poison(fmt.Errorf("transfer %s: %w", transferID, err))
 	case err != nil:
 		return "", err

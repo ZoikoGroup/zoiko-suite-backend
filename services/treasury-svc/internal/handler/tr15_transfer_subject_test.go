@@ -32,7 +32,7 @@ func tr15Body(overrides map[string]any) map[string]any {
 }
 
 func TestTR15_CreateRequiresAValidValueDateAndPurpose(t *testing.T) {
-	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+	passed := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly) // TR-15b4c: past in every time zone
 	for name, c := range map[string]struct {
 		overrides map[string]any
 		code      string
@@ -40,7 +40,7 @@ func TestTR15_CreateRequiresAValidValueDateAndPurpose(t *testing.T) {
 		"no value date":        {map[string]any{"value_date": nil}, "invalid_value_date"},
 		"malformed value date": {map[string]any{"value_date": "31/12/2099"}, "invalid_value_date"},
 		"impossible date":      {map[string]any{"value_date": "2099-02-30"}, "invalid_value_date"},
-		"passed value date":    {map[string]any{"value_date": yesterday}, "value_date_passed"},
+		"passed value date":    {map[string]any{"value_date": passed}, "value_date_passed"},
 		"no purpose":           {map[string]any{"purpose": nil}, "purpose_required"},
 		"blank purpose":        {map[string]any{"purpose": "   "}, "purpose_required"},
 		"over-long purpose":    {map[string]any{"purpose": strings.Repeat("x", 501)}, "purpose_required"},
@@ -185,7 +185,7 @@ func TestTR15_ExecuteWithoutAValueDateSendsToday(t *testing.T) {
 
 func TestTR15_ExecuteRefusesAPassedValueDate(t *testing.T) {
 	s := newMockStore()
-	tr15Approved(s, time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly), "fund payroll")
+	tr15Approved(s, time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly), "fund payroll") // past in every time zone (TR-15b4c)
 	clients := &capturingTransferClients{}
 	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), `"value_date_passed"`) {

@@ -89,6 +89,8 @@ var reciprocalStatusOrder = []string{
 	MatchStatusDisputed,
 	MatchStatusResolved,
 	MatchStatusClosed,
+	// TR-05d2: principal of corrections not yet booked on both sides.
+	ReciprocalStatusCorrectionIncomplete,
 }
 
 // BuildReciprocalBalances assembles the endpoint's answer from the grouped

@@ -63,7 +63,7 @@ func (x *tr05) submitted(crossEntity bool) *domain.TreasuryTransfer {
 			x.t.Fatal(err)
 		}
 	}
-	tr, err = testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-"+tr.TransferID, "executor-1")
+	tr, err = testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-"+tr.TransferID, "executor-1", storeTestRail)
 	if err != nil {
 		x.t.Fatal(err)
 	}
@@ -308,7 +308,7 @@ func TestTR05_SettlementReportedBeforeSubmissionIsRecorded(t *testing.T) {
 	if got := x.get(tr.TransferID); got.Status != domain.TransferApproved || got.SettledAt == nil {
 		t.Fatalf("settled before recorded as submitted: status %s settled_at %v", got.Status, got.SettledAt)
 	}
-	if _, err := testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-1", "executor-1"); err != nil {
+	if _, err := testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-1", "executor-1", storeTestRail); err != nil {
 		t.Fatal(err)
 	}
 	done, err := testStore.CompleteSettledTransfer(x.ctx, x.tenantID, tr.TransferID)

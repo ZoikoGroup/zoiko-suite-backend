@@ -16,6 +16,10 @@ below now carries the recommendation and its build status. The "Decision" lines 
 sign, and no relaxed threshold, new source or payment route is authorised before then. The directive also says to keep
 the current fail-closed guard and that "submission to BNK-06" is not execution or settlement (TR-05).
 
+**Update 2026-12-29:** T15 (FX exposure policy, TR-17b: functional currency, coverage, intercompany and loans,
+forecasts, classification, forward rates, buckets, netting) added at the end; deciders Treasury and the Controller,
+with the owners each item names.
+
 | # | CTO recommendation (summary) | Ratification pending | Built now |
 |---|---|---|---|
 | T1 | Per-account, per-source-class policy with a hard age cap; 24 h stays only as an interim restrictive guard | Treasury, CFO, SRE | 24 h guard; equality at expiry blocks; age measured when the check runs |
@@ -532,3 +536,261 @@ Decision: answered by CTO directive ZS-FIN-CTO-002 T14 (2026-12-19): three disti
 and authorizer, with permissions in both entities, enforced by the service and a database invariant; no threshold
 exception; the receiving-entity or Group Controller requirement comes later under an approved role model. Built as
 TR-16c (treasury B38, migration 000028).
+
+## T15: FX exposure policy (TR-17b, added 2026-12-29)
+
+BNK-10's required inputs are "foreign-currency bank balances; AR/AP/open financial items; intercompany/loan positions
+where integrated; approved forecast cash flows; reporting currency; horizon". Its server-resolved context is "functional
+currency; monetary/non-monetary classification where relevant; approved spot/forward/reference rates; entity/group
+scope; maturity buckets; forecast confidence; netting policy". Its failure line: "Missing/stale material source or rate
+reduces confidence/blocks publication per policy; no silent netting across entities/currencies without approved basis".
+ZS-SVC-E-001 §16 puts "FX rate sources/maturity buckets/netting policy" under "Treasury/Controller approval; REF/ACC/FIN
+source contracts and reproducibility tests". ZS-FIN-CTO-002 T13b: "FX exposure and posting rules need separate
+approval". ZS-FIN-CTO-003: "functional currency and FX treatment require separate policy", and "FX positions show
+source/age and explicit nonpublishable partial state". None of this changes what BNK-10 is: an analytical view that
+"cannot autonomously create a payment, trade or hedge", with FX execution disabled (ZS-FIN-CTO-003).
+
+**Specifications checked for each item** (`docs/original_doc/`): ZS-SVC-E-001 Banking (BNK-10, §16); ZS-ACC-KERNEL-001
+(§4.1 books, §23 FX, §24 revaluation, §25 intercompany); Accounting Record-to-Report (ACC-10 revaluation, ACC-11
+intercompany); Organization, Legal Entity and Reference Data (REF-01, REF-02, REF-03, controlled decisions); Canonical
+Data Model (LegalEntity, AccountingBook); Planning, Forecasting and Performance (§1.1, FIN-02); Service Requirements Input
+Contract Catalogue (BNK-10); directives ZS-TR-CTO-001, ZS-FIN-CTO-002 and ZS-FIN-CTO-003. The code of the services named
+was read too (tenant-entity-registry-svc, general-ledger-svc, intercompany-accounting-svc, forecasting-svc). Where a
+specification, or a service that already implements it, answers an item, the item says so and asks nothing; only what
+they leave open is put to the owners.
+
+**Built today (TR-17, treasury B29 and A37).** A snapshot covers one legal entity and one exposure currency. It counts
+the latest balance of each ACTIVE account of the entity in that currency (bucket `CURRENT`), open AR invoices (ISSUED,
+SENT, OVERDUE) and open AP invoices (VALIDATED, APPROVED, PAYMENT_REQUESTED) in that currency, bucketed by due date.
+Open obligations are listed with amount 0, because obligations-svc has no amount field. Everything is translated at
+REF-03's approved SPOT rate into a currency the caller sends as `functional_currency`. Each snapshot records a source
+population hash, the item count and the balances it counted. A stale balance or a stale rate stops publication.
+Intercompany positions, loans and forecasts are not counted, and the snapshot does not say they are missing. There is
+no monetary/non-monetary classification and no forward rate, and the buckets are fixed in code.
+
+**Example.** Entity A reports in USD. It holds 400,000 EUR, is owed 250,000 EUR by customers in 45 days, owes its German
+sister company 1,000,000 EUR under an intercompany loan due in nine months, and has an approved forecast of 300,000 EUR
+of customer receipts next quarter. Today its EUR exposure snapshot says long 650,000 EUR (balance plus receivables).
+Counting the loan, A is short 350,000 EUR; with the forecast, short 50,000 EUR. The snapshot does not say what it left
+out, and it can be published. A caller who sends `functional_currency=GBP` gets the figures translated into GBP as if A
+reported in GBP. A receivable 200 days overdue is shown as due within 30 days.
+
+| # | Item | What the specifications already settle | Still open | Decider |
+|---|---|---|---|---|
+| T15a | Functional currency | All of it: server-resolved from the entity; the caller's currency is the reporting currency | nothing (one optional confirmation) | none; Controller to confirm |
+| T15b | Coverage and publication | A partial FX position is shown with source and age and is not publishable | which source classes are material | Treasury, Controller |
+| T15c | Intercompany and loan positions | Counted only "where integrated"; no spec gives them a due date; no spec defines a loan register | scope at launch, the source (general-ledger-svc foreign positions or a new intercompany query), undated positions, how a loan account is recognised | Treasury, Controller, Accounting (general-ledger-svc owner) |
+| T15d | Approved forecast cash flows | Every forecast carries a currency basis; planning FX never stands in for accounting rates | how a forecast is read as cash flows; counting twice; the version used | Treasury, CFO, forecasting-svc owner |
+| T15e | Monetary/non-monetary classification | All of it: the accounting classification ACC-10 uses, already built in general-ledger-svc | nothing (one optional confirmation) | none; Controller to confirm |
+| T15f | Forward rates | A new rate type is a controlled REF-03 decision by Finance/Controller and Treasury | whether to add one, and the tenor rule | Finance/Controller, Treasury |
+| T15g | Maturity buckets | A Treasury/Controller policy (§16); nothing fixes the set | the set, overdue items, day counting | Treasury, Controller |
+| T15h | Cross-entity netting | No netting without an approved basis | nothing until a group view is wanted | Treasury, Controller (ratify) |
+
+Built without waiting, because the specifications already decide them or they state facts only: the functional currency
+(T15a), the coverage list (T15b), the classification basis of each counted class (T15e) and the "translated at spot"
+label (T15f). Everything else waits for its decision.
+
+**Built 2026-12-29** (tracker TR-17b1, treasury SPEC_DEVIATIONS B56): the functional currency from REF-01 with the
+caller's currency as `reporting_currency`, the coverage list (facts only; publication unchanged until T15b), each counted
+class's ACC-10 classification basis, and the rate basis with "not a forward valuation". Obligations, which carry no
+amount or currency, were taken out of the FX population.
+
+### T15a. Functional currency: settled by the specifications
+
+**What the specifications say.** BNK-10 lists functional currency as server-resolved context and reporting currency as a
+required business input; the Service Requirements catalogue also has reporting currency as the business input ("...;
+reporting currency; horizon"). The Canonical Data Model gives the legal entity
+`functional_currency_code`, "Default functional currency; book may define reporting currency separately", and gives
+each accounting book its own functional currency; ZS-ACC-KERNEL-001 §4 defines a book's as "Currency of the primary
+economic environment for this book/entity context".
+
+**What the code does.** tenant-entity-registry-svc stores the entity default as `legal_entities.default_currency_code`;
+its book-basis check compares each book's functional currency against that default and allows a parallel book to
+differ. Treasury ignores it and takes the caller's `functional_currency`, which is in fact the reporting currency BNK-10
+asks the caller for: the currency to translate into, not the one that decides what is foreign.
+
+**What will be built (no decision needed).** Treasury resolves the entity's functional currency from the registry; an
+exposure currency equal to it is not an FX exposure and is refused. The caller's currency becomes the reporting
+currency, and the snapshot records both. This is a deviation from BNK-10 being closed, not a policy choice.
+
+**Confirmation asked of the Controller (optional).** When a parallel book's functional currency differs from the entity
+default, the treasury view follows the entity default, as the Canonical Data Model makes it. Answer only if that is
+wrong.
+
+Confirmed: ____________  By: ____________  Date: ______
+
+### T15b. Coverage, and what may be published
+
+**What the specifications say.** BNK-10: a missing material source "reduces confidence/blocks publication per policy".
+ZS-FIN-CTO-003: "FX positions show source/age and explicit nonpublishable partial state"; for the multi-currency cash
+position (TR-08) it said an incomplete position "cannot be published as full", through "API, exports, jobs or UI". So a
+partial snapshot is shown, with what it covers, and is not published.
+
+**Still open.** No specification says which sources are material, that is, whose absence makes a snapshot partial.
+BNK-10 itself makes intercompany and loan positions conditional ("where integrated"), but lists approved forecast cash
+flows as a required input and has separate "recognized/forecast components".
+
+**Options.**
+- (a) Material: bank balances, receivables and payables (the recognized component). A snapshot with all three counted
+  is publishable as recognized exposure, with the forecast component shown as not integrated.
+- (b) Material: the recognized classes and forecasts. No snapshot is publishable until forecasts are integrated (T15d).
+- (c) Material: every class BNK-10 names. Nothing is publishable until intercompany, loans and forecasts all exist.
+
+**Recommendation.** (a). It matches BNK-10's split into recognized and forecast components, keeps the recognized view
+usable, and never lets it pass as including forecasts. Every snapshot lists each source class (BANK_BALANCE, RECEIVABLE,
+PAYABLE, OBLIGATION, INTERCOMPANY, LOAN, FORECAST) as COUNTED or NOT_INTEGRATED; an integrated source that cannot be read
+still refuses the calculation (503), as today.
+
+**Until decided.** Publication as built. The coverage list is built now (it states facts); refusing publication of a
+partial snapshot waits for the list of material classes.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T15c. Intercompany and loan positions
+
+**What the specifications say.** BNK-10 counts them only "where integrated". ACC-11 (intercompany accounting) offers
+pairs, matching, reciprocal balances and unmatched items, and ZS-ACC-KERNEL-001 §25 a "Settlement reference" that "tracks
+actual settlement independently from elimination"; neither gives a position a due date. No specification defines a loan
+or debt register.
+
+**Found: two possible sources, neither with due dates.**
+- general-ledger-svc `GET /v1/foreign-positions?book_id=&as_of=` (ACC-10 work, permission `GL_REVALUATION_READ`): the
+  open foreign-currency positions of a book on monetary accounts, per account, counterparty and currency, with the
+  carrying amount and the ledger watermark that makes the read reproducible. It already includes INTERCOMPANY control
+  accounts, and any account the chart flags monetary, which is where a loan account would sit. It is posted accounting
+  state, per book.
+- intercompany-accounting-svc `GET /v1/intercompany/reciprocal-balances?entity_a=&entity_b=&period=`: totals for a named
+  pair and period; no per-entity query.
+
+No service holds a loan register, and DEBT_REPAYMENT transfers stay disabled (ZS-FIN-CTO-003 Q1).
+
+**Questions.**
+1. Are intercompany positions in scope at launch?
+2. Source: general-ledger-svc foreign positions on INTERCOMPANY control accounts (exists today; posted entries only), or
+   a new per-entity query from intercompany-accounting-svc (operational state; to be built by its owner)?
+3. With no due date anywhere, does such a position go in `CURRENT` (which today means cash held now) or a separate
+   UNDATED bucket?
+4. Loans: read from general-ledger-svc monetary accounts once Accounting names how a loan account is recognised (a
+   chart mapping key), or wait for a loan register with an owner?
+
+**Recommendation.** In scope, from general-ledger-svc foreign positions: it exists, it is the posted accounting truth,
+it uses the same monetary classification as revaluation (T15e), and its watermark keeps a snapshot reproducible. Read
+the entity's ACTIVE statutory book whose functional currency is the entity default (T15a), and take only INTERCOMPANY
+accounts (and loan accounts, once named) from it; receivables, payables and bank balances keep their own sources, so
+nothing is counted twice. Undated positions go in UNDATED, never `CURRENT`. Loans stay NOT_INTEGRATED until Accounting
+names the mapping key.
+
+**Until decided.** Not counted; shown as NOT_INTEGRATED in the coverage list.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T15d. Approved forecast cash flows
+
+**What the specifications say.** Planning and Forecasting §1.1: "Every plan/forecast/scenario result SHALL carry
+tenant/entity scope, period/horizon, currency basis, source version(s), model/assumption versions and creation
+timestamp", approved and published versions are immutable, and "Planning FX assumptions SHALL remain separate from
+accounting FX rates". FIN-02 owns `Forecast, ForecastVersion, ForecastLine` (among others), built from actuals, driver
+assumptions and dimensions. No specification defines a cash-flow forecast: which lines are receipts and payments, and in
+which currency they move.
+
+**Found.** forecasting-svc's CASH_FLOW forecasts have the approval lifecycle (frozen once approved), but each projection
+is one statistical amount per period, a floating-point number with no currency, no direction and no link to the items
+behind it. The missing currency basis is a gap against FIN §1.1 for forecasting-svc's owner, not a treasury decision.
+
+**Questions.**
+1. Are forecasts in scope at launch?
+2. How is a forecast read as cash flows: which lines, which direction, which currency (beyond the currency basis FIN
+   §1.1 already requires)?
+3. Counting twice: a forecast of receipts may include invoices already counted as receivables. Does a forecast cover
+   only flows not yet recognized, or does treasury subtract recognized items, and by what rule?
+4. Which version: the entity's latest PUBLISHED forecast, pinned by id and version in the snapshot?
+
+**Recommendation.** Not in scope at launch (FORECAST NOT_INTEGRATED, which T15b option (a) allows). When the contract in
+question 2 exists, forecasts form a separate forecast component (BNK-10), never added into the recognized figure,
+translated at REF-03 rates (planning FX is not an accounting rate, FIN §1.1) and pinned by version. The forecast owner and
+Treasury decide question 3 before anything is built.
+
+**Until decided.** Not counted.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T15e. Monetary and non-monetary items: settled by the specifications
+
+**What the specifications say.** The Service Requirements catalogue lists "monetary classification" as a server-resolved
+BNK-10 input. ACC-10 (revaluation) takes the same "monetary classification" as server-resolved context, and "ambiguous
+monetary classification blocks affected run"; ZS-ACC-KERNEL-001 §24 identifies open monetary items "using deterministic
+classification". So it is an accounting classification that treasury consumes, not one treasury invents.
+
+**What the code does.** general-ledger-svc already implements it for revaluation (migration 000021): an account is
+monetary when the chart flags it (`chart_of_accounts.monetary`) or when its control type is AR, AP, BANK, CLEARING,
+PAYROLL or INTERCOMPANY. Treasury classifies nothing.
+
+**What will be built (no decision needed).** Treasury follows the same rule: bank balances, receivables and payables are
+the BANK, AR and AP control types, so monetary; each counted class records that basis on the snapshot. A class with no
+basis in that rule (for example a future advance or prepayment) is not counted and is listed.
+
+**Confirmation asked of the Controller (optional).** The general-ledger-svc rule (flag, or one of those six control types)
+is the classification for treasury exposure as well as for revaluation. Answer only if treasury should differ.
+
+Confirmed: ____________  By: ____________  Date: ______
+
+### T15f. Rates for future buckets
+
+**What the specifications say.** REF-03: "Rate type is mandatory: spot, average, closing, tax, contractual or other
+governed type cannot be conflated"; REF-03 does not own any "hedge/trading decision". The reference-data spec lists "FX
+source hierarchy, approved rate types, market cutoffs and manual exception authority" as a controlled decision for
+"Finance/Controller + Treasury". BNK-10 allows "approved spot/forward/reference rates" but requires none in particular.
+
+**Found.** Every bucket, from `CURRENT` to 365D+, is translated at today's REF-03 SPOT rate. REF-03 as built has SPOT,
+AVERAGE, CLOSING, TAX, CONTRACTUAL and OTHER_GOVERNED, and refuses FORWARD (tenant-entity-registry-svc migration 000022).
+
+**Options.**
+- (a) SPOT for every bucket, labelled on the snapshot "translated at spot; not a forward valuation".
+- (b) Approve FORWARD as a governed REF-03 rate type, with tenor and a named source, and a rule for maturities between
+  quoted tenors (nearest tenor, or linear interpolation).
+
+**Recommendation.** (a) at launch. (b) only with a named source and the tenor rule approved, as the reference-data spec
+requires.
+
+**Until decided.** SPOT, as built. The label is built now.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T15g. Maturity buckets
+
+**What the specifications say.** ZS-SVC-E-001 §16: maturity buckets need "Treasury/Controller approval". BNK-10 requires
+"currency/entity/maturity buckets" and "maturity/forecast assumptions" in the evidence. Nothing fixes the set.
+
+**Found.** Fixed in code: `CURRENT` (bank balances only), 0-30D, 31-90D, 91-180D, 181-365D, 365D+. Days are counted
+from the moment of the request in whole 24-hour periods, so an item moves bucket at an arbitrary hour, and an overdue
+item (negative days) lands in 0-30D.
+
+**Questions.**
+1. Which set, and who may change it?
+2. Do overdue items get their own OVERDUE bucket?
+3. Are days counted as calendar dates between the snapshot's as-of date and the due date, in UTC or the entity's local
+   date?
+
+**Recommendation.** A versioned bucket policy in treasury-svc, proposed and approved by different people (as the
+transfer-type register is), bound into each snapshot and shown in its lineage. Default: the current set plus OVERDUE.
+Days as calendar dates in UTC between the as-of date and the due date, unless Treasury wants the entity's local date.
+
+**Until decided.** The fixed set, as built; overdue items stay in 0-30D.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T15h. Cross-entity netting and group scope
+
+**What the specifications say.** BNK-10: "no silent netting across entities/currencies without approved basis", and its
+negative path "Cross-entity exposure netted without policy". ZS-SVC-E-001 §16: netting policy needs "Treasury/Controller
+approval". ZS-TR-CTO-001: "No cross-currency or cross-entity netting for authorization unless a separately approved
+cash-pooling contract" exists.
+
+**Found.** A snapshot covers one legal entity; a database CHECK keeps `netting_scope` at `SINGLE_ENTITY:<entity>`
+(treasury B29, migration 000024).
+
+**Nothing to decide now.** Single-entity snapshots are what the specifications allow without an approved basis. A group
+view, when wanted, needs a netting basis from Treasury and the Controller: a currency foreign to one entity can be
+another's functional currency, and intercompany positions (T15c) cancel out in a group view.
+
+Ratified: ____________  By: ____________  Date: ______

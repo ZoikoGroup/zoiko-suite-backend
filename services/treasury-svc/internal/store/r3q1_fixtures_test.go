@@ -64,9 +64,17 @@ func seedFeePolicy(ctx context.Context, tenantID, sourceAccountID, currency, bea
 	return err
 }
 
+// storeTestRail is the certified rail calendar profile approvals and releases in these tests relied on (TR-15b4b): the
+// handler asks banking-connector-svc for it; the store records what it is given.
+var storeTestRail = domain.RailCalendarEvidence{ProfileID: "rail-profile-test", ProfileDigest: "v1:sha256:test"}
+
 // approveTyped approves a transfer as ApproveTreasuryTransfer does, after seeding the enablements its type needs for
-// its paying (and, for INTERCOMPANY_FUNDING, receiving) entity. A transfer with no type is approved as it is (refused).
+// its paying (and, for INTERCOMPANY_FUNDING, receiving) entity, under storeTestRail unless the test names another. A
+// transfer with no type is approved as it is (refused).
 func approveTyped(ctx context.Context, p domain.ApproveTreasuryTransferParams) (*domain.TreasuryTransfer, error) {
+	if !p.Rail.Bound() {
+		p.Rail = storeTestRail
+	}
 	if t, err := testStore.GetTreasuryTransfer(ctx, p.TenantID, p.TransferID); err == nil && t.TransferType != "" {
 		for _, acct := range []string{t.SourceBankAccountID, t.TargetBankAccountID} {
 			var entity string

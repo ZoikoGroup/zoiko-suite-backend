@@ -342,6 +342,8 @@ type AmendFutureScheduleRequest struct {
 	TotalAmount float64 `json:"total_amount"`
 	PeriodCount int     `json:"period_count"`
 	Reason      string  `json:"reason"`
+	// ChangeClass is required (ESTIMATE_CHANGE) to amend a schedule that has recognized periods (PC-06a).
+	ChangeClass string `json:"change_class,omitempty"`
 }
 
 // RecognitionInstance is ACC-07's permanent evidence that one period of an
@@ -455,6 +457,7 @@ type ModifyFutureScheduleRequest struct {
 	TotalAmount float64 `json:"total_amount"`
 	PeriodCount int     `json:"period_count"`
 	Reason      string  `json:"reason"`
+	ChangeClass string  `json:"change_class,omitempty"`
 }
 
 // Schedule kinds and amendment states (migration 000035, tracker PC-06).
@@ -490,6 +493,14 @@ type ScheduleAmendment struct {
 	DecidedAt                *time.Time `json:"decided_at,omitempty"`
 	DecisionReason           *string    `json:"decision_reason,omitempty"`
 	ResultingScheduleVersion *int       `json:"resulting_schedule_version,omitempty"`
+
+	// ChangeClass says why the terms change (ChangeClass*); after recognition began only ESTIMATE_CHANGE is re-spread (PC-06a).
+	ChangeClass string `json:"change_class"`
+	// RecognizedAmount, RecognizedPeriods and EligiblePeriods are written once, when the amendment is approved: what was
+	// already recognized (preserved as posted) and the periods that carry the rest. Empty when nothing was recognized.
+	RecognizedAmount  float64  `json:"recognized_amount"`
+	RecognizedPeriods []string `json:"recognized_periods"`
+	EligiblePeriods   []string `json:"eligible_periods"`
 }
 
 // DecideScheduleAmendmentRequest carries the approver's note (optional on approve) or the rejection reason (required).
@@ -1117,6 +1128,24 @@ type CloseReliance struct {
 	// RemovedSubledgerControls are the checklist controls whose removal this close relies on: removed, and not required
 	// again since (tracker PC-02b). Absent from manifests signed before it.
 	RemovedSubledgerControls []RelianceRemovedControl `json:"removed_subledger_controls,omitempty"`
+
+	// GateModes (tracker PC-05b) is the mode each gate had for this close and what decided it (a close_gate_modes version,
+	// default_deny, or the deployment setting). ObservedIssues are the findings of a gate in OBSERVE mode: recorded, not
+	// blocking. Absent from manifests signed before PC-05b.
+	GateModes      []RelianceGateMode `json:"gate_modes,omitempty"`
+	ObservedIssues []string           `json:"observed_issues,omitempty"`
+
+	// TreasuryCloseBlockersThrough (tracker TR-05c4) is the day through which treasury-svc was asked for the transfers
+	// that block the close (TREASURY_TRANSFER gate not OFF); its answer is in the issues or observed_issues. Absent from
+	// manifests signed before TR-05c4 and when the gate is OFF.
+	TreasuryCloseBlockersThrough *string `json:"treasury_close_blockers_through,omitempty"`
+}
+
+// RelianceGateMode is one gate's mode in a close's reliance (tracker PC-05b).
+type RelianceGateMode struct {
+	Gate   string `json:"gate"`
+	Mode   string `json:"mode"`
+	Source string `json:"source"`
 }
 
 // RelianceControlRun is the run that satisfied one required control.
@@ -1316,6 +1345,10 @@ var (
 	// ErrControlPopulationNotAsserted (tracker PC-05 D3): a totals-only run is a diagnostic; it cannot be certified.
 	ErrControlPopulationNotAsserted = errorString("this control run compared live totals with no asserted population (POPULATION_NOT_ASSERTED); it is a diagnostic and cannot be certified")
 
+	// ErrControlExceptionNotCertifiable (ZS-FIN-CTO-003 Q15, tracker PC-04a): from the approved cut-over an EXCEPTION
+	// run is reperformed from its frozen evidence, never certified on its explanation.
+	ErrControlExceptionNotCertifiable = errorString("an EXCEPTION control run is not certified: reperform it from its frozen evidence and certify the reperformance")
+
 	// ErrControlEngineOwnsLifecycle (tracker PC-05a, ZS-FIN-CTO-002 D2): an AP/AR run mirrors the ZS-CONTROL engine, which
 	// alone handles its exceptions, reperformance and certification.
 	ErrControlEngineOwnsLifecycle = errorString("this control run mirrors a financial-control-svc engine run; certify, reject or reperform it in the engine")
@@ -1361,11 +1394,6 @@ var (
 	// sealed close.
 	ErrRecognitionPeriodLocked = errorString("cannot post an accrual recognition into a LOCKED fiscal period")
 
-	// ErrScheduleHasRecognizedPeriods refuses to amend (or approve an amendment of) a schedule that has recognized periods.
-	// How the remaining periods are re-spread after recognition is an Accounting decision not taken yet (tracker PC-06a);
-	// ACC-07 negative path 2, "Accrual changed after some periods recognized", allows "Block/deny". Cancel or terminate it.
-	ErrScheduleHasRecognizedPeriods = errorString("the schedule has recognized periods: re-spreading them after a change needs an accounting policy that is not decided (tracker PC-06a); cancel or terminate the schedule instead")
-
 	// ErrScheduleAmendmentPending: a schedule has at most one amendment awaiting a decision, and is not recognized while it
 	// waits (the amount would be computed from terms that are about to change).
 	ErrScheduleAmendmentPending = errorString("the schedule has an amendment awaiting approval; approve or reject it first")
@@ -1379,8 +1407,9 @@ var (
 	ErrScheduleAmendmentStale = errorString("the schedule's terms changed after this amendment was requested; reject it and request again")
 
 	// ErrScheduleSpreadUndecided refuses to recognize a schedule that already has a period recognized under earlier terms.
-	// It arises only when a recognition was in flight while an amendment was approved; the re-spread is PC-06a's decision.
-	ErrScheduleSpreadUndecided = errorString("a period of this schedule was recognized under terms an approved amendment has since replaced; how the rest is spread needs an accounting decision (tracker PC-06a)")
+	// It arises only when a recognition was in flight while an amendment was approved: the amount was computed from the
+	// replaced terms, posted, and is not one of the periods the amendment preserved.
+	ErrScheduleSpreadUndecided = errorString("a period of this schedule was recognized under terms an approved amendment has since replaced, so it is not covered by the re-spread; the Controller decides how to settle it")
 
 	ErrJournalPostingFailed = errorString("general-ledger-svc rejected the accrual recognition journal")
 

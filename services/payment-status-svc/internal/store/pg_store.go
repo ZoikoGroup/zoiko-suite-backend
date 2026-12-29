@@ -199,6 +199,8 @@ func canonicalForLegacy(legacy string) string {
 		return "com.zoikosuite.banking.payment-execution-state.conflict-resolved"
 	case domain.EventStatementConflictRaised:
 		return "com.zoikosuite.banking.payment-execution-state.statement-conflict-raised"
+	case domain.EventStatementSettlementEvidenced:
+		return "com.zoikosuite.banking.payment-execution-state.settlement-evidenced"
 	case domain.EventPaymentSubmitted:
 		return "com.zoikosuite.banking.payment-execution-state.submitted"
 	case domain.EventPaymentPendingUnknown:
@@ -243,15 +245,37 @@ func (s *PgStore) recordEvent(ctx context.Context, tx pgx.Tx, tenantID *string, 
 	return err
 }
 
-const stateColumns = `
+// stateInsertColumns are the columns a new payment is written with; stateColumns adds the statement settlement
+// evidence (TR-05c2), which only a statement line ever sets.
+const stateInsertColumns = `
 	payment_id, tenant_id, legal_entity_id, provider_request_id, source_reference, provider_key, status,
 	finality_source, mapping_version, has_open_conflict, conflict_reason, created_by_principal_id, created_at, updated_at`
+
+const stateColumns = stateInsertColumns + `,
+	settlement_booking_date, settlement_value_date, settlement_evidence_reference`
+
+// nullDate scans a DATE into a YYYY-MM-DD string pointer: nil for NULL.
+type nullDate struct{ dest **string }
+
+func (n *nullDate) Scan(src interface{}) error {
+	switch v := src.(type) {
+	case nil:
+		*n.dest = nil
+	case time.Time:
+		s := v.Format("2006-01-02")
+		*n.dest = &s
+	default:
+		return fmt.Errorf("scan date: unexpected %T", src)
+	}
+	return nil
+}
 
 func scanState(row pgx.Row) (*domain.PaymentExecutionState, error) {
 	p := &domain.PaymentExecutionState{}
 	err := row.Scan(&p.PaymentID, &p.TenantID, &p.LegalEntityID, &nullString{&p.ProviderRequestID},
 		&nullString{&p.SourceReference}, &nullString{&p.ProviderKey}, &p.Status, &nullString{&p.FinalitySource}, &nullString{&p.MappingVersion},
-		&p.HasOpenConflict, &nullString{&p.ConflictReason}, &p.CreatedByPrincipalID, &p.CreatedAt, &p.UpdatedAt)
+		&p.HasOpenConflict, &nullString{&p.ConflictReason}, &p.CreatedByPrincipalID, &p.CreatedAt, &p.UpdatedAt,
+		&nullDate{&p.SettlementBookingDate}, &nullDate{&p.SettlementValueDate}, &p.SettlementEvidenceReference)
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +310,7 @@ func (s *PgStore) RecordPaymentStatus(ctx context.Context, tenantID string, req 
 
 		var err error
 		p, err = scanState(tx.QueryRow(ctx, `
-			INSERT INTO payment_execution_states (`+stateColumns+`)
+			INSERT INTO payment_execution_states (`+stateInsertColumns+`)
 			VALUES ($1, $2, $3, $4, $5, $6, 'PREPARED', '', '', FALSE, '', $7, NOW(), NOW())
 			RETURNING `+stateColumns,
 			id, nullableTenant(tenantID), req.LegalEntityID, req.ProviderRequestID, req.SourceReference, req.ProviderKey, principalID,

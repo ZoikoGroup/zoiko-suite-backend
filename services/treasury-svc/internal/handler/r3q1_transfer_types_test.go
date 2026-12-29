@@ -157,7 +157,7 @@ func TestR3Q1_ReleaseChecksTheTypeRegister(t *testing.T) {
 	s := newMockStore()
 	s.types.rows = []*domain.TransferTypeEnablement{{EnablementID: "en-a", Status: domain.TypeEnablementActive}, {EnablementID: "en-b", Status: domain.TypeEnablementActive}}
 	s.fees.rows = []*domain.FeePolicy{{PolicyID: "fp-a", Status: domain.FeePolicyActive, EffectiveFrom: "2000-01-01", EffectiveTo: "2999-12-31"}}
-	p := handler.NewTypeRegisterDispatchPolicy(s)
+	p := handler.NewTypeRegisterDispatchPolicy(s, nil)
 	now := time.Now()
 	for name, tc := range map[string]struct {
 		tr   domain.TreasuryTransfer
@@ -180,12 +180,12 @@ func TestR3Q1_ReleaseChecksTheTypeRegister(t *testing.T) {
 		if tc.edit != nil {
 			tc.edit()
 		}
-		if err := p.CheckDispatch(context.Background(), &tc.tr, now); !errors.Is(err, tc.want) {
+		if _, err := p.CheckDispatch(context.Background(), &tc.tr, nil, "", now); !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v, want %v", name, err, tc.want)
 		}
 	}
 	s.types.err = errors.New("db down")
-	if err := p.CheckDispatch(context.Background(), &domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, SourceTypeEnablementID: "en-a"}, now); err == nil || errors.Is(err, domain.ErrDispatchCutoffUnverified) {
+	if _, err := p.CheckDispatch(context.Background(), &domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, SourceTypeEnablementID: "en-a"}, nil, "", now); err == nil || errors.Is(err, domain.ErrDispatchCutoffUnverified) {
 		t.Fatalf("register unreadable: %v", err)
 	}
 }
@@ -198,7 +198,7 @@ func TestR3Q1_ExecuteRefusesARevokedType(t *testing.T) {
 	tr.TransferType, tr.SourceTypeEnablementID, tr.FeePolicyID = domain.TransferTypeSweep, "en-a", "fp-a"
 	s.types.rows = []*domain.TransferTypeEnablement{{EnablementID: "en-a", Status: domain.TypeEnablementRevoked}}
 	s.fees.rows = []*domain.FeePolicy{{PolicyID: "fp-a", Status: domain.FeePolicyActive, EffectiveFrom: "2000-01-01", EffectiveTo: "2999-12-31"}}
-	r := productionRouterWithPolicy(s, handler.NewTypeRegisterDispatchPolicy(s))
+	r := productionRouterWithPolicy(s, handler.NewTypeRegisterDispatchPolicy(s, nil))
 	if code, e, _ := r3Execute(t, r); code != http.StatusConflict || e != "transfer_type_revoked" {
 		t.Fatalf("revoked: %d %s", code, e)
 	}

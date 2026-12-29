@@ -29,7 +29,7 @@ func (c *ledgerCallRecorder) SubmitTreasuryPayment(ctx context.Context, tenantID
 	return "attempt-1", nil
 }
 
-func (c *ledgerCallRecorder) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error) {
+func (c *ledgerCallRecorder) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string, _ *domain.PostingLineage) (string, error) {
 	c.journals = append(c.journals, period.Key)
 	if c.journalToGive != "" {
 		return c.journalToGive, nil

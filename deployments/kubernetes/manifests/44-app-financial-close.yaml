@@ -129,6 +129,9 @@ spec:
           value: "enforce"
         - name: BANK_RECON_CUTOFF_DAYS
           value: "4"
+        # TREASURY_TRANSFER_GATE_MODE is left unset (close SPEC_DEVIATIONS B48): outside ENV=local the
+        # TREASURY_TRANSFER gate is set per entity (default deny); "off" is refused there, and "enforce"
+        # would raise every entity, preventing a provisional per-entity OBSERVE.
         # Evidence signing (close SPEC_DEVIATIONS B18): the legacy HMAC key from a Secret,
         # never a literal. Production sets CLOSE_SIGNING_KEYS (ECDSA, PEM or gcpkms://) instead;
         # an HMAC key signs only with ENV=local.

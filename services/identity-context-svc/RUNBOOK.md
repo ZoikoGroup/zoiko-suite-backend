@@ -582,3 +582,56 @@ Unset `FEDERATION_ENABLED` and force-recreate. Federated logins stop at once;
 sessions already issued from them run to their own expiry, so end them
 (`POST /v1/context/tenant/invalidate`) when the reason is a compromised IdP.
 
+## 13. Tenant-scoped workloads (TR-05d4a)
+
+A platform service that acts in every tenant (first: treasury-svc) gets a 300-second envelope per tenant and audience
+by client credentials with `tenant_id`, over mTLS, bound to its certificate. See SPEC_DEVIATIONS "tenant-scoped workload
+envelopes".
+
+### 13.1 Registering the workload
+
+Add the client to `OIDC_CLIENTS_FILE` and restart:
+
+```json
+{"client_id": "treasury-svc", "client_type": "workload", "tls_client_auth_subject": "treasury-svc",
+ "tenant_scoped": true, "grant_types": ["client_credentials"],
+ "allowed_audiences": ["general-ledger-svc", "intercompany-accounting-svc"]}
+```
+
+The service refuses to start on a tenant_scoped client with a secret, a fixed `tenant_id`, another grant, or a `*`
+audience.
+
+### 13.2 Enrolling a tenant
+
+A tenant administrator creates the workload's subject in that tenant:
+`POST /v1/principals` with `{"principal_type": "SERVICE_ACCOUNT", "display_name": "treasury-svc", "external_id":
+"workload:treasury-svc"}`. It is ACTIVE at once (a workload never activates by email). Its principal id is what the
+receiving services' authorization sees: bind and grant it there (authorization-svc workload binding for the tenant,
+plus the actions the receiving service names). For treasury-svc the binding names `GL_TREASURY_RETURN_CORRECT` and
+`INTERCOMPANY_TREASURY_RETURN_CORRECT` (return corrections, general-ledger-svc B35) and `GL_TREASURY_TRANSFER_POST` and
+`INTERCOMPANY_TREASURY_TRANSFER_PAIR` (a settled transfer's own journal and pair, general-ledger-svc B36,
+intercompany-accounting-svc B19), each granted on the entities concerned (the pair action on both entities of a
+cross-entity pair). treasury-svc uses all four for a tenant it no longer forwards for (`TREASURY_WORKLOAD_FORWARD_TENANTS`,
+treasury B48, B50): grant them before removing the tenant from that list, or its returns stay CORRECTION_PENDING and
+its transfers' journals stay held (`ledger_refused` / `intercompany_refused`). From the moment a tenant leaves the list,
+treasury's posting resumer (treasury B51, `TREASURY_POSTING_RESUMER`, on by default) posts that tenant's settled
+cross-entity transfers and retries its return corrections pending on an outage within a minute or so, without anyone
+pressing Execute: a missing grant shows as `last_outcome` `ledger_refused` / `intercompany_refused` on the transfer's
+queue row (`treasury_posting_work`) and, after `TREASURY_POSTING_OVERDUE_AFTER` (24 h), as
+`treasury-transfer.became-posting-overdue`.
+
+### 13.3 Revoking
+
+Disable the subject. New envelopes are refused (`unauthorized_client`, SIEM `security.workload.unenrolled_tenant`) and
+every live envelope fails its next session-status check (`WORKLOAD_NOT_ENROLLED`), within the relying parties'
+revocation cache (`IDENTITY_REVOCATION_TTL_SECONDS`, default 5 s). Removing the client from `OIDC_CLIENTS_FILE` revokes
+the workload in every tenant (`WORKLOAD_DISABLED`).
+
+### 13.4 Refusals worth reading
+
+| Answer | Meaning |
+|---|---|
+| 400 `unauthorized_client` "not enrolled in this tenant" | no ACTIVE SERVICE_ACCOUNT subject with that external_id in the tenant |
+| 400 `invalid_request` "tenant_id is required" | a tenant-scoped client asked without one, or with whitespace / over 255 characters |
+| 400 `unauthorized_client` "authenticates with its certificate" / 401 `invalid_client` | called without mTLS, or with another service's certificate |
+| 503 `temporarily_unavailable` | the enrolment could not be read (database); retry |

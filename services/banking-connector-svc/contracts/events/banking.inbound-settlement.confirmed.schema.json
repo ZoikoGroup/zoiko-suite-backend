@@ -1,5 +1,5 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.inbound-settlement.confirmed (banking-connector-svc, schema 1.0.0): Banking confirmed an inbound credit as settled (CTO directive D5.4, semantic name Banking.InboundSettlementConfirmed.v1). Banking owns schema and finality. settlement_key is the unique business key (a re-ingested or repeated bank event never confirms twice). classification says what the credit is; only CUSTOMER_RECEIPT is for AR-08, and identified=false means no customer reference (Treasury triage; never a fictitious customer). No counterparty name and no account number: a payer reference only. Amount is exact and positive; direction is always CREDIT.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.inbound-settlement.confirmed (banking-connector-svc, schema 1.1.0; 1.1.0 adds the optional bank value date, TR-05c1): Banking confirmed an inbound credit as settled (CTO directive D5.4, semantic name Banking.InboundSettlementConfirmed.v1). Banking owns schema and finality. settlement_key is the unique business key (a re-ingested or repeated bank event never confirms twice). classification says what the credit is; only CUSTOMER_RECEIPT is for AR-08, and identified=false means no customer reference (Treasury triage; never a fictitious customer). No counterparty name and no account number: a payer reference only. Amount is exact and positive; direction is always CREDIT.",
   "properties": {
     "settlement_id": {
       "type": "string"
@@ -35,6 +35,7 @@
       "type": "string"
     },
     "value_date": {
+      "description": "The transaction's booking date (the same as booking_date), under D5's original name; part of settlement_key. Not the bank's value date: see bank_value_date (banking B17).",
       "format": "date",
       "type": "string"
     },
@@ -64,6 +65,11 @@
       "type": "boolean"
     },
     "customer_reference": {
+      "type": "string"
+    },
+    "bank_value_date": {
+      "description": "The bank's value date of the credit, from its statement line, YYYY-MM-DD (TR-05c1). Absent when the bank gave none.",
+      "format": "date",
       "type": "string"
     }
   },

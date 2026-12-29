@@ -98,6 +98,11 @@ type Config struct {
 	// grant routes. Default false until the owners authorize D3.
 	ReperformGrants bool
 
+	// ExceptionReperformFrom is FINCLOSE_EXCEPTION_REPERFORM_FROM (YYYY-MM-DD; CTO directive ZS-FIN-CTO-003 Q15): from this
+	// date an ACC-06 EXCEPTION run is not certified, it is reperformed. Zero (unset) keeps today's rule until the
+	// approved cut-over is set; an unreadable value stops the service.
+	ExceptionReperformFrom time.Time
+
 	// AssetEventsTopic/InventoryEventsTopic/ProjectEventsTopic are the
 	// three Kafka topics this service's own ACC-18 lineage consumer
 	// subscribes to — asset-management-svc's, inventory-management-svc's
@@ -162,6 +167,21 @@ type Config struct {
 	WorkflowRefCallers []string
 
 	OTELExporterEndpoint string
+
+	// Tracker PC-05b (ZS-FIN-CTO-002 D4): the close gates are set per legal entity and book (close_gate_modes). The
+	// deployment-wide FINCTRL_CLOSE_GATE_MODE / SUBLEDGER_CONTROL_GATE_MODE now only raise: set to "enforce" by name, or
+	// to an unreadable value, they make every entity ENFORCE; unset or "off" they lower nothing, and outside ENV=local an
+	// entity with no recorded mode is ENFORCE. In ENV=local they remain the default of an entity with no recorded mode.
+	CloseGateModeCeiling     bool
+	SubledgerGateModeCeiling bool
+
+	// Tracker TR-05c4 (ZS-FIN-CTO-002 T8): TREASURY_TRANSFER_GATE_MODE for the TREASURY_TRANSFER gate (treasury's close
+	// blockers), read like SUBLEDGER_CONTROL_GATE_MODE: "enforce" (the default) or "off", which only ENV=local accepts. It
+	// is the mode of an entity with no recorded mode in ENV=local; set to "enforce" by name (or an unreadable value) it
+	// raises every entity to ENFORCE (TreasuryTransferGateModeCeiling).
+	TreasuryTransferGateMode        string
+	TreasuryTransferGateModeInvalid bool
+	TreasuryTransferGateModeCeiling bool
 }
 
 // MaxPeriodMirrorReopenWindow is accounting-period-svc's REOPEN_MAX_WINDOW default.
@@ -252,6 +272,21 @@ func Load() (*Config, error) {
 		cutoffDays = n
 	}
 
+	treasuryMode, treasuryModeInvalid := normalizeSubledgerControlGateMode(os.Getenv("TREASURY_TRANSFER_GATE_MODE"))
+	if treasuryMode == "off" && env("ENV", "local") != "local" {
+		return nil, fmt.Errorf("TREASURY_TRANSFER_GATE_MODE=off is accepted only with ENV=local: outside it the gate is set per legal " +
+			"entity (close_gate_modes, gate TREASURY_TRANSFER), and a deployment-wide setting never weakens it")
+	}
+
+	var reperformFrom time.Time
+	if raw := strings.TrimSpace(os.Getenv("FINCLOSE_EXCEPTION_REPERFORM_FROM")); raw != "" {
+		d, err := time.Parse(time.DateOnly, raw)
+		if err != nil {
+			return nil, fmt.Errorf("FINCLOSE_EXCEPTION_REPERFORM_FROM must be a date (YYYY-MM-DD), got %q", raw)
+		}
+		reperformFrom = d
+	}
+
 	return &Config{
 		Env:  env("ENV", "local"),
 		Port: envInt("PORT", 8104),
@@ -318,9 +353,27 @@ func Load() (*Config, error) {
 		BankReconGateModeInvalid:     bankReconModeInvalid,
 		BankReconCutoffDays:          cutoffDays,
 		ReperformGrants:              env("FINCLOSE_REPERFORM_GRANTS", "false") == "true",
+		ExceptionReperformFrom:       reperformFrom,
 		EventResidencyRegion:         env("EVENT_RESIDENCY_REGION", ""),
 		OTELExporterEndpoint:         env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
+
+		CloseGateModeCeiling:     raisesToEnforce(os.Getenv("FINCTRL_CLOSE_GATE_MODE")),
+		SubledgerGateModeCeiling: raisesToEnforce(os.Getenv("SUBLEDGER_CONTROL_GATE_MODE")),
+
+		TreasuryTransferGateMode:        treasuryMode,
+		TreasuryTransferGateModeInvalid: treasuryModeInvalid,
+		TreasuryTransferGateModeCeiling: raisesToEnforce(os.Getenv("TREASURY_TRANSFER_GATE_MODE")),
 	}, nil
+}
+
+// raisesToEnforce reports a deployment-wide gate setting that makes every entity ENFORCE (tracker PC-05b): "enforce" by
+// name, or any value that is neither empty nor "off" (an unreadable setting fails closed). Unset and "off" raise nothing.
+func raisesToEnforce(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "off":
+		return false
+	}
+	return true
 }
 
 // normalizeCloseGateMode maps FINCTRL_CLOSE_GATE_MODE to "off" or "enforce".

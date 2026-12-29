@@ -40,7 +40,7 @@ type controlPopulationResponse struct {
 // GetControlPopulation serves GET /v1/control-populations/{population}; only payment-attempts exists.
 func (h *Handler) GetControlPopulation(w http.ResponseWriter, r *http.Request) {
 	if chi.URLParam(r, "population") != domain.PopulationPaymentAttempts {
-		writeError(w, http.StatusNotFound, "unknown control population")
+		writeErrorCode(w, http.StatusNotFound, "control_population_not_found", "unknown control population")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -49,18 +49,18 @@ func (h *Handler) GetControlPopulation(w http.ResponseWriter, r *http.Request) {
 	}
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
 	if _, err := uuid.Parse(tenantID); err != nil {
-		writeError(w, http.StatusUnauthorized, "a valid X-Tenant-Id header is required")
+		writeErrorCode(w, http.StatusUnauthorized, "missing_tenant_scope", "a valid X-Tenant-Id header is required")
 		return
 	}
 
 	q := r.URL.Query()
 	for k, vs := range q {
 		if !paymentAttemptsParams[k] {
-			writeError(w, http.StatusBadRequest, "unknown parameter: "+k)
+			writeErrorCode(w, http.StatusBadRequest, "unknown_query_parameter", "unknown parameter: "+k)
 			return
 		}
 		if len(vs) != 1 {
-			writeError(w, http.StatusBadRequest, k+" must be given at most once")
+			writeErrorCode(w, http.StatusBadRequest, "duplicate_query_parameter", k+" must be given at most once")
 			return
 		}
 	}
@@ -88,7 +88,7 @@ func (h *Handler) GetControlPopulation(w http.ResponseWriter, r *http.Request) {
 	if q.Has("limit") {
 		n, err := strconv.Atoi(q.Get("limit"))
 		if err != nil || n <= 0 || n > maxPopulationLimit {
-			writeError(w, http.StatusBadRequest, "limit must be an integer between 1 and "+strconv.Itoa(maxPopulationLimit))
+			writeErrorCode(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer between 1 and "+strconv.Itoa(maxPopulationLimit))
 			return
 		}
 		limit = n
@@ -101,7 +101,7 @@ func (h *Handler) GetControlPopulation(w http.ResponseWriter, r *http.Request) {
 			_, err = uuid.Parse(string(b))
 		}
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "cursor is not valid")
+			writeErrorCode(w, http.StatusBadRequest, "invalid_cursor", "cursor is not valid")
 			return
 		}
 		after = string(b)
@@ -109,11 +109,11 @@ func (h *Handler) GetControlPopulation(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.authz.CheckAllowed(r.Context(), principalID, entity, PaymentInitiationControlPopulationRead); err != nil {
 		if errors.Is(err, authzpkg.ErrAuthorizationDenied) {
-			writeError(w, http.StatusForbidden, "not authorized to perform this action")
+			writeErrorCode(w, http.StatusForbidden, "authorization_denied", "not authorized to perform this action")
 			return
 		}
 		h.log.Error("control population: authorization check failed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "authorization service unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "authorization_unavailable", "authorization service unavailable")
 		return
 	}
 
@@ -121,11 +121,11 @@ func (h *Handler) GetControlPopulation(w http.ResponseWriter, r *http.Request) {
 		LegalEntityID: entity, CutOff: cutOff, Limit: limit, AfterRecordID: after})
 	if err != nil {
 		if errors.Is(err, domain.ErrControlPopulationTooLarge) {
-			writeError(w, http.StatusUnprocessableEntity, err.Error())
+			writeErrorCode(w, http.StatusUnprocessableEntity, "population_too_large", err.Error())
 			return
 		}
 		h.log.Error("GetControlPopulation: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 

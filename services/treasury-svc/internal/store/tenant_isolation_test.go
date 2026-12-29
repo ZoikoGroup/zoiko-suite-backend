@@ -31,9 +31,14 @@ func TestMain(m *testing.M) {
 	ctx := context.Background()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	var pg *embeddedpostgres.EmbeddedPostgres
+	var runtimePath string
 
 	if dsn == "" {
 		dbPort := uint32(15701 + uint32(os.Getpid()%499))
+		// The runtime (binaries and data, ~145 MB) is removed when the suite ends and before it starts: a run killed
+		// before its teardown (a timeout, a mutation run) otherwise leaves it behind, one per port, until the disk fills.
+		runtimePath = filepath.Join(os.TempDir(), fmt.Sprintf("epg-treasury-%d", dbPort))
+		_ = os.RemoveAll(runtimePath)
 		pg = embeddedpostgres.NewDatabase(
 			embeddedpostgres.DefaultConfig().
 				// Version pinned explicitly — see the doc comment on
@@ -47,7 +52,7 @@ func TestMain(m *testing.M) {
 				Database("treasury_isolation_test").
 				Username("postgres").
 				Password("postgres").
-				RuntimePath(filepath.Join(os.TempDir(), fmt.Sprintf("epg-treasury-%d", dbPort))),
+				RuntimePath(runtimePath),
 		)
 		if err := pg.Start(); err != nil {
 			fmt.Printf("failed to start embedded postgres: %v\n", err)
@@ -64,7 +69,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		fmt.Printf("failed to connect to postgres: %v\n", err)
 		if pg != nil {
-			_ = pg.Stop()
+			stopEmbedded(pg, runtimePath)
 		}
 		os.Exit(1)
 	}
@@ -79,7 +84,7 @@ func TestMain(m *testing.M) {
 		fmt.Printf("postgres did not become ready: %v\n", err)
 		testPool.Close()
 		if pg != nil {
-			_ = pg.Stop()
+			stopEmbedded(pg, runtimePath)
 		}
 		os.Exit(1)
 	}
@@ -129,13 +134,19 @@ func TestMain(m *testing.M) {
 		"000032_transfer_types.up.sql",
 		"000033_transfer_executor.up.sql",
 		"000034_transfer_fees.up.sql",
+		"000035_transfer_return_corrections.up.sql",
+		"000036_return_correction_workload_reasons.up.sql",
+		"000037_transfer_leg_evidence.up.sql",
+		"000038_posting_resumer.up.sql",
+		"000039_transfer_rail_calendar_evidence.up.sql",
+		"000040_fx_exposure_basis.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
 			fmt.Printf("failed to read migration %s: %v\n", migration, err)
 			testPool.Close()
 			if pg != nil {
-				_ = pg.Stop()
+				stopEmbedded(pg, runtimePath)
 			}
 			os.Exit(1)
 		}
@@ -143,7 +154,7 @@ func TestMain(m *testing.M) {
 			fmt.Printf("failed to apply migration %s: %v\n", migration, err)
 			testPool.Close()
 			if pg != nil {
-				_ = pg.Stop()
+				stopEmbedded(pg, runtimePath)
 			}
 			os.Exit(1)
 		}
@@ -155,7 +166,7 @@ func TestMain(m *testing.M) {
 
 	testPool.Close()
 	if pg != nil {
-		_ = pg.Stop()
+		stopEmbedded(pg, runtimePath)
 	}
 	os.Exit(code)
 }
@@ -182,9 +193,23 @@ func cleanTables(t *testing.T) {
 		"ALTER TABLE cash_position_stale_timers DISABLE TRIGGER trg_guard_cash_position_stale_timer",
 		"DELETE FROM cash_position_stale_timers",
 		"ALTER TABLE transfer_type_enablements DISABLE TRIGGER trg_guard_transfer_type_enablement",
+		// TR-05b3: the posting resumer's queue references transfers and is never deleted.
+		"ALTER TABLE treasury_posting_work DISABLE TRIGGER trg_guard_treasury_posting_work",
+		"DELETE FROM treasury_posting_work",
+		"ALTER TABLE treasury_posting_work ENABLE TRIGGER trg_guard_treasury_posting_work",
 		"ALTER TABLE treasury_transfer_returns DISABLE TRIGGER trg_guard_treasury_transfer_return",
 		"DELETE FROM treasury_transfer_returns",
 		"ALTER TABLE treasury_transfer_returns ENABLE TRIGGER trg_guard_treasury_transfer_return",
+		// TR-05c3: leg evidence and inbound credits are append-only and reference transfers and accounts.
+		"ALTER TABLE treasury_transfer_leg_evidence DISABLE TRIGGER trg_transfer_leg_evidence_immutable",
+		"DELETE FROM treasury_transfer_leg_evidence",
+		"ALTER TABLE treasury_transfer_leg_evidence ENABLE TRIGGER trg_transfer_leg_evidence_immutable",
+		"ALTER TABLE treasury_inbound_transfer_credits DISABLE TRIGGER trg_inbound_transfer_credits_immutable",
+		"DELETE FROM treasury_inbound_transfer_credits",
+		"ALTER TABLE treasury_inbound_transfer_credits ENABLE TRIGGER trg_inbound_transfer_credits_immutable",
+		"ALTER TABLE treasury_inbound_transfer_credit_reversals DISABLE TRIGGER trg_inbound_transfer_credit_reversals_immutable",
+		"DELETE FROM treasury_inbound_transfer_credit_reversals",
+		"ALTER TABLE treasury_inbound_transfer_credit_reversals ENABLE TRIGGER trg_inbound_transfer_credit_reversals_immutable",
 		"ALTER TABLE cash_position_stale_timers ENABLE TRIGGER trg_guard_cash_position_stale_timer",
 		"ALTER TABLE bank_account_restriction_requests ENABLE TRIGGER trg_guard_bank_account_restriction_request",
 		"DELETE FROM treasury_transfers; DELETE FROM cash_balances; DELETE FROM bank_account_identifier_tokens; DELETE FROM bank_account_ownership_evidence; DELETE FROM bank_account_history; DELETE FROM cash_position_snapshots; DELETE FROM fx_exposure_snapshots; DELETE FROM bank_accounts; DELETE FROM liquidity_thresholds;",
@@ -376,5 +401,13 @@ func TestPgStore_CreateTreasuryTransfer_Isolation(t *testing.T) {
 	}
 	if own.Status != domain.TransferPendingApproval {
 		t.Fatalf("expected a freshly created transfer to be PENDING_APPROVAL, got %q", own.Status)
+	}
+}
+
+// stopEmbedded stops the embedded server and removes its runtime directory.
+func stopEmbedded(pg *embeddedpostgres.EmbeddedPostgres, runtimePath string) {
+	_ = pg.Stop()
+	if runtimePath != "" {
+		_ = os.RemoveAll(runtimePath)
 	}
 }

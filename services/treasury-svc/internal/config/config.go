@@ -45,15 +45,16 @@ type Config struct {
 	// treasury's own fx_rates) or "registry" (REF-03, tenant-entity-registry-svc: the approved SPOT rate; treasury's
 	// own fx_rates take no new rates). Anything else fails startup.
 	FXRateSourceMode string
-	// TenantRegistryURL is tenant-entity-registry-svc (REF-03). TenantRegistryMTLSURL (TENANT_REGISTRY_MTLS_URL) is
-	// its mTLS listener, used with treasury's mTLS identity (AUTHZ_MTLS_ENABLED) when set: outside local the
-	// registry's identity gate refuses unverified callers.
+	// TenantRegistryURL is tenant-entity-registry-svc: REF-01 (every FX exposure reads the legal entity's functional
+	// currency there, TR-17b1) and REF-03. TenantRegistryMTLSURL (TENANT_REGISTRY_MTLS_URL) is its mTLS listener: when
+	// set, treasury provisions its mTLS identity at startup and reads the registry there (outside local the
+	// registry's identity gate refuses unverified callers).
 	TenantRegistryURL     string
 	TenantRegistryMTLSURL string
 	// FXRateMaxAgeDays (FX_RATE_MAX_AGE_DAYS, default 31, 0 to 366) is how old a REF-03 rate exposure may use. A
 	// rate older than a day is still flagged stale (FXRateStalenessThreshold); one older than this is not used.
 	FXRateMaxAgeDays int
-	// FXRateRegistryTimeout (FX_RATE_REGISTRY_TIMEOUT, default 2s) bounds one REF-03 read.
+	// FXRateRegistryTimeout (FX_RATE_REGISTRY_TIMEOUT, default 2s) bounds one registry read (REF-01 or REF-03).
 	FXRateRegistryTimeout time.Duration
 
 	// LedgerServiceURL is the base URL of general-ledger-svc.
@@ -114,6 +115,14 @@ type Config struct {
 	TokenizationServiceURL string
 
 	tokenizationEnforcedRaw string
+
+	// Workload is how a return's correction reaches general-ledger-svc and intercompany-accounting-svc (TR-05d4c):
+	// see WorkloadConfig.
+	Workload WorkloadConfig
+
+	// PostingResumer posts settled cross-entity transfers and retries return corrections pending on an outage, as
+	// treasury's workload, and alerts overdue transfers (TR-05b3): see tr05b3_posting_resumer.go.
+	PostingResumer PostingResumerConfig
 }
 
 // Validate reports configuration the service must not start with.
@@ -178,6 +187,10 @@ type KafkaConfig struct {
 	// a transfer completes on settlement, not submission.
 	PaymentStatusEventsTopic     string
 	PaymentStatusConsumerGroupID string
+
+	// InboundTransferCreditConsumerGroupID: TR-05c3's consumer of banking-connector-svc's confirmed (and reversed)
+	// inbound settlements classified TRANSFER, on BankStatementEventsTopic (Banking's own events topic).
+	InboundTransferCreditConsumerGroupID string
 }
 
 // Load reads configuration from environment variables.
@@ -210,7 +223,7 @@ func Load() (*Config, error) {
 		}
 		fxTimeout = d
 	}
-	return &Config{
+	cfg := &Config{
 		FXRateSourceMode:      fxMode,
 		TenantRegistryURL:     env("TENANT_REGISTRY_URL", "http://tenant-entity-registry-svc:8081"),
 		TenantRegistryMTLSURL: os.Getenv("TENANT_REGISTRY_MTLS_URL"),
@@ -235,6 +248,9 @@ func Load() (*Config, error) {
 			BankStatementConsumerGroupID: env("BANK_STATEMENT_CONSUMER_GROUP_ID", "treasury-svc-cash-position"),
 			PaymentStatusEventsTopic:     env("PAYMENT_STATUS_EVENTS_TOPIC", "zoiko.payment-status.events"),
 			PaymentStatusConsumerGroupID: env("PAYMENT_STATUS_CONSUMER_GROUP_ID", "treasury-svc-transfer-settlement"),
+
+			// TR-05c3: Banking's TRANSFER credits, on BankStatementEventsTopic.
+			InboundTransferCreditConsumerGroupID: env("INBOUND_TRANSFER_CREDIT_CONSUMER_GROUP_ID", "treasury-svc-transfer-credits"),
 		},
 		AuthZServiceURL:            env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
 		AuthzMTLSEnabled:           env("AUTHZ_MTLS_ENABLED", "false") == "true",
@@ -254,7 +270,14 @@ func Load() (*Config, error) {
 		TokenizationEnforced:       os.Getenv("TOKENIZATION_ENFORCED") == "true",
 		TokenizationServiceURL:     env("TOKENIZATION_SERVICE_URL", "http://key-management-svc:8143"),
 		tokenizationEnforcedRaw:    os.Getenv("TOKENIZATION_ENFORCED"),
-	}, nil
+	}
+	if err := loadWorkload(cfg); err != nil {
+		return nil, err
+	}
+	if err := loadPostingResumer(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 func env(key, def string) string {

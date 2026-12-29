@@ -31,11 +31,11 @@ func r3Execute(t *testing.T, r chi.Router) (int, string, string) {
 	t.Helper()
 	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	var body struct {
-		Error   string `json:"error"`
-		Message string `json:"message"`
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
 	}
 	_ = json.Unmarshal(rr.Body.Bytes(), &body)
-	return rr.Code, body.Error, body.Message
+	return rr.Code, body.Error, body.Detail
 }
 
 // Q1/Q4: with no type register and no certified calendar, an approved transfer due today is not sent, and nothing
@@ -66,8 +66,10 @@ func TestR3_AForwardDatedTransferIsNotSentEarly(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newMockStore()
-			tomorrow := time.Now().UTC().AddDate(0, 0, 1).Format(time.DateOnly)
-			tr15Approved(s, tomorrow, "fund payroll")
+			// TR-15b4c: not yet today in any time zone (UTC tomorrow already is, east of UTC, from 10:00 UTC; the calendar
+			// decides that case: tr15b4c_day_boundaries_test.go)
+			later := time.Now().UTC().AddDate(0, 0, 2).Format(time.DateOnly)
+			tr15Approved(s, later, "fund payroll")
 			clients := &capturingTransferClients{}
 			code, e, _ := r3Execute(t, router(s, clients))
 			if code != http.StatusConflict || e != "value_date_not_reached" || clients.lastFingerprint != "" || len(s.liquidityChecks) != 0 {
@@ -83,11 +85,11 @@ func TestR3_AForwardDatedTransferIsNotSentEarly(t *testing.T) {
 	}
 }
 
-func TestValueDateNotReached(t *testing.T) {
-	// 02:00 on the 22nd in IST is 20:30 on the 21st in UTC: the UTC day decides.
+func TestValueDateNotReachedAnywhere(t *testing.T) {
+	// 02:00 on the 22nd in IST is 20:30 on the 21st in UTC, 10:30 on the 22nd at UTC+14 (TR-15b4c: no longer the UTC day).
 	now := time.Date(2026, 12, 22, 2, 0, 0, 0, time.FixedZone("IST", 19800))
-	for date, want := range map[string]bool{"": false, "2026-12-20": false, "2026-12-21": false, "2026-12-22": true, "garbage": false} {
-		if got := domain.ValueDateNotReached(date, now); got != want {
+	for date, want := range map[string]bool{"": false, "2026-12-20": false, "2026-12-21": false, "2026-12-22": false, "2026-12-23": true, "garbage": false} {
+		if got := domain.ValueDateNotReachedAnywhere(date, now); got != want {
 			t.Errorf("%q: %v", date, got)
 		}
 	}
@@ -96,8 +98,8 @@ func TestValueDateNotReached(t *testing.T) {
 // A policy that has no certified calendar for the route says so.
 type refuseCalendar struct{}
 
-func (refuseCalendar) CheckDispatch(context.Context, *domain.TreasuryTransfer, time.Time) error {
-	return domain.ErrDispatchCutoffUnverified
+func (refuseCalendar) CheckDispatch(context.Context, *domain.TreasuryTransfer, *domain.BankAccount, string, time.Time) (domain.RailCalendarEvidence, error) {
+	return domain.RailCalendarEvidence{}, domain.ErrDispatchCutoffUnverified
 }
 
 func TestR3_APolicyRefusalIsItsOwnAnswer(t *testing.T) {

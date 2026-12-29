@@ -356,6 +356,11 @@ type JournalLine struct {
 type JournalWithLines struct {
 	JournalHeader
 	Lines []JournalLine `json:"lines"`
+
+	// SourceExecutionKind is the kind of the posting execution that wrote this journal under its source event (EVENT
+	// for an accounting event), empty when none did, such as a manual journal carrying a source id (tracker TR-05b1:
+	// intercompany-accounting-svc lets a workload pair only a journal an accounting event posted).
+	SourceExecutionKind string `json:"source_execution_kind,omitempty"`
 }
 
 // TrialBalanceSnapshot is ACC-15's real, durable trial-balance dataset —
@@ -694,6 +699,10 @@ type ResolvePostingEligibilityRequest struct {
 	OverrideControlAccountRestriction bool   `json:"override_control_account_restriction,omitempty"`
 }
 
+// ErrAccountNotRegistered (ZS-FIN-CTO-003 Q16, tracker PC-13): from the approved cut-over a posting to an account code
+// the chart of accounts does not register is refused.
+var ErrAccountNotRegistered = errorString("the account code is not registered in the Chart of Accounts")
+
 // PostingEligibility is the resolver's answer. It formalises the exact rules
 // PostAccountingEvent already enforces inline (see
 // handler.checkAccountRestrictions): an account the chart has never heard of
@@ -952,6 +961,11 @@ type PostingExecution struct {
 	// journal was written (migration 000014). Nil for executions recorded
 	// before then. Not part of the API response.
 	RequestPayload []byte `json:"-"`
+
+	// CreatedByWorkload is the workload that recorded the execution as CreatedByPrincipalID, nil when a person did;
+	// Lineage is its ordinary event's authorization lineage and evidence (tracker TR-05b1, migration 000046).
+	CreatedByWorkload *string         `json:"created_by_workload,omitempty"`
+	Lineage           *PostingLineage `json:"lineage,omitempty"`
 }
 
 // PostingEventLineInput is one line of a caller-declared accounting event.
@@ -965,6 +979,10 @@ type PostingEventLineInput struct {
 	DebitAmount  Amount  `json:"debit_amount,omitempty"`
 	CreditAmount Amount  `json:"credit_amount,omitempty"`
 	Description  string  `json:"description,omitempty"`
+
+	// CorrectsLineID names the line of the journal being corrected that this line reverses (tracker TR-05d1; only with
+	// PostAccountingEventRequest.Correction). Without a MappingKey the line takes that line's account.
+	CorrectsLineID *string `json:"corrects_line_id,omitempty"`
 }
 
 // PostAccountingEventRequest is ACC-04's PostAccountingEvent command input
@@ -993,6 +1011,13 @@ type PostAccountingEventRequest struct {
 	// CreateJournalRequest — see those field docs for semantics.
 	OverrideSoftClose       bool   `json:"override_soft_close,omitempty"`
 	SoftCloseOverrideReason string `json:"soft_close_override_reason,omitempty"`
+
+	// Correction makes the event a linked correction of a posted journal (tracker TR-05d1, ZS-FIN-CTO-003 Q8).
+	Correction *PostingCorrection `json:"correction,omitempty"`
+
+	// Lineage is a workload's ordinary event's authorization lineage and evidence (tracker TR-05b1, Q12); required
+	// then, refused from a person and on a correction (which names its accountable person instead).
+	Lineage *PostingLineage `json:"lineage,omitempty"`
 }
 
 type PostApprovedJournalRequest struct {

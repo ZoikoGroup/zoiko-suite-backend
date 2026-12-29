@@ -321,7 +321,7 @@ func TestPgStore_TreasuryTransfer_CompletedIsImmutable(t *testing.T) {
 	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
+	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1", storeTestRail); err != nil {
 		t.Fatalf("mark submitted: %v", err)
 	}
 	completed, err := completeAfterSettlement(t, ctx, tenantID, transfer.TransferID)
@@ -330,7 +330,7 @@ func TestPgStore_TreasuryTransfer_CompletedIsImmutable(t *testing.T) {
 	}
 
 	// Application-layer: no further transition is possible.
-	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-2", "executor-1"); err == nil {
+	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-2", "executor-1", storeTestRail); err == nil {
 		t.Fatal("expected re-submitting a COMPLETED transfer to fail")
 	}
 
@@ -376,7 +376,7 @@ func TestPgStore_TreasuryTransfer_SameEntitySkipsIntercompanySteps(t *testing.T)
 	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
+	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1", storeTestRail); err != nil {
 		t.Fatalf("mark submitted: %v", err)
 	}
 
@@ -460,7 +460,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
+	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1", storeTestRail); err != nil {
 		t.Fatalf("mark submitted: %v", err)
 	}
 
@@ -579,7 +579,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Resubmit(t *testing.T) {
 	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
+	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1", storeTestRail); err != nil {
 		t.Fatalf("mark submitted: %v", err)
 	}
 
@@ -646,7 +646,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Cancel(t *testing.T) {
 	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
+	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1", storeTestRail); err != nil {
 		t.Fatalf("mark submitted: %v", err)
 	}
 	if _, err := s.MarkTransferReturned(ctx, domain.MarkTransferReturnedParams{
@@ -703,7 +703,7 @@ func TestPgStore_TreasuryTransfer_CrossEntitySagaIsResumable(t *testing.T) {
 	if _, err := s.AuthorizeTreasuryTransfer(ctx, domain.AuthorizeTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, AuthorizerPrincipalID: "authorizer-1"}); err != nil {
 		t.Fatalf("authorize: %v", err)
 	}
-	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
+	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1", storeTestRail); err != nil {
 		t.Fatalf("mark submitted: %v", err)
 	}
 
@@ -778,7 +778,7 @@ func TestPgStore_CrossEntityTransfer_SubmittedFromAuthorized(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 
 	authorized := approvedAndAuthorizedCrossEntity(t, ctx, tenantID, "corr-cross-submit")
-	submitted, err := s.MarkTransferSubmitted(ctx, tenantID, authorized.TransferID, "attempt-1", "executor-1")
+	submitted, err := s.MarkTransferSubmitted(ctx, tenantID, authorized.TransferID, "attempt-1", "executor-1", storeTestRail)
 	if err != nil || submitted.Status != domain.TransferSubmitted || submitted.PaymentAttemptID != "attempt-1" {
 		t.Fatalf("submit an AUTHORIZED cross-entity transfer: %+v err=%v", submitted, err)
 	}
@@ -805,7 +805,7 @@ func TestPgStore_CrossEntityTransfer_NotSubmittedWithoutAuthorization(t *testing
 	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); !errors.Is(err, domain.ErrInvalidTransferTransition) {
+	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1", storeTestRail); !errors.Is(err, domain.ErrInvalidTransferTransition) {
 		t.Fatalf("expected ErrInvalidTransferTransition submitting an unauthorized cross-entity transfer, got %v", err)
 	}
 }
@@ -863,7 +863,7 @@ func TestPgStore_ResolveResubmit_ClearsPriorAuthorizer(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 
 	authorized := approvedAndAuthorizedCrossEntity(t, ctx, tenantID, "corr-resubmit-authorizer")
-	if _, err := s.MarkTransferSubmitted(ctx, tenantID, authorized.TransferID, "attempt-1", "executor-1"); err != nil {
+	if _, err := s.MarkTransferSubmitted(ctx, tenantID, authorized.TransferID, "attempt-1", "executor-1", storeTestRail); err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 	if _, err := s.MarkTransferReturned(ctx, domain.MarkTransferReturnedParams{TenantID: tenantID, TransferID: authorized.TransferID, Reason: "returned", ActorPrincipalID: "ops-1"}); err != nil {

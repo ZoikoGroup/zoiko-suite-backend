@@ -373,7 +373,7 @@ services:
     command:
       - |
         set -e
-
+        for svc in identity-context-svc gateway-auth-svc tenant-entity-registry-svc authorization-svc ai-governance-svc governance-decision-log-svc policy-svc workflow-svc contract-lifecycle-svc decision-support-svc evidence-manifest-svc access-control-svc jurisdiction-rules-svc obligations-svc evidence-requirements-svc general-ledger-svc treasury-svc; do
           mkdir -p "/bootstrap/$$svc"
           if [ ! -f "/bootstrap/$$svc/token" ]; then
             head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "/bootstrap/$$svc/token"
@@ -3600,9 +3600,10 @@ services:
       # fx_rates take no new rates. See treasury-svc SPEC_DEVIATIONS.md A37.
       FX_RATE_SOURCE_MODE: "off"
       TENANT_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
-      # REF-03 reads go to the registry's mTLS listener with this service's own
-      # client identity (bootstrap token below). The identity is provisioned only
-      # when FX_RATE_SOURCE_MODE is not off, so with rates off nothing changes.
+      # Registry reads (every FX exposure's REF-01 functional currency, TR-17b1;
+      # REF-03 rates in registry mode) go to its mTLS listener with this service's
+      # own client identity (bootstrap token below). With this URL set the identity
+      # is provisioned at startup, whatever FX_RATE_SOURCE_MODE is (treasury B56).
       TENANT_REGISTRY_MTLS_URL: "https://tenant-entity-registry-svc:8449"
       MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
       MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
@@ -3703,13 +3704,14 @@ services:
       # ACC-06's PROJECT_REVENUE source — same §9 posture, satisfies the
       # "Project revenue/WIP → GL" assertion.
       PROJECT_SERVICE_URL: "http://project-accounting-svc:8169"
-      # Period close depends on financial-control-svc's close gate only when
-      # FINCTRL_CLOSE_GATE_MODE=enforce; off until mandatory controls are configured.
+      # Close gates are set per legal entity/book (OFF/OBSERVE/ENFORCE, /v1/close/gate-modes;
+      # financial-close B47). FINCTRL_CLOSE_GATE_MODE=enforce raises every entity to ENFORCE;
+      # "off" lowers nothing, and is only the default for an entity with no mode in ENV=local.
       FINCTRL_SERVICE_URL: "http://financial-control-svc:8171"
       FINCTRL_CLOSE_GATE_MODE: "off"
       # ACC-06: close requires the period's latest AR and AP subledger-to-GL
-      # control runs to have MATCHED. Default enforce; "off" only while the
-      # AR/AP control-account mappings are not configured.
+      # control runs to have MATCHED. "enforce" keeps every entity's subledger
+      # gate ENFORCE (B47); "off" lets per-entity modes decide (ENV=local default).
       SUBLEDGER_CONTROL_GATE_MODE: "enforce"
       # ACC-14 bank recon: every operational bank account (treasury) needs a
       # certified reconciliation (bank-reconciliation) for a statement dated in
@@ -3720,6 +3722,10 @@ services:
       BANK_RECONCILIATION_SERVICE_URL: "http://bank-reconciliation-svc:8102"
       BANK_RECON_GATE_MODE: "enforce"
       BANK_RECON_CUTOFF_DAYS: "4"
+      # TR-05c4 (financial-close B48): treasury's close blockers (held cross-entity journals,
+      # legs on different bank value dates, reversed credits) are the TREASURY_TRANSFER gate,
+      # set per entity like the others. TREASURY_TRANSFER_GATE_MODE unset = "enforce" for an
+      # entity with no mode in ENV=local; "enforce" by name raises every entity; "off" local only.
       # The three topics this service's own ACC-18 lineage Kafka consumer
       # subscribes to (asset-management-svc's, inventory-management-svc's
       # and project-accounting-svc's own events topics) — satisfies the
@@ -6672,6 +6678,8 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.banking.connector.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # REF-10 holiday calendars, read only when a rail calendar profile is proposed (TR-15b4a); unreachable = 503, fail closed
+      JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
     depends_on:
       postgres:
         condition: service_healthy

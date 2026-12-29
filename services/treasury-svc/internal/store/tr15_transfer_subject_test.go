@@ -132,11 +132,12 @@ func TestTR15_ApproveRefusesAChangedValueDateOrPurpose(t *testing.T) {
 }
 
 // Approving a transfer whose value date has passed would approve a payment
-// that cannot be sent as approved.
+// that cannot be sent as approved. Since TR-15b4c "passed" means passed in every time zone: the UTC day
+// before is still today west of UTC until 12:00 UTC (the exact bound: TestTR15b4c_TheStoreHoldsTheZoneBound).
 func TestTR15_ApproveRefusesAPassedValueDate(t *testing.T) {
 	ctx, tenantID, src, tgt := tr15Fixture(t)
 	tr := tr15Create(t, ctx, tenantID, src, tgt, "tr15-passed", "2027-01-04", "original", false)
-	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+	passed := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
 	today := time.Now().UTC().Format(time.DateOnly)
 	setDate := func(d string) {
 		t.Helper()
@@ -145,9 +146,9 @@ func TestTR15_ApproveRefusesAPassedValueDate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	setDate(yesterday)
+	setDate(passed)
 	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); !errors.Is(err, domain.ErrValueDatePassed) {
-		t.Fatalf("approve with value date %s: err = %v, want ErrValueDatePassed", yesterday, err)
+		t.Fatalf("approve with value date %s: err = %v, want ErrValueDatePassed", passed, err)
 	}
 	if got, _ := testStore.GetTreasuryTransfer(ctx, tenantID, tr.TransferID); got.Status != domain.TransferPendingApproval {
 		t.Fatalf("status %s after a refused approval", got.Status)

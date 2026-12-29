@@ -2,5 +2,6 @@
 *
 !general-ledger-svc
 !eventing
+!identity-envelope
 general-ledger-svc/deployments
 **/*_test.go

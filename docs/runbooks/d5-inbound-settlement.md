@@ -28,6 +28,9 @@ record is idempotent on the canonical transaction). Body: `transaction_id`, `cla
 - The same bank event arriving as a second canonical transaction (a re-ingested statement) is recorded as a `DUPLICATE` row
   pointing at the first, emits no event, and counts no cash twice. The business key is tenant, account, currency, exact amount,
   value date and the bank's own reference; without a bank reference there is no business key beyond the transaction.
+  "Value date" here is D5's field `value_date`, which is the transaction's booking date (TR-05c1, banking B17).
+- Since migration `015` the record and the event also carry `bank_value_date`: the bank's value date from the statement line,
+  absent when the bank gave none (never filled from the booking date). Treasury reads it as the credit leg's date (TR-05c3).
 - A `CUSTOMER_RECEIPT` with no `customer_reference` is recorded `UNIDENTIFIED`.
 - The event `com.zoikosuite.banking.inbound-settlement.confirmed` (legacy `banking.inbound-settlement.confirmed`) is queued in the
   same transaction (outbox). Schema: `contracts/events/banking.inbound-settlement.confirmed.schema.json`.
@@ -64,6 +67,25 @@ it is left uncommitted and re-read.
   cause call `Inbound.ReplayDeadLetters` (idempotent by event id). A malformed message stays OPEN: fix it at the source.
 - **Roll back:** migrations `014` (Banking) and `001300` (AR) have down scripts; both refuse nothing, so first set
   `AR_INBOUND_SETTLEMENT_ENABLED=false` and drain. Receipts already created stay (they are AR-08 receipts).
+
+## Treasury: a TRANSFER credit as a transfer's credit leg (2026-12-24, TR-05c3, treasury B49, migration `000037`)
+
+Topic `BANK_STATEMENT_EVENTS_TOPIC` (default `zoiko.banking.connector.events`), group `INBOUND_TRANSFER_CREDIT_CONSUMER_GROUP_ID`
+(default `treasury-svc-transfer-credits`), inbox consumer `treasury-svc.inbound-transfer-credit`.
+
+| Event | Result |
+|---|---|
+| confirmed, `TRANSFER`, into a treasury bank account | kept in `treasury_inbound_transfer_credits` exactly as delivered (amount, `booking_date`, `bank_value_date`); nothing is linked |
+| confirmed, `TRANSFER`, account treasury does not hold | `not-a-treasury-account`: nothing kept |
+| confirmed or reversed, any other classification | ignored before the inbox |
+| reversed, `TRANSFER` | kept in `treasury_inbound_transfer_credit_reversals`, also when it arrives first; the credit then evidences nothing |
+| same settlement again | duplicate (no-op); with other facts, quarantined |
+
+A malformed message (tenant mismatch, not CREDIT, non-positive or inexact amount, currency, dates) or an entity that is not the
+account's is **quarantined** in the inbox (never dropped). A person links a kept credit to a sent transfer:
+`POST /v1/treasury/transfers/{id}/legs/credit {settlement_id}` (not the transfer's maker). The transfer's journal posts only when
+both legs carry the same bank value date; see `GET /v1/treasury/transfers/{id}/legs` and
+`GET /v1/treasury/close-blockers?legal_entity_id=&through=`. Roll back: `000037` down refuses once anything is kept.
 
 ## Not built (needs an owner decision)
 

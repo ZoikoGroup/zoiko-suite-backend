@@ -103,15 +103,20 @@ type postingBySource struct {
 // FindTreasuryTransferJournal returns the journal general-ledger-svc committed for transferID (its source_event_id),
 // found false when there is none (GET /v1/postings/by-source). It lets a transfer whose journal was posted, but not
 // recorded here before its period closed, record that journal instead of being refused or posting a second one.
+// TR-05b2 (B50): read as treasury's workload for a tenant on it, as the posting is.
 func (c *TransferClients) FindTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, transferID string) (string, bool, error) {
 	var out postingBySource
-	err := c.doJSON(ctx, http.MethodGet, c.ledgerURL+"/v1/postings/by-source?source_event_id="+url.QueryEscape(transferID),
+	err := c.serviceCall(ctx, "transfer journal lookup", AudienceLedger, http.MethodGet, "/v1/postings/by-source?source_event_id="+url.QueryEscape(transferID),
 		tenantID, principalID, correlationID, nil, &out)
 	var se *statusError
 	if errors.As(err, &se) && se.status == http.StatusNotFound {
 		return "", false, nil
 	}
 	if err != nil {
+		workload := c.TransferPostingIdentity(tenantID) == domain.CorrectionIdentityWorkload
+		if err := c.transferRefusal(workload, domain.ErrTransferLedgerRefused, "reading the transfer's journal", err); err != nil {
+			return "", false, err
+		}
 		c.log.Error("general-ledger-svc GetPostingBySource failed", zap.Error(err))
 		return "", false, domain.ErrGLServiceUnavailable
 	}

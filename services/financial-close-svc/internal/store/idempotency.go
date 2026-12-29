@@ -79,6 +79,15 @@ const (
 	CommandReperformControl = "ReperformControl"
 )
 
+// Close gate modes (tracker PC-05b, migration 000039): each claims targetCloseGateMode.
+const (
+	CommandRequestCloseGateMode = "RequestCloseGateMode"
+	CommandApproveCloseGateMode = "ApproveCloseGateMode"
+	CommandRejectCloseGateMode  = "RejectCloseGateMode"
+)
+
+const targetCloseGateMode claimTarget = "close_gate_mode_id"
+
 // claimTarget is the command_idempotency column naming what a command
 // created. The column is always one of the constants below, never caller
 // input, so it is safe to place in SQL text.
@@ -111,7 +120,8 @@ func lookupCommandClaim(ctx context.Context, tx pgx.Tx, tenantID, idempotencyKey
 		       COALESCE(accrual_schedule_id, prepayment_schedule_id,
 		                allocation_rule_version_id, fx_revaluation_run_id,
 		                migration_batch_id, fiscal_period_id, subledger_control_run_id,
-		                trace_verification_id, reopen_request_id, financial_snapshot_id, schedule_amendment_id)::text
+		                trace_verification_id, reopen_request_id, financial_snapshot_id, schedule_amendment_id,
+		                close_gate_mode_id)::text
 		FROM command_idempotency
 		WHERE tenant_id = $1 AND idempotency_key = $2
 	`, tenantID, idempotencyKey).Scan(&c.Command, &c.RequestHash, &c.TargetID)

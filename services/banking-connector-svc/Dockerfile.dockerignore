@@ -2,5 +2,7 @@
 *
 !banking-connector-svc
 !eventing
+!identity-envelope
+!_contract
 banking-connector-svc/deployments
 **/*_test.go

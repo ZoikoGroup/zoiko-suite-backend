@@ -4371,6 +4371,15 @@ paths:
         session), client_credentials (workload clients only) and RFC 8693
         token exchange (workload clients only). DPoP-bound when the client
         sends a proof or is registered dpop_bound.
+
+        client_credentials takes an optional form field tenant_id (TR-05d4a).
+        A tenant_scoped workload client must send it, over mTLS with its
+        certificate: the envelope is issued for that tenant only while the
+        tenant holds an ACTIVE SERVICE_ACCOUNT subject with external_id
+        workload:<client_id>, names that subject as its principal, and is
+        bound to the certificate (cnf x5t#S256). Otherwise unauthorized_client;
+        an enrolment that cannot be read is 503 temporarily_unavailable. A
+        client pinned to one tenant may send only that tenant.
       responses:
         "200":
           description: Tokens (access_token, token_type, expires_in, refresh_token, id_token)
@@ -4380,6 +4389,8 @@ paths:
           description: invalid_client
         "429":
           description: slow_down (Retry-After)
+        "503":
+          description: temporarily_unavailable (a tenant-scoped workload's enrolment could not be read)
 
   /oauth2/userinfo:
     get:

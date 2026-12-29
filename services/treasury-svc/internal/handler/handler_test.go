@@ -62,6 +62,8 @@ type mockStore struct {
 
 	accountVersionsAsked []int64 // TR-18: the version each account command was given
 
+	approvedAt time.Time // TR-15b4c: the instant the last approval was decided at, as the handler passed it
+
 	// TR-09: the governed restrictions every entity/currency reads (zero
 	// and known unless a test sets them), the requests proposed and
 	// decided, and what the register answers.
@@ -420,11 +422,20 @@ func (m *mockStore) ApproveTreasuryTransfer(ctx context.Context, p domain.Approv
 	if !domain.CanApproveTransfer(t.Status) {
 		return nil, domain.ErrInvalidTransferTransition
 	}
-	if domain.ValueDatePassed(t.ValueDate, time.Now()) { // as the store does (TR-15)
+	m.approvedAt = p.At
+	at := p.At
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if domain.ValueDatePassedEverywhere(t.ValueDate, at) { // as the store does (TR-15, TR-15b4c)
 		return nil, domain.ErrValueDatePassed
+	}
+	if !p.Rail.Bound() { // as the store does (TR-15b4b)
+		return nil, domain.ErrRailCalendarNotBound
 	}
 	t.Status = domain.TransferApproved
 	t.CheckerPrincipalID = p.CheckerPrincipalID
+	t.ApprovalRailProfileID, t.ApprovalRailProfileDigest = p.Rail.ProfileID, p.Rail.ProfileDigest
 	return t, nil
 }
 
@@ -482,14 +493,18 @@ func (m *mockStore) RejectTreasuryTransfer(ctx context.Context, p domain.RejectT
 	return t, nil
 }
 
-func (m *mockStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
+func (m *mockStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string, rail domain.RailCalendarEvidence) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
+	if !rail.Bound() { // as the store does (TR-15b4b)
+		return nil, domain.ErrRailCalendarNotBound
+	}
 	m.stepActors = append(m.stepActors, "submitted:"+actorPrincipalID)
 	t.Status = domain.TransferSubmitted
 	t.PaymentAttemptID = paymentAttemptID
+	t.DispatchRailProfileID, t.DispatchRailProfileDigest = rail.ProfileID, rail.ProfileDigest
 	return t, nil
 }
 
@@ -625,6 +640,8 @@ func (m *mockStore) ResolveTreasuryTransfer(ctx context.Context, p domain.Resolv
 		t.CheckerPrincipalID = ""
 		t.PaymentAttemptID = ""
 		t.SettledAt = nil // the journal and intercompany entry are kept (T8)
+		// a fresh cycle checks the rail calendar again (TR-15b4b), as the store
+		t.ApprovalRailProfileID, t.ApprovalRailProfileDigest, t.DispatchRailProfileID, t.DispatchRailProfileDigest = "", "", "", ""
 	case domain.ResolutionCancel:
 		t.Status = domain.TransferCancelled
 	default:
@@ -851,6 +868,13 @@ func (m *mockStore) CreateFXExposureSnapshot(ctx context.Context, p domain.Calcu
 		Status: domain.FXExposureCalculated, EffectiveStatus: domain.FXExposureCalculated, HasStaleComponent: calc.HasStaleComponent,
 		CalculatedByPrincipalID: p.ActorPrincipalID, CorrelationID: p.CorrelationID, CreatedAt: time.Now().UTC(),
 		SourcePopulationHash: calc.SourcePopulationHash, SourcePopulationCount: calc.SourcePopulationCount, BankBalances: calc.BankBalances,
+		// TR-17b1, as the real store records it.
+		ReportingCurrency: p.FunctionalCurrency, EntityFunctionalCurrency: calc.EntityFunctional.Currency,
+		Coverage: calc.Coverage, RateBasis: calc.RateBasis, RateBasisNote: domain.FXRateBasisNote(calc.RateBasis),
+	}
+	if calc.EntityFunctional.Currency != "" {
+		v := calc.EntityFunctional.EntityVersion
+		snap.EntityFunctionalCurrencySource, snap.EntityFunctionalCurrencyVersion = domain.FXFunctionalCurrencySourceREF01, &v
 	}
 	m.fxExposures[snap.SnapshotID] = snap
 	return snap, nil
@@ -1230,6 +1254,11 @@ func (m *mockClients) GetLiquidityForecastData(ctx context.Context, tenantID, le
 	return m.inflowsData, m.outflowsData, nil
 }
 
+// GetFXExposureFlows (TR-17b1) answers from the same data; the real client reads only AR and AP.
+func (m *mockClients) GetFXExposureFlows(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error) {
+	return m.GetLiquidityForecastData(ctx, tenantID, legalEntityID, currencyCode)
+}
+
 // mockTransferClients is a stub — none of the tests in this file exercise
 // ExecuteTreasuryTransfer's outbound calls, only CreateTreasuryTransfer's
 // HTTP-layer behavior (threshold checks, idempotency, validation).
@@ -1239,8 +1268,13 @@ func (m *mockTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantI
 	return "attempt-stub", nil
 }
 
-func (m *mockTransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error) {
+func (m *mockTransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string, lineage *domain.PostingLineage) (string, error) {
 	return "journal-stub", nil
+}
+
+// TransferPostingIdentity: the stub forwards, as before TR-05b2 (its own tests vary it).
+func (m *mockTransferClients) TransferPostingIdentity(string) string {
+	return domain.CorrectionIdentityForwarded
 }
 
 // ResolvePostingPeriod stubs accounting-period-svc with a calendar-month
@@ -1978,7 +2012,7 @@ func withAccounts(s *mockStore, t *domain.TreasuryTransfer) *domain.TreasuryTran
 	}
 	for id, entity := range map[string]string{t.SourceBankAccountID: "ent-src", t.TargetBankAccountID: targetEntity} {
 		if _, ok := s.bankAccounts[id]; !ok {
-			s.bankAccounts[id] = &domain.BankAccount{BankAccountID: id, TenantID: "tenant-abc", LegalEntityID: entity, CurrencyCode: "USD", AccountStatus: domain.BankAccountActive}
+			s.bankAccounts[id] = &domain.BankAccount{BankAccountID: id, TenantID: "tenant-abc", LegalEntityID: entity, CurrencyCode: "USD", AccountStatus: domain.BankAccountActive, BankIdentifier: "BANKTEST01"}
 		}
 	}
 	return t
@@ -2361,8 +2395,9 @@ func TestHandler_CreateTreasuryTransfer_PublishesCreatedEvent(t *testing.T) {
 // TreasuryTransferApproved/Rejected both fire.
 func TestHandler_ApproveRejectTreasuryTransfer_PublishEvents(t *testing.T) {
 	s := newMockStore()
-	s.transfers["t1"] = withAccounts(s, &domain.TreasuryTransfer{TransferID: "t1", TenantID: "tenant-abc", Status: domain.TransferPendingApproval, MakerPrincipalID: "maker-1"})
-	s.transfers["t2"] = withAccounts(s, &domain.TreasuryTransfer{TransferID: "t2", TenantID: "tenant-abc", Status: domain.TransferPendingApproval, MakerPrincipalID: "maker-1"})
+	today := time.Now().UTC().Format(time.DateOnly) // TR-15b4b: approval checks the value date against the rail calendar
+	s.transfers["t1"] = withAccounts(s, &domain.TreasuryTransfer{TransferID: "t1", TenantID: "tenant-abc", Status: domain.TransferPendingApproval, MakerPrincipalID: "maker-1", ValueDate: today})
+	s.transfers["t2"] = withAccounts(s, &domain.TreasuryTransfer{TransferID: "t2", TenantID: "tenant-abc", Status: domain.TransferPendingApproval, MakerPrincipalID: "maker-1", ValueDate: today})
 	r := newWave12Router(s)
 
 	approveRR := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/approve", nil, "checker-1")

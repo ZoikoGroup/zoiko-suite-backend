@@ -143,7 +143,7 @@ listed below; **Missing** = no route.
 
 | Spec command / query | Route | Status |
 |---|---|---|
-| CalculateFXExposure | `POST /fx/exposure-snapshot/calculate` | Partial — source population incomplete (A31) |
+| CalculateFXExposure | `POST /fx/exposure-snapshot/calculate` | Partial — source population incomplete (A31); functional currency from REF-01, coverage and rate basis (B56) |
 | RefreshFXExposure | `POST /fx/exposure-snapshot/refresh` | Done after A32 |
 | PublishFXExposureSnapshot | `POST /fx/exposure-snapshot/{id}/publish` | Done after A32 |
 | RunFXScenario | `POST /fx/scenario` | Done after A30 — permission is the view permission (A33) |
@@ -153,7 +153,7 @@ listed below; **Missing** = no route.
 | GetCurrencyBreakdown | `GET /fx/exposure-snapshot/currency-breakdown` | Done |
 | GetMaturityProfile | `GET /fx/exposure-snapshot/maturity-profile` | Done — fixed buckets |
 | GetScenario | none | Missing — deliberate (B12) |
-| GetSourceLineage | `GET /fx/exposure-snapshot/{id}/lineage` | Done after A32 — thin lineage (A31) |
+| GetSourceLineage | `GET /fx/exposure-snapshot/{id}/lineage` | Done after A32 — names the functional currency, coverage and rate basis (B56); sources still thin (A31) |
 | (rates) | `POST /fx/rates` | Done after A29 |
 
 ## A. Not implemented / weaker than the spec
@@ -282,7 +282,7 @@ listed below; **Missing** = no route.
   atomically in the store; the unversioned `UpdateBankAccountStatus` bypass
   is removed. The 0.00 balance trace was already removed by TR-01 (A9, B15).
   Entity ownership stays met by immutability. Still open (TR-18b): the §4
-  stable problem types.
+  stable problem types; done for treasury in B52 (TR-18b1).
 
 ### BNK-08 — Cash Position
 
@@ -645,6 +645,18 @@ trigger.
   fixed order. Still open (TR-17b): intercompany and loan positions, FIN
   forecasts, server-resolved functional currency, monetary/non-monetary
   classification, forward rates and configurable buckets.
+  *Decisions requested (2026-12-29):* `docs/architecture/treasury-open-decisions.md`
+  T15a–h. The specifications settle two of the gaps above without a decision
+  (T15a, T15e): the caller-supplied `functional_currency` is what BNK-10 calls
+  the reporting currency, the functional currency is the entity's registry
+  default, and the classification is general-ledger-svc's ACC-10 rule. Also
+  found then: an overdue item lands in the 0-30D bucket, and obligations are
+  counted at 0 because obligations-svc has no amount field.
+  *Partly closed (TR-17b1, 2026-12-29, B56):* the functional currency is now the entity's, from REF-01, and the
+  caller's currency is the reporting currency; every exposure lists its coverage with each counted class's ACC-10
+  classification basis, and says what it was translated at ("not a forward valuation"); obligations are no longer
+  counted. Still open (TR-17b): intercompany and loan positions (T15c), FIN forecasts (T15d), which classes a
+  publishable snapshot needs (T15b), forward rates (T15f) and the buckets (T15g).
 - **A37. Exchange rates from REF-03 (`FX_RATE_SOURCE_MODE=registry`).**
   BNK-10 resolves "approved spot/forward/reference rates" as server-resolved
   context and depends on "REF FX"; REF-03 (tenant-entity-registry-svc) owns
@@ -672,8 +684,8 @@ trigger.
   - Treasury has no rate types; SPOT is the type for a position's current
     value. Forward rates are still not supported (A31).
   - The REF-03 call carries the tenant and `X-Workload-Id: treasury-svc`, and
-    goes over treasury's mTLS identity when `AUTHZ_MTLS_ENABLED` and
-    `TENANT_REGISTRY_MTLS_URL` are set; outside local the registry's identity
+    goes over treasury's mTLS identity when `TENANT_REGISTRY_MTLS_URL` is set
+    (B56); outside local the registry's identity
     gate refuses unverified callers. No caching: a corrected REF-03 rate set
     applies from approval.
 - **A38. An unavailable AR, AP or obligations source read as an empty one —
@@ -1653,7 +1665,7 @@ These BNK-10 rules are met and verified in the code:
   - **Not done (TR-18b).** The §4 stable problem types
     (`BANK_ACCOUNT_UNVERIFIED`, `CASH_SOURCE_STALE`,
     `TREASURY_AUTH_INVALIDATED`, ...): the service still returns its own
-    snake_case `error` codes in `{"error","message"}`.
+    snake_case `error` codes in `{"error","message"}`. Done in B52 (TR-18b1).
 
   Tests: `internal/store/tr18_account_version_test.go` (integration: every
   command bumps the version; a stale version changes nothing; stale before
@@ -2264,15 +2276,17 @@ These BNK-10 rules are met and verified in the code:
   "UTC BNK-07 status receipt date is not the accounting or bank value date ... Hold PENDING_ACCOUNTING; do not fabricate
   date."
   1. **Dispatch.** Before anything leaves for BNK-06, Execute refuses, with no outbound call: a value date after today's
-     UTC date (409 `value_date_not_reached`; a transfer is sent on its date, never earlier, and never rolled); then,
+     UTC date (409 `value_date_not_reached`; a transfer is sent on its date, never earlier, and never rolled; since B55
+     the date is the paying rail's local day, and this refusal is for a date not yet today in any time zone); then,
      with no dispatch policy, every transfer (409 `transfer_type_required`, naming the missing certified calendar too).
      The policy is the seam for the governed type register (TR-15b, Q1) and banking-connector-svc's certified calendar
      (Q4); production wires none, so **no treasury payment is dispatched until both exist and their owners enable them**.
      A policy may refuse with 409 `cutoff_unverified`. A transfer with no value date (before TR-15) is not future-dated.
   2. **Journal hold (TR-16b).** A settled cross-entity transfer's journal is posted only on an evidenced bank value date
-     (the seam for TR-05c). Without one, Execute answers 409 `bank_value_date_required`, posts nothing, resolves no
-     period, pairs nothing, and the transfer stays SUBMITTED (the PENDING_ACCOUNTING hold); a journal general-ledger-svc
-     had already committed for it is still found and recorded. B40's period logic is unchanged, applied to the value date.
+     (the seam for TR-05c; since B49 both legs' evidence, on the same date). Without one, Execute answers 409
+     `bank_value_date_required`, posts nothing, resolves no period, pairs nothing, and the transfer stays SUBMITTED
+     (the PENDING_ACCOUNTING hold); a journal general-ledger-svc had already committed for it is still found and
+     recorded. B40's period logic is unchanged, applied to the value date.
   **Deploy:** nothing to configure; dispatch and cross-entity posting stop on release. In-flight transfers already
   SUBMITTED keep receiving BNK-07 settlement and returns. **Frontend:** Execute can answer `value_date_not_reached`
   (show the date), `transfer_type_required` / `cutoff_unverified` (not executable: no governed type or certified
@@ -2342,7 +2356,8 @@ These BNK-10 rules are met and verified in the code:
   3. **Rechecks at release** already in place: account status and ownership (mandate), three distinct people (TR-16c),
      restrictions and liquidity (TR-09, TR-02), balance freshness (TR-03), type enablement (B44), subject hash;
      concurrent releases send one instruction (status compare-and-set and the BNK-06 idempotency key).
-  **Interpretation a reviewer may reverse:** the approval's expiry is the end of its value date (UTC). **Not built:**
+  **Interpretation a reviewer may reverse:** the approval's expiry is the end of its value date (UTC; since B55 the end
+  of the value date in the paying rail's time zone, as the rail calendar says). **Not built:**
   the "certified dispatch window" (needs the Q4 calendar), route binding (no routes are modelled yet), limits, and fee
   reservation (Q5–Q7).
   **Frontend:** Execute by the maker, approver or authorizer is 403 `executor_not_independent` (show who may release);
@@ -2403,15 +2418,620 @@ These BNK-10 rules are met and verified in the code:
   directly); the third (the release check's empty-policy guard) is equivalent, since the policy lookup refuses an empty
   id anyway, and a fourth that blanks the expiry check is refused by the window check that follows.
 
+- **B47. A verified return is turned into its general-ledger and intercompany correction (tracker TR-05d3; CTO
+  directive ZS-FIN-CTO-003 Q8-Q11).** Q9: "Use original journal lines for reversal ... separate fee mapping
+  TREASURY_TRANSFER_RETURN_FEE per entity/book and actual fee bearer ... no assumption that credited net amount is gross
+  return. If a mapping is missing, retain evidence and CORRECTION_PENDING; alert and block affected close." Example: a
+  verified gross return of 400 with 10 withheld and borne by the payer posts Dr cash 390, Dr fee 10, Cr intercompany
+  receivable 400. Until now a VERIFIED return (B42) stopped there.
+  1. **Fee breakdown as evidence.** `returned_amount` is the gross. The evidence now also records the net amount
+     credited, the fee withheld (0 stated explicitly; unknown is not 0) and, for a fee, its bearer (`PAYER`, the paying
+     entity, or `RECEIVER`). The database holds net + fee = gross, net > 0, a bearer exactly when there is a fee.
+     Given with the evidence (`POST .../evidence` gains `net_credited_amount`, `fee_withheld_amount`, `fee_bearer`,
+     all or none), it is verified with it by the evidence's verifier. A return verified without one (before this, or
+     recorded without it) is supplemented: `POST .../returns/{id}/breakdown` (net, fee, bearer, evidence_ref) by one
+     person, `.../breakdown/verify` naming the `breakdown_version` read, by another (`TREASURY_TRANSFER_RESOLVE`). A
+     verified breakdown never changes. The gross is never re-derived: if the verified gross was wrong, the return is
+     disputed (B42), not edited.
+  2. **The correction.** `POST /v1/treasury/transfers/{id}/returns/{returnId}/correct` (new action
+     `TREASURY_RETURN_CORRECT`, HIGH, on the paying entity; access-control `000080`) on a VERIFIED or
+     CORRECTION_PENDING return: reads the transfer's journal from general-ledger-svc and recognises it only as the
+     transfer's own pair (FINALIZED, paying entity, transfer currency, exactly one cash credit and one receivable debit
+     of the transfer amount); resolves the period of the bank's value date for the paying entity (REF-05); posts one
+     linked correction (TR-05d1, `source_event_id` and body `correlation_id` `treasury-return:<return_id>`): the cash
+     line reversed by the net, the cash line by the fee to `TREASURY_TRANSFER_RETURN_FEE`, the receivable by the gross,
+     EXACT_REVERSAL only for the whole amount with no fee, otherwise ADJUSTMENT; opens the paired intercompany
+     correction of the gross (TR-05d2, `correction_ref` `treasury-return:<return_id>`) and records the journal as its
+     source leg; then RECONCILED. Historical accounts are never re-resolved from mappings: the cash and receivable
+     lines are corrected on their own accounts. A same-entity transfer posted no journal: with no fee it reconciles
+     with nothing posted. The receiving entity's leg is its own (Q10: no recipient-bank entry from payer evidence).
+  3. **Refuse and queue.** Whatever stops it leaves the return CORRECTION_PENDING with a reason (`BREAKDOWN_MISSING`,
+     `FEE_BEARER_NOT_SUPPORTED`, `FEE_WITHOUT_JOURNAL`, `NO_ORIGINAL_JOURNAL`, `ORIGINAL_UNRECOGNISED`,
+     `PERIOD_CLOSED`, `PERIOD_UNAVAILABLE`, `MAPPING_MISSING`, `GL_REFUSED`, `GL_UNAVAILABLE`, `IC_REFUSED`,
+     `IC_UNAVAILABLE`) and the downstream answer, and emits `transfer-return.correction-blocked` (the alert). Running
+     it again resumes: a journal or intercompany correction already recorded is not requested again, and every
+     downstream call is idempotent under the return's identity. A closed period is never swapped for another (Q11):
+     only a correction general-ledger-svc already posted under the identity is taken. Nothing is compensated.
+     `GET /v1/treasury/return-corrections?legal_entity_id=` (positions view) is the recovery queue: verified returns not
+     yet corrected and pending ones with why, oldest attempt first, at most 1000 (`truncated`).
+  4. **Database rules** (migration `000035`): breakdown whole and consistent; recorded with the evidence (both
+     versions raised) or, once verified, until the breakdown is verified (version raised); verified once, by someone
+     else, as recorded; a breakdown recorded with the evidence is verified with it. Every attempt raises a count and
+     names who and when; the correction journal and intercompany correction are recorded once; a same-entity return has
+     no journal; CORRECTION_PENDING has a known reason; RECONCILED needs a verified breakdown, an attempt by the person
+     recorded as reconciling, a fee only if the payer bears it, and for a cross-entity transfer both ids; RECONCILED is
+     final; RLS forced. A row RECONCILED by hand before this refuses the migration; one CORRECTION_PENDING by hand is
+     given `BREAKDOWN_MISSING`. Down is refused once a breakdown or attempt is recorded, and restores the 000031 guard.
+  **Interim, reversible:** the person running the correction is the principal general-ledger-svc and
+  intercompany-accounting-svc authorize (forwarded, as transfer execution does; they need `POSTING_EXECUTE` and
+  `INTERCOMPANY_ENTRY_CORRECT` there) until treasury's workload identity (Q12, TR-05d4; replaced by B48 for every
+  tenant not still listed to forward); nothing runs it in the background. Only a fee of 0 or one the payer bears is posted; a receiver-borne fee stays pending for Accounting
+  (its treatment is not defined). The posting date is the bank's value date (Q11's recognition-date policy is
+  Accounting's; a closed period waits for the Controller's decision, a separate row).
+  **Close:** a pending return is blocked from the close by what it leaves unreconciled: the bank credit has no GL cash
+  entry (FIN-CTRL-003, bank statement to cash GL) and, once the intercompany correction is open, its missing leg
+  (FIN-CTRL-014). A dedicated close control over the return queue is a Finance Controls decision (owner follow-up).
+  **Not built:** FX differences (T9: a return is in the transfer's currency); the receiver's own correction; automatic
+  retry; partial returns of one transfer beyond one (one return per payment, B42).
+  **Frontend:** the return panel shows gross/net/fee/bearer, the breakdown form and its verify (refused for its
+  recorder), a Correct button (shows RECONCILED or the pending reason and detail, with the journal and intercompany
+  correction ids), and an entity's recovery queue. New errors `invalid_return_breakdown`, `breakdown_mismatch`,
+  `breakdown_changed`, `correction_conflict`, `return_corrections_unavailable`.
+  Tests: `internal/domain/tr05d3_return_correction_test.go` (breakdown rules, blockers, the directive example and
+  every unrecognised original, reason mapping), `internal/clients/tr05d3_return_correction_test.go` (request shapes,
+  each refusal told from an outage), `internal/handler/tr05d3_return_correction_test.go` (the full flow, every
+  pending reason, resume, same entity, permissions on the paying entity only, body checks, queue),
+  `internal/store/tr05d3_return_correction_test.go` (breakdown with evidence and as a supplement, two people and
+  versions, attempts, ids kept and conflicts, reconciled final, concurrency, queue, tenant isolation as the
+  application role, every database rule by raw SQL with valid controls, forced RLS, down refused then down/up and the
+  legacy rows). Mutation checks: 90 of 91 caught; the one left (an empty fee) is equivalent, because the money check
+  already refuses it with the same error.
+- **B48. A return's correction reaches general-ledger-svc and intercompany-accounting-svc as treasury's own workload
+  (tracker TR-05d4c; CTO directive ZS-FIN-CTO-003 Q12; migration 000036).** Q12: "Use dedicated treasury-svc
+  short-lived workload credentials, audience and scope restricted to treasury-specific posting and intercompany
+  commands; no human token forwarding ... Persist verifier/accountable actor separately from service principal."
+  identity-context issues the envelope (TR-05d4a) and general-ledger-svc / intercompany-accounting-svc admit it on
+  their workload ports (TR-05d4b, GL B35, IC B18); until now treasury still forwarded the person's principal (B47).
+  1. **How a call goes.** With `TREASURY_WORKLOAD_IDENTITY=on`, the five calls of a correction (read the original
+     journal, find the correction by its source event, post it, open the intercompany correction, record its leg) go
+     over mutual TLS with treasury's certificate (mtls-management-svc, renewed in place: `identity-envelope/mtlsclient`)
+     to `LEDGER_WORKLOAD_URL` / `INTERCOMPANY_WORKLOAD_URL` (default the services' port 8449), with
+     `Authorization: Bearer` an envelope identity-context issued to `WORKLOAD_CLIENT_ID` (treasury-svc) for that tenant
+     and that service's audience (`client_credentials` with `tenant_id`, at `IDENTITY_TOKEN_URL`, over the same mTLS
+     identity, so the envelope is bound to the certificate). `X-Principal-Id` is not sent; the person who ran the
+     correction is named as `accountable_actor_id` (GL: `correction.accountable_actor_id`; IC: on the open and the leg).
+     The person is still authorized here first (`TREASURY_RETURN_CORRECT` on the paying entity, B47).
+  2. **Envelopes** (`internal/workloadid`): one per tenant and audience, reused until a fifth of its lifetime is left
+     (identity-context issues 300 s: renewed after 240 s); one request per tenant and audience in flight, a waiting
+     call gives up with its own context; bounded cache. A tenant's envelope is never presented for another.
+     A 401 from a workload port (the envelope expired early, or the certificate was renewed since it was issued, so the
+     binding no longer matches) drops that envelope and the pooled connections and is tried once more; a second 401 is
+     the service's refusal (`GL_REFUSED` / `IC_REFUSED`). Every call is idempotent under `treasury-return:<return_id>`,
+     so sending it again is safe.
+  3. **No fallback** (Security Standard §1.2, "fail-open behavior is prohibited for material financial ... actions";
+     Authorization Standard: an unavailable identity source is DENY). When the envelope cannot be had the correction is
+     not forwarded instead: the return stays CORRECTION_PENDING with `WORKLOAD_IDENTITY_REFUSED` (identity-context
+     refused: the tenant has not enrolled the workload, the enrolment is disabled, the client or audience is not
+     registered; an operator fixes it, identity-context RUNBOOK §13, then runs it again) or
+     `WORKLOAD_IDENTITY_UNAVAILABLE` (identity-context did not answer, or the certificate is not issued yet; run it
+     again). Revoking the workload in a tenant therefore stops treasury there, as identity-context's revocation intends.
+     Migration `000036` adds the two reasons to the pending-reason rule; its down is refused while a return waits on
+     either (row security lifted around the check, as in 000035, so the table owner sees every row).
+  4. **Switch-over, per tenant** (`internal/config/workload.go`): `TREASURY_WORKLOAD_IDENTITY` `off` (default: every
+     tenant forwards, as B47) or `on`, parsed strictly (a typo refuses startup). While on,
+     `TREASURY_WORKLOAD_FORWARD_TENANTS` lists the tenants still forwarding until they are enrolled: transitional, the
+     startup log names them and every forwarded call is logged with its tenant; `*` is refused (that is `off`). A
+     tenant not listed is reached as the workload only. A forwarded request is byte-for-byte the B47 request (no
+     accountable actor named). On: the three URLs must be https, and outside local `MTLS_BOOTSTRAP_TOKEN_PATH` is
+     required. **Exit:** once the list is empty in every environment, the forwarding path is removed (follow-up).
+  5. **Audit.** Each attempt's event (`transfer-return.correction-blocked`, `transfer-return.reconciled`) carries
+     `correction_identity` (`WORKLOAD` or `FORWARDED`; absent when the attempt reached neither service), with
+     `correction_attempted_by` the person. general-ledger-svc and intercompany-accounting-svc record the workload and
+     the accountable person on the correction itself (B35 / B18).
+  6. **A correction already held.** A request now names its accountable actor, and general-ledger-svc compares a
+     repeated correction in full, so a retry by another person, or a retry after the switch from forwarding, differs
+     from a posting that landed while its answer was lost: general-ledger-svc answers 409 `source_event_conflict`.
+     Treasury then looks the correction up under `treasury-return:<return_id>` and takes it when COMMITTED (it is this
+     return's own; never posted twice); otherwise the refusal stands (`GL_REFUSED`). intercompany-accounting-svc does
+     not compare the actor, so its replays are unchanged.
+  **Interim, reversible:** the forwarding list (above). **Not here:** a transfer's own posting and intercompany pair
+  (`PostTreasuryTransferJournal`, `PairTreasuryTransferIntercompany`; moved to the workload by B50, TR-05b2, under the
+  same switch) and the payment adapter still forward the person's principal; automatic retry (TR-05b; done, B51).
+  **Operator steps** (per tenant, before removing it from the list): identity-context RUNBOOK §13 (enrol
+  `workload:treasury-svc`; treasury-svc in its `MTLS_ALLOWED_CLIENTS`); the authorization-svc workload binding with
+  audience `*` and the actions `GL_TREASURY_RETURN_CORRECT` and `INTERCOMPANY_TREASURY_RETURN_CORRECT` granted on the
+  paying entities (GL B35); `WORKLOAD_MTLS_ENABLED=true` on general-ledger-svc and intercompany-accounting-svc.
+  **Deploy:** migration 000036 before the code; general-ledger-svc and intercompany-accounting-svc with B35/B18 before
+  treasury is switched on; the identity-envelope module is a build dependency (Dockerfile copies it; pgx 5.10.0, as
+  it requires).
+  **Frontend:** the recovery queue shows the two new reasons (enrolment / retry) and an attempt's identity.
+  Tests: `internal/workloadid/workloadid_test.go` (what is asked, reuse and renewal, one request at a time, a waiting
+  caller's context, invalidation, every answer classified, bounded cache), `internal/clients/tr05d4c_workload_test.go`
+  (real mutual TLS against stand-ins that check the certificate binding: the whole correction as the workload, a
+  listed tenant forwarding unchanged, no envelope means nothing sent and nothing forwarded, certificate renewal with
+  and without a pooled connection, a second 401, the source-event conflict, the lookup),
+  `internal/handler/tr05d4c_workload_test.go` (identity recorded per attempt, the two reasons, the conflict taken or
+  standing), `internal/store/tr05d4c_workload_test.go` (events against their schemas, the database's reasons, 000036
+  down refused also as the table owner, down/up), `internal/config/workload_test.go`, `cmd/server/workload_test.go`.
+  Mutation checks: 62 mutants over the token source, the client routing, the handler, the store event, the config and the wiring; 62 caught, 0 survived.
+  Also: the handler package's integration harness (`bnk01_tokenization_e2e_test.go`) now removes its embedded
+  Postgres runtime (~145 MB per run was left in the temp directory).
+
+- **B49. Each leg of a transfer carries its own bank evidence; the journal is posted on the bank value date both legs
+  share (tracker TR-05c3; CTO directives ZS-FIN-CTO-002 T8, ZS-FIN-CTO-003 Q18; migration 000037).** T8: "For each
+  transfer leg authenticate actual debit/credit settlement evidence and value/effective dates ... no assumption both
+  legs settle together ... Without approved in-transit policy, hold accounting exception and block affected close";
+  Q18: "do not fabricate date". Until now the journal was held for want of any bank value date (B43, item 2).
+  1. **Debit leg.** payment-status-svc's statement-proven settlement (its B15, TR-05c2): a SETTLED state (`settled`,
+     `conflict-resolved` or `settlement-evidenced`) carrying `SettlementBookingDate`, `SettlementEvidenceReference`
+     and, when the bank gave one, `SettlementValueDate`. It is recorded, in the payment-status consumer's inbox
+     transaction, only for the payment that settled the transfer (`settlement_payment_id`), on the paying account and
+     its entity. The same evidence again is a no-op; other evidence for the leg, or a malformed date, quarantines the
+     delivery (`ErrLegEvidenceConflict`), never overwrites. A provider's or a person's settlement with no statement line
+     records no leg: the journal stays held until a line confirms it (`settlement-evidenced`).
+  2. **Credit leg.** banking-connector-svc's confirmed inbound settlement (D5, `inbound-settlement.confirmed`, its B17
+     `bank_value_date`) classified `TRANSFER`, into an account treasury holds, is kept as delivered by a new consumer
+     (`treasury-svc.inbound-transfer-credit`, on Banking's events topic; other classifications and accounts are not
+     treasury's). The amount is kept exactly (no float, never rounded); a tenant, direction, amount, currency or date
+     that breaks Banking's contract, an entity that is not the account's, or the same settlement id with other facts is
+     quarantined. Nothing matches a credit to a transfer automatically (D5): a person links it,
+     `POST /v1/treasury/transfers/{id}/legs/credit {settlement_id}` (`TREASURY_TRANSFER_RESOLVE` on the transfer's entities;
+     201, 200 when that credit is already the leg's). Refused: the transfer not yet sent (409 `transfer_not_sent`); the
+     linker is the transfer's maker (403 `linker_not_independent`); no such credit (404 `inbound_credit_not_found`); not
+     exactly the transfer's amount and currency into its receiving account (422 `inbound_credit_mismatch`); reversed
+     (409 `inbound_credit_reversed`); evidence of another transfer (409 `inbound_credit_linked`); another live credit
+     already the leg's (409 `leg_evidence_conflict`).
+  3. **Reversals.** Banking's `inbound-settlement.reversed` (TRANSFER) is kept even when it arrives before the credit.
+     A reversed credit evidences nothing: it stays on the transfer as history (`reversed_credits`), and a new credit may
+     then be linked. The reversal locks the credit first, so a link deciding on it waits and then sees it.
+  4. **The journal** (`BankValueDates`, now wired in production): posted on the bank value date only when both legs
+     carry the same one. A missing leg or an unknown value date holds it, as before (409 `bank_value_date_required`);
+     legs on different dates hold it as the accounting exception (409 `leg_value_dates_differ`). A value date the bank
+     did not give is unknown, never the booking date. On every held path a journal general-ledger-svc had already
+     committed for the transfer is still found and recorded (B43).
+  5. **Derived, not stored.** `GET /v1/treasury/transfers/{id}/legs` shows the legs, `value_date` (only when both
+     agree) and `accounting_exception` (`LEG_VALUE_DATES_DIFFER`, with both dates). Neither is stored: a reversal or a
+     later link is reflected at once, nothing can go stale.
+  6. **Close blockers.** `GET /v1/treasury/close-blockers?legal_entity_id=&through=YYYY-MM-DD`
+     (`TREASURY_POSITIONS_VIEW` on that entity) lists the settled cross-entity transfers of either of whose entities it
+     is one that keep its books from closing through that day: `JOURNAL_HELD` (still SUBMITTED, with why),
+     `LEG_VALUE_DATES_DIFFER`, and `CREDIT_EVIDENCE_REVERSED` (the journal was posted on a credit Banking has since
+     reversed, nothing in its place). Each names the first day it affects (the earlier leg value date when they
+     differ; else the debit's value date, its booking date, or BNK-07's settlement day). An empty list is the only
+     "nothing blocks". financial-close-svc reads it as its TREASURY_TRANSFER close gate (its B48, TR-05c4).
+  7. **Database rules** (any writer): a leg is the transfer's tenant's; a debit is the paying account's, from the
+     payment that settled it, one per transfer; a credit is a kept credit of exactly the transfer's amount and currency
+     into its receiving account, with that credit's dates and entity, not reversed, and at most one live per transfer;
+     each statement line or credit evidences one transfer; every row (legs, credits, reversals) is written once
+     (ZK002); row security forced on all three tables.
+  **Interim, reversible:** both legs are required before posting (no approved in-transit policy exists, so the
+  exception has no resolution path yet: Accounting's policy, or a supersede of the evidence by Banking); the linker
+  must not be the maker (SoD as for resolving a transfer); the journal stays the paying entity's only (the receiving
+  entity's journal waits for Accounting's per entity/book mapping).
+  **Legacy:** transfers settled before this carry no leg evidence (payment-status does not backfill, its B15): their
+  journals stay held (JOURNAL_HELD) until a statement line confirms the payment and a credit is linked.
+  **Rollback:** `000037` down is refused once any credit, reversal or leg is recorded.
+  **Deploy:** migration 000037 before the code; payment-status-svc with B15 and banking-connector-svc with B17 first
+  (done); new `INBOUND_TRANSFER_CREDIT_CONSUMER_GROUP_ID` (default `treasury-svc-transfer-credits`) on
+  `BANK_STATEMENT_EVENTS_TOPIC`. From release, held journals of transfers whose legs agree are posted on the next
+  Execute (automatic resume is TR-05b; done, B51).
+  **Frontend:** the transfer shows its legs and the exception; a "link the receipt" action listing Banking's
+  confirmed TRANSFER credits for the receiving account; Execute can answer `leg_value_dates_differ`; the close
+  screens can show treasury's blockers.
+  Tests: `internal/domain/tr05c3_leg_evidence_test.go` (value date per leg, every blocker kind and its first day,
+  dates, evidence presence), `internal/events/inbound_transfer_credit_consumer_test.go` (exact amount kept, other
+  classifications and events ignored, reversals, every malformed field quarantined, store refusals quarantined and
+  outages retried), `internal/handler/tr05c3_leg_evidence_test.go` (no store 503, permissions, every refusal mapped,
+  replay 200, close-blocker query checks, the exception holds Execute with a committed journal still recorded),
+  `internal/store/tr05c3_leg_evidence_test.go` (debit from the settling payment only, a later confirmation, linking
+  and SoD, exact match, different dates, reversal before and after the credit and relinking, a reversal in flight
+  stopping a link, the consumer's contract refusals, tenant isolation as the application role and forced for the
+  owner, every database rule by raw SQL with valid controls, down refused also as the tables' owner without an RLS
+  bypass, then down/up). Mutation checks: 69 mutants over the domain rules, the inbound credit consumer, the payment-status
+  consumer, the handlers, the store, the migration's guards and its down; 69 caught. The first pass left 20 survivors
+  (a legacy reversal type, a contradiction retried instead of quarantined, another payment's report, redelivered
+  evidence, each contradicting fact alone, a foreign account's outcome, the reversal lock, a posted transfer whose
+  legs later disagree, five raw-SQL guards, forced row security, both down checks), each closed by the tests above.
+
+- **B50. A settled transfer's journal and intercompany pair reach general-ledger-svc and intercompany-accounting-svc as
+  treasury's own workload, with the transfer's lineage (tracker TR-05b2; CTO directive ZS-FIN-CTO-003 Q12).** Q12:
+  "no human token forwarding ... system-generated settlement records provider evidence and authorization lineage."
+  general-ledger-svc admits exactly this journal on its workload port since its B36 (migration 000046), and
+  intercompany-accounting-svc this pair since its B19 (000014), under `GL_TREASURY_TRANSFER_POST` and
+  `INTERCOMPANY_TREASURY_TRANSFER_PAIR` (access-control 000083, 000084).
+  1. **Which calls.** For a tenant on treasury's workload, the three accounting calls of a settled cross-entity
+     transfer go as B48 sends a return's correction (mutual TLS, an envelope for the tenant and the receiving service's
+     audience, no `X-Principal-Id`, a refused envelope dropped and tried once more): looking up a journal already
+     committed under the transfer's id (`GET /v1/postings/by-source`), posting it (`POST /v1/postings/events`), and
+     pairing it (`POST /v1/intercompany/entries`). The request is the one TR-16b sends (the transfer's id as the source
+     event, the two mapping keys, the period REF-05 names on the legs' bank value date), plus the lineage. The payment
+     to payment-initiation-adapter-svc still forwards (not a general-ledger or intercompany call; separate change).
+  2. **One switch.** The same per-tenant switch as B48 (`TREASURY_WORKLOAD_IDENTITY`, `TREASURY_WORKLOAD_FORWARD_TENANTS`):
+     a tenant moves to the workload once, for its return corrections and its transfers together (decision, user,
+     2026-12-26). A tenant still listed, or every tenant while the switch is off, sends the B47 / TR-16b request
+     unchanged: the person's principal, no lineage (general-ledger-svc refuses lineage from a person).
+  3. **Lineage, no accountable person** (decision, user, 2026-12-26). The posting carries out what the transfer's
+     people already authorized; it names them and the evidence it rests on instead of naming whoever pressed Execute
+     (the resumer, TR-05b3, will press nothing). Authorizations: `MAKER`, `CHECKER`, `AUTHORIZER`, `EXECUTOR` (who
+     released the payment, B45), each only when the transfer has it. Evidence: `PAYMENT_ATTEMPT` (BNK-06's attempt),
+     `SETTLED_PAYMENT` (the payment BNK-07 reported settled), `DEBIT_LEG` and `CREDIT_LEG` (each leg's live bank
+     evidence, B49), read when the journal is posted. general-ledger-svc records it with the posting execution, written
+     once (its B36). A value general-ledger-svc would refuse (blank-padded, over 255 characters) is never shortened:
+     nothing is posted and Execute answers 422 `transfer_lineage_invalid`; leg evidence that cannot be read answers 500
+     and nothing is posted. The lineage does not take part in a replay: general-ledger-svc returns an earlier posting
+     of the same transfer journal whoever sent it (B36), so a retry by another person, after the switch, or by the
+     resumer is the same journal, never a second one.
+  4. **No fallback** (as B48 3). An envelope that cannot be had answers 409 `workload_identity_refused` (enrolment or
+     registration; identity-context RUNBOOK §13) or 503 `workload_identity_unavailable`; a definitive refusal by the
+     receiving service on its workload port (a 4xx other than a timeout or rate limit, for example 403 `workload_scope`
+     or `forbidden` when the grant is missing, 400 `invalid_lineage`, 409 `source_event_conflict` /
+     `source_journal_conflict`) answers 422 `ledger_refused` / `intercompany_refused` naming the receiving service's
+     status and code; a period refusal is still 409 `accounting_period_not_open` (TR-16b). In each case nothing is
+     forwarded, the transfer stays where it was (SUBMITTED with its journal held, or LEDGER_POSTED not yet paired), its
+     close blocker stays (B49, financial-close TR-05c4), and Execute run again after the cause is fixed resumes it. A
+     forwarded call keeps TR-16b's reading (a refusal other than the period's is reported as the service unavailable;
+     transitional, removed with the forwarding path).
+  5. **Contract.** treasury's exact requests are pinned in `internal/clients/tr05b2_workload_transfer_test.go`, and
+     general-ledger-svc and intercompany-accounting-svc replay the same bytes in their handler tests
+     (`TestTR05b2_TreasurysOwnRequestIsAccepted`), so the two sides cannot drift apart unnoticed.
+  **Operator steps** (per tenant, before it leaves `TREASURY_WORKLOAD_FORWARD_TENANTS`, in addition to B48's): grant
+  the workload binding `GL_TREASURY_TRANSFER_POST` on the paying entities and `INTERCOMPANY_TREASURY_TRANSFER_PAIR` on
+  both entities of each cross-entity pair (identity-context RUNBOOK §13.2); without them that tenant's transfers are
+  held with `ledger_refused` / `intercompany_refused` (403). **Deploy order:** general-ledger-svc (000046),
+  intercompany-accounting-svc (000014) and access-control-svc (000083, 000084) before this treasury-svc; a treasury-svc
+  with the switch on against an older general-ledger-svc has its transfer journals refused (403 `workload_scope`) and
+  held, never forwarded. **Not here:** treasury's own events do not say which identity posted the journal
+  (general-ledger-svc and intercompany-accounting-svc record the workload on the execution and the pair); the resumer,
+  the overdue alert and automatic retry (TR-05b3, now B51).
+  Tests: the lineage rules (`internal/domain/tr05b2_transfer_lineage_test.go`); the three calls over real mutual TLS to
+  stand-ins of the workload ports (the B48 rig): the requests, a listed tenant's unchanged request, no envelope (nothing
+  sent, nothing forwarded), no lineage, every answer of each service (`internal/clients/tr05b2_workload_transfer_test.go`);
+  Execute's lineage, a forwarding tenant, missing leg evidence, a lineage that cannot be had, and each failure holding
+  the transfer (`internal/handler/tr05b2_workload_transfer_test.go`). Mutation checks: 41 mutants over the lineage rules, the three calls (identity, audience, lineage, each refusal reading), Execute's lineage and the answers; 41 caught on the first run.
+
+- **B51. treasury posts a settled cross-entity transfer and retries a return correction pending on an outage by itself,
+  and alerts a transfer left unposted (tracker TR-05b3; CTO directives ZS-FIN-CTO-003 Q12, ZS-FIN-CTO-002 T8 "alert
+  overdue correction and block close"; migration 000038).** Before, a settled transfer's journal and pair (B43, B49, B50)
+  and a return correction stopped by an outage (B47, B48) waited for a person to press Execute or correct again; nothing
+  said when one stayed undone.
+  1. **The queue** (`treasury_posting_work`, migration 000038), kept by database triggers so every writer (a request, the
+     payment-status and credit consumers, the resumer) keeps it right: a transfer is queued while it is settled,
+     cross-entity and not COMPLETED (`TRANSFER_POSTING`, `treasury_transfer_posting_outstanding`); a return while it is
+     CORRECTION_PENDING (`RETURN_CORRECTION`), PENDING on a retryable reason (`GL_UNAVAILABLE`, `IC_UNAVAILABLE`,
+     `PERIOD_UNAVAILABLE`, `WORKLOAD_IDENTITY_UNAVAILABLE`; `treasury_return_reason_retryable`) and WAITING for a person on
+     any other (a closed period, a missing mapping, a refusal: the resumer never retries those). Completion, a return to
+     the payer or reconciliation marks the row DONE; it is never deleted. Go and SQL keep one rule each, compared by a test
+     (`domain.PostingOutstanding`, `domain.ReturnPendingRetryable`). The row is operational, not material: nothing reads it
+     to authorize, and the facts stay on the transfer and the return and in their events.
+  2. **Triggers.** Recording a settlement, a leg's bank evidence (B49) or a person's correction attempt makes the work
+     due at once; the resumer's pass (every `TREASURY_POSTING_RESUMER_INTERVAL`, default 30 s) takes it. A periodic pass
+     also takes everything due by its backoff.
+  3. **One instance per item.** Due work is found across tenants through a SELECT-only scan policy
+     (`app.treasury_posting_scan`) and claimed in its tenant's transaction under a 2-minute lease (`lease_owner`: host,
+     process and a random part per claim); an attempt is cut off at 90 s, inside the lease; the finish is fenced on the
+     claim, so an instance whose lease lapsed records nothing. A nudge that arrives during an attempt is kept (the work is
+     due again at once instead of after its delay). The downstream steps are idempotent anyway (general-ledger-svc on the
+     transfer id, intercompany-accounting-svc on the journal, the return's `treasury-return:<id>`), and a person's Execute
+     running at the same moment is fenced by the transfer's status.
+  4. **What it runs.** A transfer: exactly Execute's steps after settlement (now one function both call), journal, pair,
+     COMPLETED, as treasury's workload with the transfer's lineage and no accountable person (B50 3); the
+     `ledger-posted` / `intercompany-paired` events name `system:treasury-svc:posting-resumer`. It never submits a
+     payment. A return: the correction its last person ran (`correction_accountable_by`), repeated in their name once
+     authorization-svc confirms they still hold `TREASURY_RETURN_CORRECT` on the paying entity; general-ledger-svc and
+     intercompany-accounting-svc are told that person as the accountable actor (B48); the attempt is recorded as made by
+     the resumer (`correction_attempted_by`) and accountable to the person (new `correction_accountable_by`, also on every
+     person's attempt and in the `correction-blocked` / `reconciled` events). Q12: "persist verifier/accountable actor
+     separately from service principal". A person whose grant was withdrawn, or a return with no person, waits.
+  5. **Only as the workload.** For a tenant still forwarding a person's principal (`TREASURY_WORKLOAD_FORWARD_TENANTS`, or
+     `TREASURY_WORKLOAD_IDENTITY=off`) the resumer does nothing (`forwarding_tenant`): there is no person to forward. Those
+     transfers still wait for Execute, and are still alerted.
+  6. **Backoff.** An outage (no envelope, a service or the period service not answering, authorization-svc down, a store
+     error, a timeout, anything unknown) is retried after `TREASURY_POSTING_RETRY_BASE` (1 min) doubling to
+     `TREASURY_POSTING_RETRY_MAX` (1 h), spread over the upper half of each delay; work held on something a person or
+     another service must fix (`bank_value_date_required`, `leg_value_dates_differ`, `accounting_period_not_open`,
+     `ledger_refused`, `intercompany_refused`, `workload_identity_refused`, `transfer_lineage_invalid`,
+     `cross_entity_classification_mismatch`, `forwarding_tenant`) is looked at again every hour, so a fix is picked up
+     without anyone pressing anything. A person's attempt starts a return's retries afresh. Each attempt's outcome, detail
+     and time are on the row (`last_outcome`, `last_detail`, `last_attempt_at`, `attempts`).
+  7. **Overdue alert.** A transfer still outstanding `TREASURY_POSTING_OVERDUE_AFTER` (default 24 h; interim, decision
+     user 2026-12-26) after treasury recorded its settlement is alerted once (per settlement): a Warn log, the counter
+     `treasury_posting_overdue_alerts_total`, and `treasury-transfer.became-posting-overdue` (schema 1.0.0, catalogued; a past-tense fact as ZS-EVENT-001 §5.1 requires; status, last outcome,
+     attempts) from the outbox in the same transaction as the row's `overdue_alerted_at`, written once. The gauge
+     `treasury_posting_overdue_transfers` counts them, alerted or not, until they complete. The clock starts when treasury
+     recorded the settlement, not at the bank's settlement time: a settlement reported days late is not overdue before
+     treasury could act; transfers already outstanding at migration count from their settlement. The alert notifies; the
+     close is held by the transfer's close blocker (B49, financial-close TR-05c4). It runs even with the resumer off.
+  8. **Switch.** `TREASURY_POSTING_RESUMER` `on` (default) or `off`, parsed strictly; off stops the attempts only. Every
+     duration setting is at least 1 s and the retry maximum not below its base, or the service does not start.
+  **Interim, reversible:** the 24-hour threshold; the retryable reasons; the backoff; the resumer on by default (it acts
+  only for tenants on treasury's workload, which is off by default). **Not here:** an overdue alert for return
+  corrections (they are listed in the recovery queue, `GET /v1/treasury/return-corrections`, with why); an operator
+  endpoint to list the queue (read `treasury_posting_work`); LISTEN/NOTIFY for sub-interval latency.
+  **Deploy:** migration 000038 backfills outstanding transfers and pending returns (a pending return's last person is its
+  accountable person); its down is refused once the resumer has made a return correction attempt
+  (`correction_accountable_by` is then the only record of the person it acted for). **Metrics:**
+  `treasury_posting_resumer_attempts_total{kind,outcome}`, `treasury_posting_resumer_failures_total` (store errors and
+  lost leases), plus the two above.
+  Tests: the rules (`internal/domain/tr05b3_posting_resumer_test.go`); settings (`internal/config/tr05b3_posting_resumer_test.go`);
+  the resumer's decisions, scheduling, waiting, failures, shutdown (`internal/postingresumer/resumer_test.go`); the steps
+  it runs, a forwarding tenant, nothing left, each thing that stops it, a return retried in its person's name and every
+  refusal before an attempt (`internal/handler/tr05b3_posting_resumer_test.go`); real Postgres: settlement and completion,
+  leg evidence and a nudge during an attempt, the lease and fenced finish, overdue once with its event, return queueing
+  and accountability, Go/SQL parity, every database guard, the application role under FORCE RLS, the backfill and the
+  down (also as the owner) (`internal/store/tr05b3_posting_work_test.go`). Mutation checks: 98 mutants, 95 caught,
+  3 equivalent (the return's status check, duplicated by the reason invariant; each overdue time filter alone, killed
+  together); 6 first-run survivors closed.
+
+- **B52. Every treasury refusal is an RFC 9457 problem document, and a Banking §4 condition carries its stable problem
+  type (tracker TR-18b1; ZS-SVC-E-001 §4 "Errors", ZS-API-001 §12 and §33).** Before, errors were
+  `{"error","message"}` with treasury's own codes as `application/json`, and none of §4's stable problem types appeared.
+  1. **The document.** `application/problem+json` (`internal/problem`, written through the shared
+     `identity-envelope/apicontract`) with §12's members: `type`, `title`, `status`, `detail` (the old `message`),
+     `instance` (`urn:zoikosuite:problem:<request id>`), `code`, `request_id`, `correlation_id`, `retryable` (true for
+     503, 429 and 504 only), plus `Cache-Control: no-store` and the `Zoiko-Request-Id`/`X-Request-Id` headers.
+     `request_id` is the id treasury's own logs carry (chi's, which honours an incoming `X-Request-Id`). Every one of the
+     300-odd refusals goes through it (`writeError` finds the request on the writer: `problem.Capture` is the innermost
+     router middleware), and so do the envelope refusal (`envelope_incomplete`, its `violations` and `service` kept), the
+     step-up refusal (`reason_codes`, `access_decision_id` kept), unknown routes (`route_not_found`) and wrong methods
+     (`method_not_allowed`).
+  2. **The codes are unchanged.** `code` is the same lower_snake_case code as before (§12: clients branch on it), and the
+     pre-9457 `error` member still carries it, for the console's `readErrorDetail` and any caller not yet reading `code`.
+     `message` is gone: its text is `detail`, which `readErrorDetail` already reads, and keeping both would print it twice.
+     No service parses treasury's error bodies (financial-close-svc, banking-connector-svc and the payment adapter branch
+     on the status only), so none changes.
+  3. **§4 types.** The eleven types are one shared list for the Banking domain (`zoiko.io/contract/banking`,
+     `ProblemType`: URI and fixed title per type), so every Banking service will publish the same type for the same
+     condition. Following §12's own example (type `domain-validation`, code `invoice_tax_point_invalid`), the §4 type is
+     the problem's `type` URI (`https://api.zoikosuite.com/problems/cash-source-stale`) and `code` stays the finer code.
+     A refusal that is no §4 condition keeps its code's own type URI. Treasury's mapping, listed only where the code is
+     that condition and nothing broader (interim, reversible: a later mapping changes only `type`):
+
+     | `code` | §4 type |
+     |---|---|
+     | `source_account_unverified`, `target_account_unverified` | `BANK_ACCOUNT_UNVERIFIED` |
+     | `cash_source_stale` | `CASH_SOURCE_STALE` |
+     | `protected_fields_changed`, `transfer_type_revoked`, `fee_policy_not_active` | `TREASURY_AUTH_INVALIDATED` |
+     | `prior_payment_unresolved` | `PAYMENT_OUTCOME_UNKNOWN` |
+     | `leg_evidence_conflict` | `FINAL_STATE_CONFLICT` |
+
+     Not mapped on purpose: `*_account_not_active` (a SUSPENDED or CLOSED account is not "unverified"),
+     `inbound_credit_reversed` (a reversed credit evidences nothing; it is no conflicting final state),
+     `payment_generation_superseded` (a resubmission, not a changed subject). The other six types are conditions of other
+     Banking services (connections, statements, normalization, reconciliation, payment subject and callbacks).
+  - **Not here (TR-18b2).** banking-connector-svc, bank-reconciliation-svc and the payment services still answer their
+    own bodies; each moves onto the same document and the shared list, with its own mapping.
+  - **Found and fixed.** `Dockerfile.dockerignore` left out `identity-envelope`, which the Dockerfile copies since
+    TR-05d4c, so the image could not build; it now keeps `identity-envelope` and `_contract`.
+  - **Not changed.** A few 503 refusals still put a store error's text in `detail` (`store_error`, as before in
+    `message`); a separate change, since the text is also what operators read today.
+  Tests: the shared list against §4's own list and order, URIs and titles (`_contract/banking/problems_test.go`); every
+  §12 member, the request ids through wrapping writers, retryable, extra members never replacing the contract, unknown
+  routes and methods, the mapping exactly as above, every mapped code written by a handler and every written code
+  lower_snake_case (`internal/problem/problem_test.go`); the envelope refusal (`internal/envelope/tr18b_problem_test.go`);
+  refusals through the real routes, a §4 type replacing the code's own, an outage retryable, the step-up members
+  (`internal/handler/tr18b_problem_test.go`). Mutation checks: 28 mutants, 28 caught (2 first-run survivors closed: a
+  §4 type equal to the code's own URI, the step-up members).
+- **B53. Treasury reads a downstream refusal's code and sentence from a problem document too (tracker TR-18b2c,
+  payment-initiation-adapter B19).** `readAnswer` (the BNK-06, ledger, intercompany and return-correction calls) decoded
+  only `error` and `message`. BNK-06 now refuses with an RFC 9457 document (`code`, `detail`, with `error` equal to `code`),
+  and before that put the sentence in `error` with the code beside it. The code is now `code`, then `error`; the sentence
+  `detail`, then `message`; members are read one by one, so one of another type (a numeric `code`) loses only itself.
+  general-ledger-svc's `{"error","detail"}` now also yields its detail in the logged and wrapped refusal; the codes it
+  matches on (`posting_rule_ambiguous`, `source_event_conflict`) are read as before. Behaviour still depends on the status
+  only. Tests: `internal/clients/tr18b2c_problem_answer_test.go` (problem document, the pre-B19 adapter body,
+  error/message, error/detail, a numeric code, detail over message, an empty code, not JSON).
+- **B54. A transfer is approved and released only against banking-connector-svc's certified bank and rail calendar, and
+  records the profile each relied on (tracker TR-15b4b; CTO directive ZS-FIN-CTO-003 Q4; banking-connector B19;
+  migration 000039).** Q4: "Before a certified versioned bank/rail calendar exists, allow drafts only, never real
+  dispatch. Banking-connector-svc owns timezone, holidays, cut-offs, value-date eligibility ... Check at approval and
+  dispatch. Distinguish requested value date from execution date; some rails cannot guarantee value date." Acceptance:
+  "Unknown calendar, stale profile, unsupported date, holiday or missed deadline refuses; no silent roll forward." Before,
+  B43/B44 refused every release with `cutoff_unverified` and approval checked no calendar.
+  1. **The question.** treasury asks `GET /v1/banking/rail-calendars/eligibility` (banking B19) about the paying bank
+     (the source account's `bank_identifier`, trimmed), the transfer's currency and its value date, as itself
+     (`X-Source-Channel: system`, no principal: the approver is not the reader of Banking's calendar), with the request's
+     correlation id; 3 s, retried on a network error or 5xx, circuit breaker (`clients.RailCalendarHTTPClient`,
+     `BANKING_CONNECTOR_SERVICE_URL`). treasury decides nothing about dates itself: the value date is the execution
+     date, and a refused date is never moved.
+  2. **Approval** of a PENDING_APPROVAL transfer: the store's own refusals that need no call come first
+     (`self_approval_forbidden`, `value_date_passed`); then the date must be eligible and its value date guaranteed (a
+     future date is fine). The profile id and content digest that answered are written with the approval
+     (`approval_rail_profile_id/_digest`) and are on `treasury-transfer.approved` (schema 1.1.0, with `value_date`).
+     Any other status asks nothing (the store refuses it as `invalid_transition`).
+  3. **Release** (Execute, after the type register and the fee policy, B44/B46): the approval must have bound a calendar
+     (else 409 `rail_calendar_not_bound`: approved before this row or around the service; cancel and raise it again);
+     then the calendar is asked again and the date must be eligible, **due today in the rail's time zone** (before its
+     cut-off; banking's clock) and guaranteed. The profile in force now is written with the submission
+     (`dispatch_rail_profile_id/_digest`, atomically with the status) and is on `treasury-transfer.submitted` (1.1.0).
+  4. **Answers** (RFC 9457, B52): a calendar refusal is 409 `rail_<reason>` (`rail_calendar_unknown`,
+     `rail_calendar_ambiguous`, `rail_date_not_covered` (the stale-profile case), `rail_date_in_past`,
+     `rail_non_business_day` (weekend, closure or holiday, named), `rail_cutoff_passed`, `rail_cutoff_unresolvable`);
+     409 `execution_date_not_today` (eligible, not today rail-local: released on that date); 409
+     `value_date_not_guaranteed`; 409 `rail_calendar_not_bound`; 503 `rail_calendar_unavailable` (no answer, a non-200, an
+     answer not about the question asked, an eligible answer naming no profile, or a reason treasury does not know:
+     nothing is approved or released). With no calendar wired, or no value date or bank identifier to ask about, 409
+     `cutoff_unverified` as before. Read models: `GET .../approval` and `.../execution` show `rail_calendar` (null when
+     none).
+  5. **Database** (migration 000039, trigger `trg_guard_treasury_transfer_rail`): the move into APPROVED needs a non-blank
+     approval pair (23514 `transfer_approved_rail_calendar`) and the move into SUBMITTED a non-blank release pair (23514
+     `transfer_submitted_rail_calendar`); otherwise neither pair changes, and an insert carries none. A resubmission
+     (RETURNED -> PENDING_APPROVAL) is a fresh maker-checker cycle: like the checker, authorizer and attempt id, both
+     pairs are cleared, and the database requires it (23514 `transfer_pending_rail_calendar_cleared`); each cycle's pairs
+     stay on its events. Rows approved or released before 000039 keep NULL; only the moves are checked. Down is refused
+     once a transfer records a calendar.
+  **Interpretations a reviewer may reverse (interim, not business policy):** (a) the release is decided by the profile
+  in force now, which may have superseded the approval's (a republished holiday list); both are recorded. Requiring the
+  same profile would block every release after any republication. (b) A rail that cannot guarantee the value date is
+  refused at approval and release (fail closed) until Treasury decides how such a payment may go (Q4 names the case and
+  gives no rule). (c) The calendar is keyed by the paying bank and the transfer currency; a route or rail choice per
+  transfer is not modelled.
+  **Known limitation (resolved by B55, TR-15b4c):** treasury's own UTC bounds (B43: not before the value date's UTC day;
+  `value_date_passed` after it) stayed an outer guard, stricter than the rail's local day. A rail east of UTC is released only from UTC midnight
+  of the value date (Asia/Tokyo: not before 09:00 local); after UTC midnight a same-day value date counts as passed for a
+  rail west of UTC (America/New_York: from 19:00 local), which matters only for a cut-off later than that. Fail closed,
+  never early; replacing the UTC bounds with the rail-local day is tracker TR-15b4c.
+  **Not covered:** payments other services send through BNK-06 (payment-run-svc, payroll-run-svc,
+  accounts-receivable-svc) do not pass treasury's Execute and do not ask the calendar yet: tracker TR-15b4d, for their
+  owners.
+  **Deploy:** treasury needs `BANKING_CONNECTOR_SERVICE_URL` (default `http://banking-connector-svc:8145`, the compose
+  address) and banking-connector-svc with B19 and its certified profiles; until Banking certifies a profile for a bank
+  and currency, its transfers stay drafts or pending (`rail_calendar_unknown`: Q4 "allow drafts only"). Approved
+  transfers from before this release need cancelling and raising again (`rail_calendar_not_bound`). **Rollback:** the application and migration 000039 go back together (the
+  older build approves without a calendar, which the trigger refuses); down is refused once any transfer records a
+  calendar, after which fix forward. **Frontend:** approval
+  and Execute can answer the codes in 4 (show the calendar's reason and detail; `execution_date_not_today`: show when it
+  can go; `rail_calendar_unavailable`: retry later); the approval and execution views can show the calendar profile.
+  Runbook: `docs/runbooks/tr15b4-rail-calendars.md` (treasury section).
+  Tests: `internal/domain/tr15b4_rail_calendar_test.go` (every decision and its order, each refusal reason and code, a
+  blank profile, message composition), `internal/clients/rail_calendar_test.go` (path, query, system channel with no
+  principal, correlation id, decode, non-200 / not JSON / empty / oversized / unreachable / cancelled, 5xx retried),
+  `internal/handler/tr15b4_rail_calendar_test.go` (approval asks the trimmed bank and binds; each refusal and its code;
+  nothing to check asks nothing; self-approval, passed date and a non-pending transfer ask nothing; release asks again,
+  records the profile beside the approval's; not due, cut-off, holiday, stale, not guaranteed, unavailable, unbound or
+  half-bound approval, type checked first, no calendar; read models), `internal/store/tr15b4_rail_calendar_store_test.go`
+  (unbound or half-bound approval and release refused and nothing changes; both bind; events carry the calendar and
+  value date; a resubmission clears and rebinds, events keep both cycles; raw SQL: every trigger rule alone, with
+  controls; 000039 down refused, then down/up/up with FORCE RLS kept). Existing tests approve and release through stand-in
+  calendars (`storeTestRail`, `eligibleRail`, `allowDispatch`). Mutation checks: 63 mutants, 62 caught; the first pass
+  left a non-200 answer that decodes as a decision and a release with half a calendar untested (both added). The one
+  survivor is equivalent (checking the due date only for a guaranteed rail: a non-guaranteed one is already refused).
+- **B55. A value date is a day in the paying rail's own time zone: the rail calendar's today decides approval and
+  release, and treasury refuses without asking only a date no time zone is on (tracker TR-15b4c; CTO directive
+  ZS-FIN-CTO-003 Q3, Q4).** Q4: "Banking-connector-svc owns timezone ... Check at approval and dispatch"; Q3: "Manual
+  distinct executor releases only within certified dispatch window." Before, treasury judged "today" by the UTC day
+  (B43, TR-15) in front of the calendar (B54), so a rail east of UTC could not release before UTC midnight of its value
+  date (Asia/Tokyo: 09:00 local), and a same-day date counted as passed from UTC midnight for a rail west of UTC
+  (America/New_York: from 19:00 local in winter, 20:00 in summer).
+  1. **The zone bounds** (`domain.ValueDatePassedEverywhere`, `ValueDateNotReachedAnywhere`, `IsTodaySomewhere`). Civil
+     time in use runs from UTC-12 to UTC+14, so a date is today somewhere from 10:00 UTC the day before until 12:00 UTC
+     the day after (50 hours). Outside that window no rail can be on the date, and treasury refuses without asking:
+     409 `value_date_passed` (past everywhere: create and amend 400, approval, execute) and 409 `value_date_not_reached`
+     (not yet today anywhere: execute). They replace the UTC-day checks (`ValueDatePassed`, `ValueDateNotReached`, removed).
+  2. **Inside the window the calendar decides**, in the rail's zone (banking B19): at approval, eligible (a date past
+     rail-local is 409 `rail_date_in_past`); at release, due today rail-local (else 409 `execution_date_not_today`, or
+     `rail_date_in_past`). So a Tokyo payment for the 15th is released from 00:00 Tokyo time (15:00 UTC on the 14th), and
+     a New York one until 24:00 New York time (04:00 UTC on the 16th in summer).
+  3. **The calendar's today is checked**, now that it decides: an eligible answer's `local_date` must be a real date that
+     is today somewhere by treasury's clock (else the two clocks disagree), not after the date asked about, and
+     `due_today` exactly when it is that date; otherwise the answer is no answer (503 `rail_calendar_unavailable`) and
+     nothing is approved or released.
+  4. **One instant.** The handler reads its clock once per request (`Handler.WithClock`, default `time.Now`): the zone
+     bounds, the calendar's answer check, the store's backstop (new `ApproveTreasuryTransferParams.At`; zero means now)
+     and the execution date use the same instant.
+  5. **Drafts.** Create and amend ask no calendar (Q4 "allow drafts only"), so they keep a date that is still today
+     somewhere (before: refused from UTC midnight); the approval asks the rail's calendar.
+  **What did not change:** the codes; the execution date sent to BNK-06 (the value date, compared as a date by the
+  adapter, which has no clock check); a transfer with no value date (before TR-15) still asks nothing and is refused
+  `cutoff_unverified`.
+  **Interpretation a reviewer may reverse:** the window is the zones in use (UTC-12 to UTC+14), not the rail's own zone
+  (treasury does not keep the rail's zone: Banking owns it); inside it, a transfer without a calendar answer is never
+  approved or released, so the window only decides which dates are worth asking about.
+  **Deploy:** nothing to configure. **Frontend:** the same codes, at new times: `value_date_passed` and
+  `value_date_not_reached` mean no time zone is on the date; `rail_date_in_past` and `execution_date_not_today` mean the
+  paying rail's zone is not. Show the rail's time zone and cut-off beside the value date (ZS-FIN-CTO-003, front end:
+  "value date, time zone/cutoff").
+  Tests: `internal/domain/tr15b4c_value_date_zones_test.go` (each bound to the second at UTC+14 and UTC-12, a clock read
+  in another zone, empty, unreadable and malformed dates), `internal/domain/tr15b4_rail_calendar_test.go` (no, unreadable
+  or implausible local date; eligible though past rail-local; due today on another day; not due on its own day),
+  `internal/domain/tr15_transfer_subject_test.go` (create keeps the date until 12:00 UTC the day after),
+  `internal/handler/tr15b4c_day_boundaries_test.go` (real zones through the production policy at fixed instants: Tokyo
+  released before UTC midnight, not before its own; New York released and approved after UTC midnight, refused after
+  its own; nothing asked outside the window; London on the UTC day; the store given the calendar's instant; create and
+  amend; every inconsistent today 503),
+  `internal/store/tr15b4_rail_calendar_store_test.go` (the store's bound at the approval's instant, to the second).
+  Existing tests whose "passed" date was the UTC day before now use two days before; the approval stand-in calendar
+  answers with a real today. Mutation checks: 46 of 46 caught (the first pass left the handler not passing its instant
+  to the store and amend reading the wall clock; closed by the approval and amend cases above).
+- **B56. An FX exposure is measured against the legal entity's functional currency from REF-01, names the currency it
+  is reported in, lists what it covers and says what it was translated at (tracker TR-17b1; ZS-SVC-E-001 BNK-10;
+  decision request T15a, T15b facts only, T15e, T15f label only).** BNK-10 takes "reporting currency" as a business
+  input and resolves "functional currency; monetary/non-monetary classification where relevant; approved
+  spot/forward/reference rates" itself; the Service Requirements catalogue's provenance class S: "Client may request
+  context but cannot override result". Before, the caller's `functional_currency` stood in for the functional currency,
+  so nothing refused an exposure in the entity's own currency, and a snapshot did not say what it covered or what rate
+  basis it used.
+  1. **Functional currency from REF-01** (`internal/ref01`): tenant-entity-registry-svc `GET /v1/entities/{id}`, the
+     entity's `default_currency_code` (the Canonical Data Model's "Default functional currency") and its
+     `record_version`. Asked after authorization on every exposure route (live view, scenario, calculate, refresh), and
+     never cached. An exposure in that currency: 422 `not_a_foreign_currency`, with nothing read or stored. No such
+     entity in the tenant (404 `NOT_FOUND`, or a record of another tenant or entity): 422 `legal_entity_not_found`.
+     Registry down, refusing, or answering something unusable (no version, a currency that is not three capitals): 503
+     `functional_currency_unavailable`, never the caller's currency in its place. Five failures in a row open a breaker
+     for 10 s; a not-found is an answer, not a failure.
+  2. **Reporting currency.** `reporting_currency` (query or body) is the currency the figures are translated into.
+     `functional_currency`, its former name, is still accepted with the same meaning, so no caller breaks. Both sent and
+     different: 400 `conflicting_fields`; neither: 400 `missing_fields`; a calculation's currencies must be three capital
+     letters: 400 `invalid_currency`. Snapshot reads (latest, as-of, maturity profile) accept either name without the
+     format check, so a snapshot stored before stays readable. The column `functional_currency` and the event field keep
+     their meaning (the reporting currency); responses and events add `reporting_currency` with the same value, and
+     `entity_functional_currency`, `entity_functional_currency_source` (`REF-01`) and `entity_functional_currency_version`.
+  3. **Coverage** (`domain.FXCoverage`): every source class BNK-10 names, in a fixed order. BANK_BALANCE, RECEIVABLE and
+     PAYABLE are `COUNTED`, classified `MONETARY` by ACC-10 control type (`CONTROL_TYPE_BANK`, `_AR`, `_AP`: the rule
+     general-ledger-svc migration 000021 applies); OBLIGATION, INTERCOMPANY, LOAN and FORECAST are `NOT_INTEGRATED`, each
+     with its reason. Facts only: which classes are material, and so whether a snapshot missing one may be published, is
+     decision T15b; publication is unchanged.
+  4. **Obligations leave the FX population.** obligations-svc records carry no amount and no currency, so they were
+     counted at 0, and an obligations-svc outage made every FX exposure 503. FX exposure now reads AR and AP only
+     (`Clients.GetFXExposureFlows`); the liquidity forecast still reads obligations and still fails closed on them. A flow
+     of a class the coverage does not count is refused (503), never counted unlisted.
+  5. **Rate basis**, with its sentence: `REF03_SPOT` (registry mode), `TREASURY_RECORDED` (treasury's own `fx_rates`,
+     which have no rate type), `IDENTITY` (exposure currency = reporting currency: nothing translated, no rate asked
+     for) and, on a scenario's hypothetical side, `HYPOTHETICAL` (never stored). Every bucket is translated at today's
+     rate, and the sentence says "this is not a forward valuation" (T15f: forward rates wait for that decision).
+  6. **Stored and shown.** Migration 000040 adds the five basis columns to `fx_exposure_snapshots`. A CHECK makes them
+     all present or all NULL, and when present: a REF-01 currency of three capitals that is not the exposure currency, a
+     non-empty coverage array, a known rate basis, `IDENTITY` exactly when nothing was translated. A BEFORE INSERT
+     trigger requires them on every new snapshot; a BEFORE UPDATE trigger makes them immutable. Rows written before keep
+     NULL, because nothing is backfilled (a guessed functional currency would be lineage nobody recorded); they read,
+     publish and are superseded as before. Down refuses while any snapshot records a basis. Lineage and the maturity
+     profile show the basis; `fx-exposure.calculated` carries all of it; `became-stale` and `published` carry
+     `reporting_currency` and `entity_functional_currency` (empty on a snapshot from before).
+  7. **Startup.** treasury's mTLS identity is provisioned whenever `TENANT_REGISTRY_MTLS_URL` is set (or
+     `AUTHZ_MTLS_ENABLED`), no longer only when `FX_RATE_SOURCE_MODE` is not `off`: every FX exposure reads the registry
+     (`cmd/server/registry.go`). REF-01 and REF-03 share one registry client, each read bounded by
+     `FX_RATE_REGISTRY_TIMEOUT`.
+  **Interpretations a reviewer may reverse:** the treasury view follows the entity default even where a parallel book's
+  functional currency differs (the Canonical Data Model; the Controller is asked to confirm, T15a); an entity's status
+  does not block an exposure; `functional_currency` is kept as an alias rather than renamed (no consumer found: no
+  frontend screen calls the FX routes and no service reads the events); obligations are removed rather than counted at
+  0; a stored `IDENTITY` snapshot whose entity currency is its exposure currency can no longer be refreshed (it is not a
+  foreign exposure).
+  **Deploy:** migration 000040 (additive). Outside local the registry's identity gate needs `TENANT_REGISTRY_MTLS_URL`
+  (compose sets it); without it every FX exposure answers 503 `functional_currency_unavailable`. With that URL set the
+  service now provisions its mTLS identity at startup even with rates `off`, so mtls-management-svc must be reachable
+  (compose: treasury waits for authorization-svc, which waits for it). **Frontend:** no screen calls the FX routes yet.
+  When one does: send `reporting_currency`; show the entity's functional currency, the coverage (each `NOT_INTEGRATED`
+  class with its reason) and the rate basis sentence beside the figures; handle 422 `not_a_foreign_currency` and
+  `legal_entity_not_found`, 503 `functional_currency_unavailable`, 400 `conflicting_fields` and `invalid_currency`.
+  Tests: `internal/ref01/entities_test.go` (headers, path escaping, UUIDs compared case-blind, every not-found and
+  unusable answer, oversized body, unreachable, the breaker and its cooldown, a not-found not tripping it),
+  `internal/domain/tr17b1_fx_basis_test.go` (coverage order, content and a fresh copy each call; counted categories;
+  currency form; basis sentences), `internal/clients/tr17b1_fx_flows_test.go` (AR and AP only, obligations never asked,
+  the liquidity forecast still failing closed on them), `internal/handler/tr17b1_fx_basis_test.go` (the basis in each
+  response, REF03_SPOT, IDENTITY with no rate asked, `not_a_foreign_currency` on all four routes with nothing read or
+  stored, every registry answer on all four routes, 403 on all four with the registry not asked, the parameter matrix,
+  the snapshot stored with its basis and shown in refresh, lineage and maturity profile, snapshots from before readable
+  by either name, the scenario's two bases, uncounted flow classes refused), `internal/store/tr17b1_fx_basis_test.go`
+  (round trip; the calculated, became-stale and published events, one from before naming no functional currency; eleven missing or inconsistent bases refused, the CHECK from raw SQL, each
+  column immutable while publishing still works, a row from before readable, publishable and superseded, down refused
+  then down and up), `cmd/server/registry_test.go` (identity provisioned for either peer, whatever the rate mode; the
+  registry client's URL, timeout and copied identity). Existing tests give their stand-in the REF-01 answer and their
+  sample calculations a basis; the events stay schema 1.0.0 (fields added, none changed, as TR-17 did). Mutation checks:
+  46 of 46 caught (the first pass left three uncaught: the calculation and scenario asking the registry before
+  authorization, closed by the 403 case on all four routes; the startup condition, closed by moving it into
+  `cmd/server/registry.go` with its test; `entity_functional_currency` on the became-stale and published events, closed
+  by the event cases above).
+
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
-REF-03 rate reads can go to the registry's mTLS listener with this service's own
+REF-01 and REF-03 reads can go to the registry's mTLS listener with this service's own
 client identity. The identity is provisioned from mtls-management-svc with the
 service's bootstrap token (`MTLS_BOOTSTRAP_TOKEN_PATH`, header
 `X-Mtls-Bootstrap-Token`, register M-01): the earlier client sent no token and
 would have been refused. It is provisioned when `AUTHZ_MTLS_ENABLED` is on, or
-when `TENANT_REGISTRY_MTLS_URL` is set and `FX_RATE_SOURCE_MODE` is not `off`;
-failing to provision then stops the service. docker-compose sets the mTLS URL,
+when `TENANT_REGISTRY_MTLS_URL` is set (since TR-17b1, B56, whatever
+`FX_RATE_SOURCE_MODE` is: every FX exposure reads the entity's functional
+currency there); failing to provision then stops the service. docker-compose sets the mTLS URL,
 the token volume (`mtls-bootstrap-keygen` issues the token) and adds the
-service to the registry's `MTLS_ALLOWED_CLIENTS`; with rates `off` nothing
-changes at boot. Test: `internal/mtls/bootstrap_test.go`.
+service to the registry's `MTLS_ALLOWED_CLIENTS`. Tests:
+`internal/mtls/bootstrap_test.go`, `cmd/server/registry_test.go`.

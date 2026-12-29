@@ -331,6 +331,14 @@ Controls/Controller/Audit. Until a threshold is set, every amendment needs an
 independent approver (S2). Still open: amounts are `float64` (R2R §30
 anti-pattern 6), as everywhere else in this service.
 
+**Update (2026-12-22, tracker PC-06a): the re-spread after recognition is
+built (B46).** CTO directive ZS-FIN-CTO-003 Q13 chose a prospective
+remaining-balance spread for a change in estimate under straight-line policy:
+the recognized periods are preserved and the revised total less what was
+recognized is spread over the remaining eligible periods, the last absorbing
+the residual. Any other change after recognition goes to the Controller. Q14
+kept an independent approver for every amendment.
+
 ### A4. Designated close journals cannot actually post in SOFT_CLOSE or CLOSE_REVIEW — Closed (2026-10-26)
 
 The kernel posting table quoted in `domain/period_state.go` gives CLOSE_REVIEW
@@ -2125,3 +2133,184 @@ currency, and the platform has nothing to backfill it from.
   four survivors (sides in different currencies, a recorded population missing live, the domain's reperform refusal,
   the engine evidence in the signed reliance), each closed by a test above. The one equivalent: the handler's reperform
   refusal, which the domain rule repeats with the same answer (kept so the refusal follows authorization).
+- **B45. From an approved cut-over an ACC-06 EXCEPTION run is reperformed, not certified on its explanation (tracker
+  PC-04a; CTO directive ZS-FIN-CTO-003 Q15).** Q15: "Require frozen-evidence reperformance before certifying any
+  EXCEPTION run from approved cutover. Explanation alone is not reperformance ... CertifyControlRun rejects EXCEPTION
+  ... Preserve older certificates, inventory deviations and risk-assess affected closes."
+  1. **Rule.** With `FINCLOSE_EXCEPTION_REPERFORM_FROM` (YYYY-MM-DD) set, certifying (not rejecting) an EXCEPTION run
+     recorded on or after it is refused, 409 `exception_requires_reperformance`, after the maker-checker refusals and
+     before the exception-resolution checks. Rejecting (FAILED) stays possible. A reperformance (PC-04) is a new run
+     and is certified on its own result. Runs recorded before the cut-over, and certifications already made, are not
+     touched. Unset (the default) is off: the cut-over is the owners' to approve, and an unreadable date stops the service.
+  2. **Reach.** Since PC-05 D3/PC-05a an ACC-06 run can be certified here only if its population is asserted, which only
+     an engine projection is, and that is certified in the engine (409 `engine_owns_control_lifecycle`). So today the
+     rule is defence in depth for the day ACC-06 runs are certified here, and it already decides what a certifier is
+     told for an explained EXCEPTION run: reperform it.
+  **Not built:** carrying timing items forward with evidence, expected clearing date and owner (Q15), which needs the
+  reperformance's evidence model (the engine's exception workflow owns it for AP/AR); the inventory of deviations and
+  risk assessment of affected closes (an operational step for Accounting).
+  **Deploy:** set `FINCLOSE_EXCEPTION_REPERFORM_FROM` at the approved cut-over. **Frontend:** certify on an EXCEPTION run
+  can answer 409 `exception_requires_reperformance`; offer reperform instead.
+  Tests: `internal/store/pc04a_exception_reperform_integration_test.go` (refused after the cut-over, not before, rejection
+  allowed, a matched run untouched, off when unset), `internal/config/config_reperform_test.go`. Mutation checks: 4 of
+  4 caught.
+
+- **B46. A schedule with recognized periods is re-spread for a change in estimate; anything else goes to the Controller
+  (tracker PC-06a; CTO directive ZS-FIN-CTO-003 Q13 "qualified option A" and Q14; migration `000038`).** Replaces B41's
+  refusal (409 `schedule_has_recognized_periods`, now removed) for the one case the directive allows. Now:
+  1. **Request.** Amend/modify take an optional `change_class`: `ESTIMATE_CHANGE`, `ERROR_CORRECTION`, `POLICY_CHANGE` or
+     `UNSPECIFIED` (the default; anything else is 400 `invalid_change_class`). It is part of the request fingerprint and
+     cannot be changed after the request (trigger). On a schedule with nothing recognized every class is accepted, as
+     before. Once a period is recognized only `ESTIMATE_CHANGE` is accepted; the others are 422 `routed_to_controller`
+     (an error or policy change is the Controller's, not a blind redistribution).
+  2. **The re-spread** (`domain.ComputeRespread`, integer cents). The recognized periods are preserved exactly as posted.
+     The revised total less the amount recognized is spread evenly over the *eligible* periods: the periods of the revised
+     horizon (`start_fiscal_period` + `period_count`) that are neither recognized nor closed to close journals
+     (`FiscalPeriod.CloseJournalsAllowed`; a period nobody registered is open, as for recognition). Each period gets
+     remaining / n rounded half up to the cent; the last eligible period takes what is left, so recognized + re-spread
+     equals the revised total exactly. Directive example: 2,400 less 300 over 9 periods gives eight of 233.33 and 233.36.
+     Refused with 422, and the amendment stays pending: `respread_balance_not_spreadable` (the balance is zero, negative,
+     or too small to give every period a positive amount), `respread_no_eligible_periods`,
+     `respread_recognized_outside_horizon` (the new period count would drop a recognized period).
+  3. **Approval** recomputes the re-spread under the schedule's row lock, from what is recognized and closed *then* (a
+     recognition in flight is waited for and preserved; a period closed since the request is skipped), and records it
+     on the amendment in the same transaction: `recognized_amount`, `recognized_periods`, `eligible_periods`. That row is
+     the version's evidence: what the version preserved, its effective periods, and who approved it (Q13 "version
+     schedule, effective period and prior recognition"). A CHECK refuses preserved periods on anything but an approved
+     change in estimate with a positive balance and disjoint, non-empty eligible periods. Independent approval is B41's,
+     unchanged (Q14: every amendment, no threshold, no self-approval; the terms are immutable after the request).
+  4. **Recognition** of a re-spread schedule takes the amount of an eligible period from the approved amendment of the
+     schedule's current version, never from total / period_count; a preserved period is a replay posted with the amount
+     it was recorded at; any other period is 422 `period_out_of_range`. The schedule completes when every recognized and
+     eligible period is recognized. A period recognized from replaced terms while the approval ran (its journal was being
+     posted) is not in the preserved set and still blocks the schedule (409 `schedule_spread_undecided`) for the
+     Controller.
+  5. **Event.** `future-periods-amended` carries `change_class`, `recognized_amount`, `recognized_periods` and
+     `eligible_periods`: accrual schema 1.1.0, prepayment 1.2.0.
+  **Not built:** a non-straight-line spread method (none exists in this service; adding one must route its schedules to
+  the Controller here); amounts are still `float64` at the API edge (A3), the re-spread itself is computed in cents.
+  **Frontend:** send `change_class` when amending a schedule that has recognized periods; show the approved
+  re-spread (`eligible_periods`) and route 422 `routed_to_controller` to the Controller. **Deploy:** migration `000038`
+  (additive; down refused once a re-spread is recorded).
+  Tests: `internal/domain/pc06a_respread_test.go` (the directive example, rounding, 5,000 random cases summing exactly,
+  every Controller route, closed periods and gaps across a year end), `internal/handler/pc06a_respread_test.go` (both
+  kinds end to end: preserved replay, 233.33 x 8 + 233.36, completion, out-of-range, key bound to the class),
+  `internal/store/pc06a_respread_integration_test.go` (two successive re-spreads on both kinds with the instances
+  untouched, every refusal, closed periods at approval, another tenant's closed period ignored, an in-flight recognition
+  preserved, raw-SQL guards, down/up). Mutation checks: 28 of 31 caught. The 3 survivors are equivalent: a zero balance
+  is also refused by the positive-last-period check; the spread-basis read without its tenant filter still finds only
+  this schedule (ids are UUID primary keys, and RLS applies); the respread CHECK's COALESCE cannot see NULL (every
+  column it reads is NOT NULL).
+
+- **B47. The close gates are set per legal entity and book: OFF, OBSERVE or ENFORCE (tracker PC-05b; CTO directive
+  ZS-FIN-CTO-002 D4 option B; migration `000039`; access-control `000078`).** Replaces the deployment-wide
+  `FINCTRL_CLOSE_GATE_MODE` and `SUBLEDGER_CONTROL_GATE_MODE` as the deciding setting. D4 gives the Controller the
+  legal-entity/book readiness list, Finance Controls the evidence check, and Platform the versioned mode; it says "default
+  deny on missing mode/invalid policy or inaccessible gate" and "never use deployment-wide toggle to weaken an already
+  enforced entity". Interim choices, each reversible by the owner named:
+  1. **Scope** (Platform; D4 names "tenant/entity/book"). A mode is recorded for tenant, `legal_entity_id`, `book_id` and
+     gate. `book_id` `''` is the entity-wide scope, as control runs already use it. A close is per entity, so it applies
+     the strictest of the entity-wide mode and every book's mode for that gate.
+  2. **Gates** (Platform). `FINANCIAL_CONTROL` (financial-control-svc's close gate) and `SUBLEDGER_CONTROL` (ACC-06's
+     required AR/AP/asset/inventory/project controls, which since PC-05a includes the engine's live confirmation). The
+     bank reconciliation gate keeps B16's rule (off only in ENV=local) and is not part of this register.
+  3. **Default deny** (D4, CTO). With no entity-wide mode, outside ENV=local the gate is ENFORCE (source `default_deny`).
+     An unknown mode counts as ENFORCE. If the modes cannot be read the close is refused (503), never treated as OFF.
+  4. **Production** (D4: "OFF/OBSERVE are non-production or provisional diagnostic only"; Controller and CTO). Only
+     ENV=local is non-production, the same rule as `BANK_RECON_GATE_MODE`. Elsewhere an OFF or OBSERVE request must carry
+     a future `provisional_until` (422 `provisional_required`); ENFORCE must not carry one (400). When the date passes the
+     gate is ENFORCE again (source `... (provisional period over)`) without anyone acting. **Open for the Controller/CTO:**
+     whether a hard close (lock) may run under an approved provisional OBSERVE/OFF at all, or only a soft close; today it
+     may, and the close evidence names the mode it ran under.
+  5. **OBSERVE** (D4's "observe-mode dry run"). The gate's checks still run and its upstream services are still asked.
+     What would have blocked, and a check that could not be made (`<gate>: not checked: <error>`), is recorded in the
+     close evidence as `observed_issues`; nothing blocks.
+  6. **Changes** (D4 "versioned"; "gate removal requires formal change control"). `POST /v1/close/gate-modes` records a
+     PENDING_APPROVAL request as the scope's next version (202); one pending request per scope (409
+     `close_gate_mode_pending`). Another principal approves (`/{mode_id}/approve`; 403 `self_approval_forbidden`) or
+     anyone with approve permission rejects with a reason (`/{mode_id}/reject`). A weakening, including the first OFF or
+     OBSERVE (no mode counts as ENFORCE), needs a `change_control_ref` (422 `change_control_required`). The approval
+     publishes `accounting.close-gate-mode.approved` 1.0.0. Rows are append-only. The database enforces the version
+     sequence, the change-control rule, requester ≠ approver, the decision shape and the provisional rules for any writer.
+     Actions `CLOSE_GATE_MODE_MANAGE` (STANDARD), `CLOSE_GATE_MODE_APPROVE` (HIGH), `CLOSE_GATE_MODE_VIEW` (STANDARD);
+     no role template grants them (IAM's decision).
+  7. **Environment variables** (D4 "never use deployment-wide toggle to weaken"). `FINCTRL_CLOSE_GATE_MODE` and
+     `SUBLEDGER_CONTROL_GATE_MODE` set to `enforce` (or any unreadable value) raise every entity's gate to ENFORCE; unset
+     or `off` lowers nothing. In ENV=local they are also the default for an entity with no mode, as before.
+  **Not decided here:** which entities and books go to OBSERVE or ENFORCE and when (the Controller's readiness list,
+  verified by Finance Controls). No modes are seeded.
+  **Deploy:** `ENV` defaults to `local` and the Kubernetes manifest does not set it, so a production deployment must set
+  `ENV` to anything else (the same precondition as B16) or every rule above that depends on "outside local" is off.
+  Outside ENV=local, after `000039` every entity's financial-control gate is ENFORCE until a mode is recorded,
+  so `FINCTRL_SERVICE_URL` must be reachable and the mandatory controls certified, or a provisional mode approved, before
+  the next close. The Kubernetes and compose settings keep `SUBLEDGER_CONTROL_GATE_MODE=enforce`, which keeps the
+  subledger gate ENFORCE for every entity (as before); set it to `off` only when the Controller wants per-entity
+  subledger OBSERVE.
+  **Frontend:** `subledger_control_gate` and `financial_control_gate` in the close evidence can be `observe`; new
+  evidence fields `gate_modes` (gate, mode, source) and `observed_issues`; new endpoints under `/v1/close/gate-modes`
+  (list and `/effective` take `?legal_entity_id=`) and the error codes above. Evidence signed before PC-05b is unchanged
+  (both fields are omitted when empty).
+  Tests: `internal/domain/pc05b_gate_mode_test.go` (every resolution branch), `internal/config/config_pc05b_test.go`,
+  `internal/handler/pc05b_gate_mode_test.go` (default deny, local fallback per gate, OBSERVE on each gate, expiry,
+  strictest book, unreadable modes, raising only, request validation, idempotency, maker-checker, permissions),
+  `internal/store/pc05b_gate_mode_integration_test.go` (versioning, events against the contract, tenant isolation,
+  concurrent approvals and requests, raw-SQL attacks on every database guard, stale request, migration down refused with
+  rows and clean without), access-control `registered_actions_test.go`. Mutation checks: 48 of 51 caught. The 3 survivors are equivalent: the
+  store's pending check, self-approval check and scope lock each have a database guard that gives the same answer (the
+  one-pending unique index, the `sod_` CHECK, and the unique index plus `FOR UPDATE` plus the approval trigger).
+
+- **B48. Treasury's close blockers are a close gate, TREASURY_TRANSFER, set per legal entity and book like the others
+  (tracker TR-05c4; CTO directive ZS-FIN-CTO-002 T8 and D4 option B; migration `000040`).** T8: "If debit precedes
+  credit, approved in-transit accounting is necessary for accurate cutoffs; otherwise hold accounting exception and block
+  affected close." treasury-svc lists, per legal entity and day, the settled cross-entity transfers that keep the
+  entity's books from closing (treasury B49, `GET /v1/treasury/close-blockers`): `JOURNAL_HELD` (the journal is not
+  posted: a leg's evidence or bank value date is missing, or it waits to be posted), `LEG_VALUE_DATES_DIFFER` (the
+  accounting exception) and `CREDIT_EVIDENCE_REVERSED` (posted on a credit Banking has since reversed). Until now nothing
+  read them, so a close could pass over them.
+  1. **The check.** The readiness check (hard close, reclose, the readiness view and the period mirror's check) asks
+     treasury for the entity's blockers through the period's last day (UTC), as the person closing (`X-Principal-Id`;
+     treasury requires `TREASURY_POSITIONS_VIEW` on the entity). Any blocker is one issue
+     `treasury_transfer_blocked: <n> cross-entity treasury transfer(s) blocking the close: transfer <id> <kind> from
+     <day>, <amount> <currency>: <treasury's reason>; ...` naming up to ten (then `and <n> more`). The issue is the
+     blocker; resolving it is treasury's (link the credit, post the journal) or, for different dates, Accounting's
+     in-transit policy, which does not exist yet.
+  2. **Fail closed.** treasury unreachable, not deployed, answering anything but 200, or answering about another entity
+     or day, without a blocker list, or with a blocker naming neither leg's entity as this one: the close is refused
+     (503 `readiness_check_failed`). treasury's 403 is reported as a permission (403
+     `treasury_close_blockers_not_permitted`), as GL's posting backlog is. "Nothing blocks" is only an empty list.
+  3. **The mode** (D4). The gate is in B47's register: `TREASURY_TRANSFER` modes are requested, approved, versioned and
+     published (`accounting.close-gate-mode.approved` 1.1.0 adds the gate) exactly as the other two; the strictest book
+     applies; OBSERVE asks treasury and records the findings (or `treasury_transfers: not checked: ...`) in
+     `observed_issues` without blocking; OFF does not ask. Default deny: outside ENV=local an entity with no mode is
+     ENFORCE; wired without the register (no ENV=local marker) it is ENFORCE too, never silently skipped. The close
+     evidence names the gate in `gate_modes` and, when treasury was asked,
+     `treasury_close_blockers_through` (the day); both are absent from evidence signed before TR-05c4.
+  4. **`TREASURY_TRANSFER_GATE_MODE`** (B47's rule for deployment settings): `enforce` (default) or `off`, which only
+     ENV=local accepts (startup refuses it elsewhere). In ENV=local it is the mode of an entity with no recorded mode;
+     set to `enforce` by name, or an unreadable value (logged), it raises every entity to ENFORCE and never lowers one.
+     The Kubernetes manifest leaves it unset so the Controller can approve a provisional per-entity OBSERVE.
+  **Interim, reversible:** the gate's day is the period's last calendar day in UTC, the same day treasury's blockers are
+  dated by (bank value dates and booking dates are calendar dates); the issue is one line per close, not one per
+  transfer (the evidence names the transfers); a blocker whose transfer is already resolved in treasury disappears on
+  the next check (nothing is stored here).
+  **Deploy:** migration `000040` (the gate CHECK; down refused once a TREASURY_TRANSFER mode is recorded, also as the
+  table's owner); treasury-svc with B49 first (before it, its `close-blockers` route answers 404, which refuses the
+  close). **Outside ENV=local, from release every entity's treasury gate is ENFORCE**: the people who close need
+  `TREASURY_POSITIONS_VIEW` on their entities, and any cross-entity transfer settled but not yet posted blocks the
+  close until treasury resolves it or the Controller approves a provisional OBSERVE with change control.
+  **Frontend:** the close and readiness screens show the new issue and the 403 code; the gate-mode screens offer
+  `TREASURY_TRANSFER`; the close evidence can carry `treasury_close_blockers_through`.
+  Tests: `internal/domain/tr05c4_treasury_blockers_test.go` (the issue text, ten named then the rest counted, the gate
+  name), `internal/clients/tr05c4_treasury_blockers_test.go` (request, headers, the UTC day, every malformed or refused
+  answer an error, the receiving entity's blocker counted), `internal/handler/tr05c4_treasury_gate_test.go` (default deny
+  blocks and names the transfer, the readiness view, nothing blocking recorded with the day, outage 503, permission 403,
+  no source, OBSERVE with a blocker and with no answer, OFF not asking, an expired OFF enforcing, the local default both
+  ways, the deployment raise, the strictest book, unreadable modes, the effective view and the request endpoint),
+  `internal/config/config_tr05c4_test.go`, `internal/store/tr05c4_treasury_gate_integration_test.go` (a treasury mode
+  approved and published against the 1.1.0 contract, an unknown gate refused by the database, 000040 down refused also
+  as the table's owner, then down/up; the contract's gate enum equals the domain's gates, because the shared contract
+  check `eventing/integration.ValidatePayload` does not read enums), `internal/handler/tr05c4_treasury_gate_modes_test.go`
+  (an unreadable treasury mode refuses the close and the effective view without asking treasury; the gate wired
+  without the register still blocks). Mutation checks: 38 mutants, all caught; the first run left 4 alive (the
+  unwired-register path, which was fail-open and now fails closed; the two unreadable-treasury-mode paths; the
+  contract enum) and 3 that did not compile, all fixed with the tests above.

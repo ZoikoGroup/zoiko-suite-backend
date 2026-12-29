@@ -16,10 +16,11 @@ import (
 	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
-	"zoiko.io/eventing/kafkaout"
 	"zoiko.io/eventing/integration"
+	"zoiko.io/eventing/kafkaout"
 	"zoiko.io/eventing/outbox"
 	"zoiko.io/eventing/signature"
+	"zoiko.io/identity-envelope/apicontract"
 	"zoiko.io/payment-status-svc/internal/authz"
 	"zoiko.io/payment-status-svc/internal/callbacks"
 	"zoiko.io/payment-status-svc/internal/config"
@@ -27,6 +28,7 @@ import (
 	"zoiko.io/payment-status-svc/internal/health"
 	"zoiko.io/payment-status-svc/internal/middleware"
 	"zoiko.io/payment-status-svc/internal/paymentinit"
+	"zoiko.io/payment-status-svc/internal/problem"
 	"zoiko.io/payment-status-svc/internal/statementevidence"
 	"zoiko.io/payment-status-svc/internal/store"
 )
@@ -167,9 +169,19 @@ func main() {
 	}
 
 	r := chi.NewRouter()
+	// Zoiko-Request-Id / X-Request-Id: a caller's valid id is kept, otherwise one
+	// is minted; every problem document carries it as request_id (TR-18b2d, B16).
+	r.Use(apicontract.RequestID)
 	r.Use(chimiddleware.RequestID)
 	r.Use(chimiddleware.RealIP)
 	r.Use(chimiddleware.Recoverer)
+	// So handlers' error writers find the request (request_id, correlation_id).
+	// Top level, not inside a group: the provider webhooks sit outside the
+	// tenant-context group and answer in problem+json too (B16).
+	r.Use(apicontract.CaptureRequest)
+	// Unknown routes and methods answer in problem+json too (B16).
+	r.NotFound(problem.NotFound)
+	r.MethodNotAllowed(problem.MethodNotAllowed)
 
 	r.Get("/healthz", health.HealthzHandler)
 	r.Get("/readyz", health.ReadyzHandler(pool))

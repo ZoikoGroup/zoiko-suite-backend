@@ -25,6 +25,7 @@ import (
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 	"zoiko.io/bank-reconciliation-svc/internal/ledger"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
+	"zoiko.io/bank-reconciliation-svc/internal/problem"
 
 	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
@@ -1163,11 +1164,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-type errorResponse struct {
-	Error  string `json:"error"`
-	Detail string `json:"detail,omitempty"`
-}
-
+// writeError answers a refusal as an RFC 9457 problem document (TR-18b2a,
+// B68): code is the stable code, detail the human text, and the request ids
+// come from the request apicontract.CaptureRequest stored on w.
 func writeError(w http.ResponseWriter, status int, code, detail string) {
-	writeJSON(w, status, errorResponse{Error: code, Detail: detail})
+	problem.WriteFor(w, status, code, detail)
 }

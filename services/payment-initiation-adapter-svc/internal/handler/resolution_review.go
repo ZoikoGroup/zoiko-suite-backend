@@ -27,19 +27,22 @@ import (
 func (h *Handler) writeReviewErr(w http.ResponseWriter, op string, err error) {
 	switch {
 	case errors.Is(err, domain.ErrAttemptNotFound):
-		writeError(w, http.StatusNotFound, "payment initiation attempt not found")
+		writeErrorCode(w, http.StatusNotFound, "attempt_not_found", "payment initiation attempt not found")
 	case errors.Is(err, domain.ErrResolutionProposalNotFound):
-		writeError(w, http.StatusNotFound, err.Error())
+		writeErrorCode(w, http.StatusNotFound, "resolution_proposal_not_found", err.Error())
 	case errors.Is(err, domain.ErrResolverIsCreator), errors.Is(err, domain.ErrReviewerIsProposer), errors.Is(err, domain.ErrReviewerIsCreator):
-		writeError(w, http.StatusForbidden, err.Error())
+		writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", err.Error())
 	case errors.Is(err, domain.ErrInvalidTransition):
-		writeError(w, http.StatusConflict, "attempt is not PENDING_UNKNOWN")
-	case errors.Is(err, domain.ErrResolutionPendingReview), errors.Is(err, domain.ErrResolutionProposalDecided),
-		errors.Is(err, domain.ErrResolutionProposalStale):
-		writeError(w, http.StatusConflict, err.Error())
+		writeErrorCode(w, http.StatusConflict, "invalid_transition", "attempt is not PENDING_UNKNOWN")
+	case errors.Is(err, domain.ErrResolutionPendingReview):
+		writeErrorCode(w, http.StatusConflict, "resolution_pending_review", err.Error())
+	case errors.Is(err, domain.ErrResolutionProposalDecided):
+		writeErrorCode(w, http.StatusConflict, "resolution_proposal_decided", err.Error())
+	case errors.Is(err, domain.ErrResolutionProposalStale):
+		writeErrorCode(w, http.StatusConflict, "resolution_proposal_stale", err.Error())
 	default:
 		h.log.Error(op+": store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 	}
 }
 
@@ -64,12 +67,12 @@ func (h *Handler) reviewTarget(w http.ResponseWriter, r *http.Request, action st
 func (h *Handler) ProposeResolution(w http.ResponseWriter, r *http.Request) {
 	var req domain.ResolveAmbiguousRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	req, err := domain.NormalizeResolution(req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeErrorCode(w, http.StatusBadRequest, "invalid_resolution", err.Error())
 		return
 	}
 	a, principalID, ok := h.reviewTarget(w, r, PaymentAttemptResolve)
@@ -77,7 +80,7 @@ func (h *Handler) ProposeResolution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if principalID == a.CreatedByPrincipalID {
-		writeError(w, http.StatusForbidden, domain.ErrResolverIsCreator.Error())
+		writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", domain.ErrResolverIsCreator.Error())
 		return
 	}
 	p, replayed, err := h.store.ProposeResolution(r.Context(), a.AttemptID, req, principalID)
@@ -100,7 +103,7 @@ func (h *Handler) ConfirmResolution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if principalID == a.CreatedByPrincipalID {
-		writeError(w, http.StatusForbidden, domain.ErrReviewerIsCreator.Error())
+		writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", domain.ErrReviewerIsCreator.Error())
 		return
 	}
 	updated, err := h.store.ConfirmResolution(r.Context(), a.AttemptID, chi.URLParam(r, "proposalID"), principalID, r.Header.Get("X-Correlation-ID"))
@@ -115,12 +118,12 @@ func (h *Handler) ConfirmResolution(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) DeclineResolution(w http.ResponseWriter, r *http.Request) {
 	var req domain.DeclineResolutionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	req.Reason = strings.TrimSpace(req.Reason)
 	if req.Reason == "" || len(req.Reason) > domain.MaxResolutionNoteLength {
-		writeError(w, http.StatusBadRequest, domain.ErrDeclineReasonRequired.Error())
+		writeErrorCode(w, http.StatusBadRequest, "decline_reason_required", domain.ErrDeclineReasonRequired.Error())
 		return
 	}
 	a, principalID, ok := h.reviewTarget(w, r, PaymentAttemptResolve)
@@ -128,7 +131,7 @@ func (h *Handler) DeclineResolution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if principalID == a.CreatedByPrincipalID {
-		writeError(w, http.StatusForbidden, domain.ErrReviewerIsCreator.Error())
+		writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", domain.ErrReviewerIsCreator.Error())
 		return
 	}
 	p, err := h.store.DeclineResolution(r.Context(), a.AttemptID, chi.URLParam(r, "proposalID"), principalID, req.Reason)

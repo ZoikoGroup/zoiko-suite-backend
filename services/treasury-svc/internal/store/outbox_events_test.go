@@ -201,13 +201,13 @@ func TestPgStore_Outbox_FXExposureSnapshot_EnqueuesCalculatedEvent(t *testing.T)
 	snap, err := testStore.CreateFXExposureSnapshot(ctx, domain.CalculateFXExposureParams{
 		TenantID: tenantID, LegalEntityID: legalEntityID, ExposureCurrency: "EUR", FunctionalCurrency: "USD",
 		NettingScope: "SINGLE_ENTITY:" + legalEntityID, ActorPrincipalID: "analyst-1", CorrelationID: "corr-outbox-fx-1",
-	}, domain.FXExposureCalculation{
+	}, withFXBasis(domain.FXExposureCalculation{
 		RateUsed: "1.08", RateAsOf: time.Now().UTC(), RateVersion: "rate-outbox-1", HasStaleComponent: false,
 		Buckets: []domain.FXExposureBucket{
 			{MaturityBucket: "0-30D", Category: "RECEIVABLE", ExposureCurrencyAmount: "1000", FunctionalCurrencyAmount: "1080"},
 		},
 		GrossExposureAmount: "1080", NetExposureAmount: "1080", AsOfTimestamp: time.Now().UTC(),
-	})
+	}))
 	if err != nil {
 		t.Fatalf("create snapshot: %v", err)
 	}

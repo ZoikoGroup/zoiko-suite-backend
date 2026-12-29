@@ -1562,3 +1562,203 @@ decisions a reviewer may want to reverse are B1–B19.
   Found, not changed here (tracker PC-03k): Reconcile takes no
   Idempotency-Key. A retried request that finds a break records a second
   RECONCILIATION_BREAK history row and publishes a second break-raised.
+
+- **B33. From an approved cut-over an unregistered account code can no longer be posted to (tracker PC-13, A9; CTO
+  directive ZS-FIN-CTO-003 Q16).** Q16: "Stop new unregistered raw-code configurations immediately; inventory each
+  tenant/entity/book's raw CreateJournal callers and historical registered=false entries. Register legitimate codes through
+  approved COA process ... activate reject account_not_registered at approved cutover. No bootstrap exception in
+  production ... Block unknown, inactive, nonposting, control-account restricted and wrong-book accounts on all posting
+  endpoints, imports and jobs ... Cutover only after dry run shows no unmapped eligible configurations; no rewriting
+  historic journals."
+  1. **Cut-over.** With `GL_REJECT_UNREGISTERED_ACCOUNTS_FROM` (YYYY-MM-DD) set, from that date (UTC) a journal line on
+     a code the chart does not register is refused 422 `account_not_registered`, naming the code, at the one choke
+     point every posting path uses (`checkAccountRestrictions`: create, copy, recurring generation, the journal controls,
+     and the accounting-event posting that creates journals); inactive, control-restricted and the rest keep their own
+     refusals. `GET .../posting-eligibility` answers `eligible=false` for an unregistered code from the same date.
+     Unset (the default) is off: the cut-over is the owners' to approve, after the dry run below; an unreadable date
+     stops the service. Historic journals are never touched.
+  2. **Already closed:** mapped postings (the nine services on `/v1/postings/events`) cannot reach an unregistered account
+     (mapping creation refuses it, ACC-02); and a journal that is already posted is not rewritten.
+  **Not built here (owners' steps before the date is set):** the inventory of raw-code callers and historic
+  `registered=false` postings (the observable signal from B19 is the source), registering the legitimate codes through the
+  chart's approval process, migrating financial-close's configured literal account codes to mappings, and the dry run. The
+  "stop new raw-code configurations immediately" part needs financial-close-svc to validate a configured code against
+  this eligibility answer when a schedule or rule is created: not built (tracker PC-13 follow-up). Wrong-book accounts
+  are refused by the existing scoped status check.
+  **Deploy:** set `GL_REJECT_UNREGISTERED_ACCOUNTS_FROM` at the approved cut-over. **Frontend:** journal create and copy
+  can answer 422 `account_not_registered`; show which code.
+  Tests: `internal/handler/pc13_unregistered_accounts_test.go` (off, before, at and after the cut-over; one
+  unregistered line among registered ones; registered codes unaffected; the eligibility answer), `internal/config/
+  config_unregistered_test.go`. Mutation checks: 4 of 4 caught.
+
+- **B34. Linked corrections on the posting-event command (tracker TR-05d1; CTO directive ZS-FIN-CTO-003 Q8, with the
+  Q9 line semantics and the Q11 closed-period refusal; migration 000044).** Q8: "GL owner extends POST
+  /v1/postings/events with versioned corrects_journal_id, original line allocations, correction_type, correction_reason,
+  evidence_ref and immutable event identity. EXACT_REVERSAL only if every original line/dimension/currency is exactly
+  reversed and no previous correction; otherwise ADJUSTMENT ... locks residual by original line and currency, validates
+  cumulative principal under concurrency. Same event + same hash returns prior result; differing hash conflicts." The
+  command is the legacy one (A21 deprecates it); the directive extends it on purpose, so it is extended, not replaced.
+  1. **Request.** An optional `correction` object (`corrects_journal_id`, `correction_type` EXACT_REVERSAL or
+     ADJUSTMENT, `correction_reason`, `evidence_ref`, all required when present: 400 `invalid_correction`) and, per line,
+     `corrects_line_id`, the original line the line reverses (400 `invalid_line` without a correction). A line that
+     reverses an original line takes that line's account (Q9: never re-resolved from today's mappings) unless it names a
+     `mapping_key`, which books that part elsewhere (the directive's withheld fee: `TREASURY_TRANSFER_RETURN_FEE`); it is
+     allocated to the original line either way. A line with neither is refused; a line with only a mapping key reverses
+     nothing and is allowed in an ADJUSTMENT only.
+  2. **Checks, all before anything is recorded** (so a refused correction leaves no failed execution to block the
+     close), then again inside the posting transaction with the original locked `FOR UPDATE`: the original exists for
+     the tenant (404), is FINALIZED (409 `correction_original_not_posted`: pending, and REVERSED, journals are not
+     corrected), same legal entity and currency (422 `correction_scope_mismatch`), not dated before it (422
+     `correction_date_before_original`), each line one positive amount on the side opposite its original line, the
+     journal balances, at least one line is allocated (422 `invalid_correction_line`), and the cumulative allocation of
+     each original line stays within the line (409 `correction_exceeds_residual`). The type is derived and must match
+     what was sent: exact = first correction, every line reversed in full, to its own account, no other lines (422
+     `correction_not_exact_reversal` / `correction_is_exact_reversal`). Account restrictions and the close gate (soft
+     close override, hard close refused) apply exactly as to an ordinary event; a period sealed in the ledger is refused
+     by the seal fence inside the transaction (Q11: "Closed period refuses automated posting"; routing to the
+     Controller is the caller's, TR-05d3).
+  3. **Posting.** One transaction: the correcting journal is written FINALIZED (type REVERSAL for an exact reversal,
+     ADJUSTMENT otherwise; `correction_of_journal_id` the original; book and reporting basis inherited from the
+     original; dimensions and counterparty copied from each reversed line, and tax and provenance fields too when it
+     stays on the same account), with its `journal_corrections` link and one `journal_correction_allocations` row per
+     allocated line, the period fence, the ledger entries and the seal; `journal.posted` for the correcting journal and
+     `journal.adjusted` (ZS-EVENT-001 §19's own name) for the original, carrying the allocations. The original is
+     never changed and stays FINALIZED. `correction_kind` is left empty: it says why a journal was corrected
+     (ERROR_CORRECTION, ...), which the event does not say.
+  4. **Idempotency.** The `source_event_id` is the identity. Repeated with the same request (compared in full, as
+     recorded) it answers the prior execution; with anything different, 409 `source_event_conflict`. Ordinary events
+     keep their behaviour (the prior result, whatever the repeat says). A transaction that fails after the execution
+     is recorded is replayed by `POST /v1/postings/{execution_id}/reprocess`, which checks again against the journal
+     as it then is.
+  5. **The database enforces it** (as the application role, FORCE RLS on both tables): an allocation must join a line
+     of the correcting journal to a line of the original, on the opposite side, for that line's whole amount, in the
+     original's currency, within what remains of the original line (the original header is locked while it is
+     checked, so concurrent corrections serialise); an EXACT_REVERSAL link must be the first (and only) one; links and
+     allocations are append-only; and a journal with links cannot be set REVERSED (the whole-journal reversal answers
+     409 `journal_has_corrections`). The down migration refuses once a correction is recorded.
+  6. `GET /v1/journals/{journal_id}/corrections` (GL_POSTING_VIEW) lists the links with their allocations and, per
+     original line, its amount, what is corrected and what remains, all read from one snapshot.
+  **Found and fixed here:** `insertJournal` never wrote `correction_of_journal_id`, so the DRAFT journal from
+  `RequestCorrection` lost its link to the journal it corrects once stored; it is now written for both paths.
+  **Not here (tracker TR-05d2/TR-05d3/TR-05d4):** the paired intercompany correction (Q10); treasury turning a verified
+  return (TR-05e) into this event, with `treasury-return:<return_id>` as the source identity, gross/fee/net from the
+  evidence (Q9: never inferred), CORRECTION_PENDING when a mapping is missing, and Controller routing for a closed
+  period (Q11); and the treasury workload identity (Q12: treasury still forwards the human principal). "Versioned":
+  the fields are optional additions to the existing request and response, so no new contract version is cut; a breaking
+  change would need one. Interim and reversible: the exact-reversal rule, the 409/422 split, inheriting the
+  original's book.
+  **Deploy:** migration 000044. **Frontend:** a posted journal can show its corrections and residuals from the new GET;
+  the reverse action can answer 409 `journal_has_corrections`.
+  Tests: `internal/domain/tr05d_correction_test.go`, `internal/handler/tr05d_correction_test.go`,
+  `internal/store/tr05d_correction_integration_test.go` (the directive's 390 + 10 / 400 example end to end, residuals,
+  replay and conflict, over-correction, exact reversal, every refusal writing nothing, closed and sealed periods, ten
+  concurrent corrections consuming exactly the residual, every database guard and row security as the application role,
+  the event payloads against their schemas, the down migration, and the store called directly: replay by source, the
+  planner given earlier corrections, the database backstop reported as the refusal). Mutation checks: 39 of 40 caught
+  (1 equivalent: a correction after an earlier one can never be a full reversal, so ignoring "no prior correction"
+  changes nothing); the snapshot-read mutant is caught by the ten-way race test over repeated runs.
+- **B35. treasury-svc posts its return corrections under its own identity, on a workload port (tracker TR-05d4b; CTO
+  directive ZS-FIN-CTO-003 Q12; migration 000045; access-control 000081).** Q12: "Use short-lived treasury workload
+  credentials, audience/scope limited to treasury posting commands ... GL/IC must verify independently ... persist
+  verifier/accountable actor separately from service principal; reject arbitrary event or manual journal access."
+  1. **The workload port.** `WORKLOAD_MTLS_ENABLED=true` serves the same router a second time over mutual TLS on
+     `WORKLOAD_MTLS_PORT` (default 8449; certificate from mtls-management-svc, renewed in place), to the certificate
+     names in `WORKLOAD_CLIENTS` (default `treasury-svc`; any other: 403 `workload_not_registered`). Every request must
+     carry the workload's own identity envelope (identity-context, TR-05d4a): verified against identity-context's keys
+     for audience `general-ledger-svc` only, bound to the presented certificate (`cnf x5t#S256`), its session checked
+     with identity-context and refused when that cannot be done (fail closed: 503 `identity_status_unavailable`), a
+     service account's (`workload_identity_required`), issued to the same workload as the certificate
+     (`workload_identity_mismatch`), for one tenant (`workload_tenant_required`), and to one of the workload's routes
+     (`workload_scope`): treasury-svc gets `GET /v1/journals/{id}`, `GET /v1/postings/by-source` and
+     `POST /v1/postings/events`, nothing else. The plaintext listener is unchanged; the port only narrows.
+  2. **What treasury may do there**, checked in the handler whatever the route allows: a linked correction only
+     (`workload_scope` for an ordinary event or a soft-close override: a closed period is the Controller's, Q11), under
+     its own source events (`treasury-return:<return_id>`, else `workload_source`), of a journal an accounting event
+     posted (its source event's execution is an EVENT execution that wrote it; a manual journal, even one carrying a
+     source id, or an approved manual journal's: `workload_scope`), authorized as `GL_TREASURY_RETURN_CORRECT` on the
+     entity. The same action and journal rule apply to its two reads; a person's reads and posting are unchanged
+     (`GL_POSTING_EXECUTE`). Evidence and reason stay required as for anyone (B34).
+  3. **The accountable actor.** A workload's correction names `correction.accountable_actor_id`, the person who pressed
+     "correct" (required; trimmed; at most 255; not the workload principal: 400 `invalid_accountable_actor`).
+     `journal_corrections` records it apart from `created_by_principal_id` (the workload's service-account principal),
+     with `created_by_workload`; a person's correction records the person as both (a person naming someone else: 400).
+     The reprocess of a workload's failed correction keeps the person it named; the person reprocessing is the creator.
+     The read and `journal.adjusted` carry both (optional properties, schema 1.0.0 unchanged). The database enforces it:
+     an accountable actor on every new correction (one inserted with neither actor nor workload is a person's and names
+     its creator, so code deployed before the migration keeps posting during the rollout; NOT VALID: earlier rows, which
+     a person posted, are read as their creator), never blank or padded, and a workload's correction names someone other than the workload; append-only
+     as before. The down migration refuses while a correction records an accountable person apart from its creator
+     (row security lifted around the check, as in 000044, so the table owner sees every row).
+  **Interim and reversible:** the route list and source namespace are code (one workload); the journal rule ("an
+  accounting event posted it") is GL's reading of "reject manual journal access". **Operator steps** (identity-context
+  RUNBOOK §13): enrol `workload:treasury-svc` in the tenant; create the tenant's authorization-svc workload binding for
+  that principal with audience `*` (the binding holds one audience and treasury calls two services, each of which pins
+  its own) and actions `GL_TREASURY_RETURN_CORRECT` and `INTERCOMPANY_TREASURY_RETURN_CORRECT`; grant the action on the
+  paying entities. **Treasury's side:** TR-05d4c (treasury B48: it calls this port per tenant, with no fallback to forwarding). **Not here:** `GET /v1/journals/{id}` still has no authorization
+  check for a person (unchanged, noted for the owner).
+  **Deploy:** migration 000045 (before the code, which writes the new columns; the old code keeps working on it);
+  access-control 000081; the
+  identity-envelope module is now a build dependency (Dockerfile copies it). **Frontend:** a correction shows its
+  accountable person and, when present, the workload.
+  Tests: `internal/workload/workload_test.go` (real mutual TLS: the workload reaches its routes as itself; 15 refusals;
+  a certificate from another authority; an ended or uncheckable session), `internal/handler/tr05d4_workload_test.go`
+  (the correction as itself, 17 refusals each recording nothing, reads, a person's actor, the reprocess, the routes),
+  `internal/store/tr05d4_workload_integration_test.go` (real Postgres as the application role: columns, event against
+  its schema, every guard, the down migration's refusal and a down/up over a correction recorded in between).
+  Mutation checks (with intercompany B18): 57 of 58 caught; equivalent: removing the original journal's tenant check
+  in `authorizeEventPosting`, which the correction's own check (`precheckCorrection`) repeats.
+- **B36. treasury-svc posts a settled cross-entity transfer's own journal under its own identity (tracker TR-05b1; CTO
+  directive ZS-FIN-CTO-003 Q12; migration 000046; access-control 000083).** Q12: "short-lived treasury workload
+  credentials, audience/scope limited to treasury posting commands ... GL/IC must verify independently ... system-
+  generated settlement records provider evidence and authorization lineage; reject arbitrary event or manual journal
+  access". Until now the workload port (B35) admitted treasury only for return corrections, so a settled transfer's
+  journal still needed a person (treasury forwarding their principal) and nothing could post it automatically (TR-05b).
+  1. **What the workload may post**, checked in the handler whatever the route allows: an ordinary event only when it
+     is exactly the transfer's two lines, a credit to `TREASURY_TRANSFER_SOURCE` and a debit to
+     `TREASURY_TRANSFER_TARGET` of the same positive amount (any other key, a third line, a line with both sides, a
+     zero amount, unequal amounts: 403 `workload_scope`); never a soft-close override (`workload_scope`; a closed period
+     is the Controller's, Q11); under the transfer's id, a canonical lower-case UUID (`workload_source`), the same
+     source a person's posting of the transfer uses; with its lineage (below; 400 `invalid_lineage`); authorized as
+     `GL_TREASURY_TRANSFER_POST` on the entity. Another workload has no ordinary event (`workload_scope`). Corrections
+     keep B35's rules.
+  2. **No second journal, no borrowed answer.** An execution already recorded under the transfer's id (a person posted
+     it before the switch, or an earlier attempt's answer was lost) is the workload's answer only when it posted the
+     same transfer journal: an EVENT execution whose recorded request (000014) is the same entity, currency, keys and
+     amount and not a correction. Anything else, including an execution with no recorded request, is 409
+     `source_event_conflict` without the other journal's id, so the workload cannot read another source's posting by
+     naming its id. A person's replay is unchanged.
+  3. **Lineage, no person** (Q12; decision of 2026-12-26: "lineage, no person"). Nobody presses a button for an
+     automatic posting, so nobody is named accountable. The request carries `lineage`: `authorizations` (role,
+     principal_id; the transfer's maker, approver, authorizer, executor) and `evidence` (kind, ref; the payment attempt,
+     each leg's bank evidence), 1 to 16 of each, roles and kinds `^[A-Z][A-Z0-9_]{0,63}$`, values trimmed and at most
+     255, none twice. A person's request, or a correction, carrying lineage: 400 `invalid_lineage`. The execution
+     records `created_by_workload` (also on a workload's correction's execution) and `lineage`; both are in
+     `GET /v1/postings/by-source` and the posting answer. `journal.posted` is unchanged (the lifecycle path's payload
+     names the journal only).
+  4. **Reads.** A transfer's execution (any source outside `treasury-return:`) is read by the workload under either
+     `GL_TREASURY_TRANSFER_POST` or `GL_TREASURY_RETURN_CORRECT` (the return correction reads the journal it corrects;
+     an authorization outage on the first is an outage, not a fall-through); a return's own execution only under
+     `GL_TREASURY_RETURN_CORRECT`. `GET /v1/journals/{id}` now answers `source_execution_kind` (EVENT when an accounting
+     event's execution wrote the journal under its source event; absent for a manual journal, even one carrying a
+     source id), which intercompany-accounting-svc reads before letting the workload pair the journal (its B19); an
+     execution that cannot be read is 503, as the intercompany-account lookup already is.
+  5. **Database.** `posting_executions.created_by_workload` (trimmed, non-blank) and `lineage` (an object with non-empty
+     `authorizations` and `evidence` arrays, only with a workload; a missing key is refused, not read as NULL), both
+     written once (a trigger refuses any change; the status still moves). The down migration refuses once a workload
+     has recorded an execution (row security lifted around the check, as in 000045).
+  **Interim and reversible:** the one allowed event shape and the source rule are code (one workload); "same transfer
+  journal" compares entity, currency, keys and amount, not the period (a person's earlier posting in another period is
+  still that transfer's journal). **Operator steps:** add `GL_TREASURY_TRANSFER_POST` to the tenant's authorization-svc
+  workload binding for `workload:treasury-svc` (with B35's actions and intercompany B19's
+  `INTERCOMPANY_TREASURY_TRANSFER_PAIR`) and grant it on the paying entities. **Treasury's side:** TR-05b2 (posts and
+  pairs a settled transfer as the workload), TR-05b3 (the resumer). **Deploy:** migration 000046 before the code (which
+  writes the columns); access-control 000083. **Frontend:** a posting execution shows its workload and lineage; a
+  journal can show whether an accounting event posted it.
+  Tests: `internal/domain/tr05b1_system_posting_test.go` (the lineage's bounds), `internal/handler/
+  tr05b1_workload_transfer_test.go` (the transfer journal as itself with its lineage and replay, a person's earlier
+  posting returned, 20 refusals each recording nothing, the grant and outage, another workload, lineage from a person
+  or on a correction, 9 conflicting earlier executions, reads under either action, the journal's source execution),
+  `internal/store/tr05b1_workload_transfer_integration_test.go` (real Postgres as the application role: the posting,
+  replay, a person's posting returned, another tenant, every guard, written once, row security, the down migration's
+  refusal also as the table's owner and a down/up over an execution recorded in between). Mutation checks (with
+  intercompany B19 and access-control 000083/000084): 100 mutants, 98 caught; the two left are equivalent (a third line, and a zero credit: each is refused by another check in the same loop). The first run left 12: the entity the grant is checked on, a wrong credit key, a duplicate piece of evidence, an empty evidence list, an empty workload name, renaming the workload, FORCE row security after a successful down, and four rules an earlier check in the request path hid (corrects_line_id, a prior correction, a workload with no correction namespace, a workload with no transfer); each now has a test, three of them direct (`internal/handler/tr05b1_workload_internal_test.go`).

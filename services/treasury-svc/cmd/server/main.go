@@ -34,6 +34,9 @@ import (
 	"zoiko.io/treasury-svc/internal/health"
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
 	"zoiko.io/treasury-svc/internal/mtls"
+	"zoiko.io/treasury-svc/internal/postingresumer"
+	"zoiko.io/treasury-svc/internal/problem"
+	"zoiko.io/treasury-svc/internal/ref01"
 	"zoiko.io/treasury-svc/internal/ref03"
 	"zoiko.io/treasury-svc/internal/stalewatch"
 	"zoiko.io/treasury-svc/internal/store"
@@ -175,11 +178,9 @@ func main() {
 	}))
 
 	var authzClient authz.Client
-	var mtlsHTTPClient *http.Client // treasury's mTLS identity, when provisioned; reused for REF-03
-	// treasury's mTLS identity is provisioned when any peer is reached over mTLS: authorization-svc
-	// (AUTHZ_MTLS_ENABLED) or tenant-entity-registry-svc (TENANT_REGISTRY_MTLS_URL, used for REF-03 rates when
-	// FX_RATE_SOURCE_MODE is not off). Asked for and not obtained, the service does not start.
-	if cfg.AuthzMTLSEnabled || (cfg.TenantRegistryMTLSURL != "" && cfg.FXRateSourceMode != "off") {
+	var mtlsHTTPClient *http.Client // treasury's mTLS identity, when provisioned; reused for REF-01 and REF-03
+	// Asked for and not obtained (mtlsIdentityNeeded), the service does not start.
+	if mtlsIdentityNeeded(cfg) {
 		var err error
 		mtlsHTTPClient, err = mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "treasury-svc", platformScopeID,
 			loadMTLSBootstrapToken(cfg.MTLSBootstrapTokenPath, log))
@@ -195,7 +196,12 @@ func main() {
 	}
 	clientsWrapper := clients.New(cfg.APServiceURL, cfg.ARServiceURL, cfg.ObligationsServiceURL, log)
 	transferClients := clients.NewTransferClients(cfg.PaymentAdapterServiceURL, cfg.LedgerServiceURL, cfg.IntercompanyServiceURL, cfg.AccountingPeriodURL, log)
+	stopWorkloadIdentity := startWorkloadIdentity(cfg, transferClients, log)
 	bankingConnectorClient := clients.NewBankingConnectorHTTPClient(cfg.BankingConnectorServiceURL)
+	// TR-15b4b (ZS-FIN-CTO-003 Q4): banking-connector-svc's certified bank and rail calendar, asked at approval and at
+	// release. With no certified profile for a bank and currency it answers calendar_unknown, so nothing is approved or
+	// released for it (fail closed); an unreachable calendar is a 503, never an eligible date.
+	railCalendar := clients.NewRailCalendarHTTPClient(cfg.BankingConnectorServiceURL)
 	var currencyClient handler.CurrencyClient
 	if cfg.CurrencyRegistryURL != "" {
 		currencyClient = currency.New(cfg.CurrencyRegistryURL)
@@ -235,24 +241,31 @@ func main() {
 	// actor, correlation and — on material writes — an idempotency key.
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
+	// TR-18b (B52): every refusal is an RFC 9457 problem document. Innermost, so each handler's writer carries its
+	// request (request_id, correlation_id, instance); unknown routes and wrong methods answer the same way.
+	r.Use(problem.Capture)
+	r.NotFound(problem.NotFound)
+	r.MethodNotAllowed(problem.MethodNotAllowed)
 
 	h := handler.New(pgStore, authzClient, clientsWrapper, transferClients, bankingConnectorClient, log, currencyClient).
 		WithTokenization(tokenizer, cfg.TokenizationEnforced).
-		// ZS-FIN-CTO-003 Q1/Q4: release checks the transfer type register; with no certified calendar yet, a transfer
-		// whose type is in order is still refused (cutoff_unverified). No bank value dates yet: cross-entity journals
-		// are held (Q18).
-		WithDispatchPolicy(handler.NewTypeRegisterDispatchPolicy(pgStore))
+		// ZS-FIN-CTO-003 Q1/Q4: release checks the transfer type register, the fee policy and the certified rail calendar
+		// (due today, rail-local, before the cut-off); approval checks the calendar too (TR-15b4b).
+		WithDispatchPolicy(handler.NewTypeRegisterDispatchPolicy(pgStore, railCalendar)).
+		WithRailCalendar(railCalendar).
+		// TR-05c3 (Q18, T8): a cross-entity journal is posted on the bank value date both legs' evidence carries; until
+		// then it is held, and legs on different dates hold it as an accounting exception.
+		WithBankValueDates(pgStore).
+		WithTransferLegs(pgStore).
+		// TR-05d3: a verified return's general-ledger and intercompany correction, sent as treasury's own workload
+		// (TR-05d4c, TREASURY_WORKLOAD_IDENTITY) or, for a tenant still on the interim, with the caller's principal.
+		WithReturnCorrections(pgStore, transferClients)
+	registryURL, registryHTTP := registryClient(cfg, mtlsHTTPClient, log)
+	// TR-17b1 (B56): every FX exposure is measured against the legal entity's functional currency from REF-01.
+	h.WithEntityFunctionalCurrencies(ref01.New(registryURL, registryHTTP))
 	// BNK-10 exchange rates: REF-03 (FX_RATE_SOURCE_MODE=registry) or treasury's own fx_rates (off).
 	if cfg.FXRateSourceMode == "registry" {
-		registryURL, hc := cfg.TenantRegistryURL, &http.Client{Timeout: cfg.FXRateRegistryTimeout}
-		if cfg.TenantRegistryMTLSURL != "" && mtlsHTTPClient != nil {
-			clone := *mtlsHTTPClient
-			clone.Timeout = cfg.FXRateRegistryTimeout
-			registryURL, hc = cfg.TenantRegistryMTLSURL, &clone
-		} else {
-			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set TENANT_REGISTRY_MTLS_URL and MTLS_BOOTSTRAP_TOKEN_PATH)")
-		}
-		rates := ref03.New(registryURL, hc, cfg.FXRateMaxAgeDays)
+		rates := ref03.New(registryURL, registryHTTP, cfg.FXRateMaxAgeDays)
 		h.WithFXRates(rates)
 		// TR-08: cash positions translate other currencies at the same source (direct pair only).
 		h.WithCashTranslationRates(rates)
@@ -262,6 +275,29 @@ func main() {
 		log.Warn("FX_RATE_SOURCE_MODE is not registry: a cash position excludes every balance not in its reporting currency and cannot be published while it holds one (TR-08)")
 	}
 	handler.RegisterRoutes(r, h)
+
+	// ── 5b. Posting resumer (tracker TR-05b3) ─────────────────────────────────
+	// Posts a settled cross-entity transfer's journal and pair, and retries a return correction pending on an outage,
+	// as treasury's workload (tenants still forwarding a person's principal are left to Execute / correct); alerts a
+	// transfer not posted within TREASURY_POSTING_OVERDUE_AFTER of settling. It stops with the relay: claimed work
+	// keeps its lease until it lapses, then the next process takes it.
+	pr := cfg.PostingResumer
+	go postingresumer.New(pgStore, h, postingresumer.Config{Enabled: pr.Enabled, Interval: pr.Interval,
+		OverdueAfter: pr.OverdueAfter, RetryBase: pr.RetryBase, RetryMax: pr.RetryMax},
+		postingresumer.NewMetrics(prometheus.DefaultRegisterer), log).Run(relayCtx)
+	prometheus.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "treasury_posting_overdue_transfers", ConstLabels: prometheus.Labels{"service": "treasury-svc"},
+		Help: "Settled cross-entity transfers not yet completed longer than TREASURY_POSTING_OVERDUE_AFTER after settlement.",
+	}, func() float64 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		n, err := pgStore.CountOverduePostings(ctx, pr.OverdueAfter)
+		if err != nil {
+			log.Warn("posting overdue stats unavailable", zap.Error(err))
+			return math.NaN()
+		}
+		return float64(n)
+	}))
 
 	// ── 4c. BankStatementAccepted consumer (BNK-08) ─────────────────────────
 	// Subscribes to banking-connector-svc's own events topic (not ours) for
@@ -303,6 +339,23 @@ func main() {
 	}
 	paymentStatusInbox.SetRegion(cfg.EventResidencyRegion)
 	go events.NewPaymentStatusConsumer(log, pgStore, paymentStatusInbox).Run(paymentStatusConsumerCtx, paymentStatusReader)
+
+	// ── 4e. Inbound transfer credit consumer (TR-05c3 ← banking-connector D5) ─
+	// Banking's confirmed inbound settlements classified TRANSFER (and their reversals), kept so a person can link one
+	// as a transfer's credit leg. Same non-fatal-broker posture as above.
+	inboundCreditConsumerCtx, stopInboundCreditConsumer := context.WithCancel(context.Background())
+	defer stopInboundCreditConsumer()
+	inboundCreditReader := kafka.NewReader(kafka.ReaderConfig{
+		Brokers: cfg.Kafka.Brokers,
+		Topic:   cfg.Kafka.BankStatementEventsTopic,
+		GroupID: cfg.Kafka.InboundTransferCreditConsumerGroupID,
+	})
+	inboundCreditInbox, err := inbox.New(pgStore, events.InboundTransferCreditConsumerName, inbox.DefaultConfig())
+	if err != nil {
+		log.Fatal("inbound-transfer-credit consumer: inbox", zap.Error(err))
+	}
+	inboundCreditInbox.SetRegion(cfg.EventResidencyRegion)
+	go events.NewInboundTransferCreditConsumer(log, pgStore, inboundCreditInbox).Run(inboundCreditConsumerCtx, inboundCreditReader)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────
 	healthH := health.New(pool, log)
@@ -346,6 +399,7 @@ func main() {
 	// may still commit events. Anything not delivered stays in the outbox
 	// for the next process — stopping loses nothing.
 	cancelRelay()
+	stopWorkloadIdentity()
 	select {
 	case <-relayDone:
 	case <-shutdownCtx.Done():

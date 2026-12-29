@@ -24,19 +24,20 @@ import (
 //
 // ACC-08 §11: "Material manual schedule changes require independent approval". R2R §29 leaves the materiality matrix to
 // Finance Control and none exists, so every amendment is approved by someone other than its requester (fail closed). A
-// schedule with recognized periods is not amended: the re-spread is an Accounting decision (tracker PC-06a).
+// schedule with recognized periods is amended only for a change in estimate (change_class ESTIMATE_CHANGE): the periods
+// recognized are preserved and the rest is re-spread (tracker PC-06a); anything else is the Controller's (422).
 
 func (h *Handler) AmendFutureSchedule(w http.ResponseWriter, r *http.Request) {
 	var req domain.AmendFutureScheduleRequest
-	h.requestScheduleAmendment(w, r, domain.ScheduleKindAccrual, &req, func() (float64, int, string) {
-		return req.TotalAmount, req.PeriodCount, req.Reason
+	h.requestScheduleAmendment(w, r, domain.ScheduleKindAccrual, &req, func() (float64, int, string, string) {
+		return req.TotalAmount, req.PeriodCount, req.Reason, req.ChangeClass
 	})
 }
 
 func (h *Handler) ModifyPrepayment(w http.ResponseWriter, r *http.Request) {
 	var req domain.ModifyFutureScheduleRequest
-	h.requestScheduleAmendment(w, r, domain.ScheduleKindPrepayment, &req, func() (float64, int, string) {
-		return req.TotalAmount, req.PeriodCount, req.Reason
+	h.requestScheduleAmendment(w, r, domain.ScheduleKindPrepayment, &req, func() (float64, int, string, string) {
+		return req.TotalAmount, req.PeriodCount, req.Reason, req.ChangeClass
 	})
 }
 
@@ -100,7 +101,7 @@ func (h *Handler) scheduleLegalEntity(r *http.Request, kind, scheduleID string) 
 // depend on the schedule's state (status, recognized periods, another pending amendment, If-Match) run in the store under
 // the schedule's lock, after the Idempotency-Key lookup, so a retry of a request that succeeded is replayed even if the
 // schedule has moved on since.
-func (h *Handler) requestScheduleAmendment(w http.ResponseWriter, r *http.Request, kind string, req any, terms func() (float64, int, string)) {
+func (h *Handler) requestScheduleAmendment(w http.ResponseWriter, r *http.Request, kind string, req any, terms func() (float64, int, string, string)) {
 	k := h.scheduleKind(kind)
 	scheduleID := chi.URLParam(r, "id")
 	idempotencyKey, ok := requireIdempotencyKey(w, r)
@@ -110,10 +111,19 @@ func (h *Handler) requestScheduleAmendment(w http.ResponseWriter, r *http.Reques
 	if !decodeJSON(w, r, req) {
 		return
 	}
-	total, periodCount, reason := terms()
+	total, periodCount, reason, changeClass := terms()
 	if total <= 0 || periodCount < 1 {
 		writeError(w, http.StatusBadRequest, "invalid_amount", k.invalidAmount.Error())
 		return
+	}
+	changeClass = strings.TrimSpace(changeClass)
+	if !domain.ValidChangeClass(changeClass) {
+		writeError(w, http.StatusBadRequest, "invalid_change_class",
+			"change_class must be ESTIMATE_CHANGE, ERROR_CORRECTION, POLICY_CHANGE or UNSPECIFIED")
+		return
+	}
+	if changeClass == "" {
+		changeClass = domain.ChangeClassUnspecified
 	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
@@ -139,7 +149,7 @@ func (h *Handler) requestScheduleAmendment(w http.ResponseWriter, r *http.Reques
 
 	a := &domain.ScheduleAmendment{
 		AmendmentID: uuid.NewString(), ScheduleKind: kind, ScheduleID: scheduleID,
-		TotalAmount: total, PeriodCount: periodCount, Reason: reason,
+		TotalAmount: total, PeriodCount: periodCount, Reason: reason, ChangeClass: changeClass,
 		ProposedByPrincipalID: principalID, ProposedAt: time.Now().UTC().Truncate(time.Microsecond),
 	}
 	requestHash := requestFingerprint(struct {
@@ -147,7 +157,8 @@ func (h *Handler) requestScheduleAmendment(w http.ResponseWriter, r *http.Reques
 		TotalAmount      float64
 		PeriodCount      int
 		Reason           string
-	}{kind, scheduleID, total, periodCount, reason})
+		ChangeClass      string
+	}{kind, scheduleID, total, periodCount, reason, changeClass})
 	if _, err := h.store.RequestScheduleAmendment(correlatedFrom(withIfMatch(r), r, ""), a, idempotencyKey, requestHash); err != nil {
 		h.writeScheduleAmendmentErr(w, err, k.writeErr)
 		return
@@ -236,8 +247,14 @@ func (h *Handler) listScheduleAmendments(w http.ResponseWriter, r *http.Request,
 // writeScheduleAmendmentErr answers the amendment outcomes and hands everything else to the kind's own writer.
 func (h *Handler) writeScheduleAmendmentErr(w http.ResponseWriter, err error, fallback func(http.ResponseWriter, error)) {
 	switch {
-	case errors.Is(err, domain.ErrScheduleHasRecognizedPeriods):
-		writeError(w, http.StatusConflict, "schedule_has_recognized_periods", string(domain.ErrScheduleHasRecognizedPeriods))
+	case errors.Is(err, domain.ErrScheduleChangeRoutedToController):
+		writeError(w, http.StatusUnprocessableEntity, "routed_to_controller", string(domain.ErrScheduleChangeRoutedToController))
+	case errors.Is(err, domain.ErrRespreadBalanceNotSpreadable):
+		writeError(w, http.StatusUnprocessableEntity, "respread_balance_not_spreadable", string(domain.ErrRespreadBalanceNotSpreadable))
+	case errors.Is(err, domain.ErrRespreadNoEligiblePeriods):
+		writeError(w, http.StatusUnprocessableEntity, "respread_no_eligible_periods", string(domain.ErrRespreadNoEligiblePeriods))
+	case errors.Is(err, domain.ErrRespreadRecognizedOutsideHorizon):
+		writeError(w, http.StatusUnprocessableEntity, "respread_recognized_outside_horizon", string(domain.ErrRespreadRecognizedOutsideHorizon))
 	case errors.Is(err, domain.ErrScheduleAmendmentPending):
 		writeError(w, http.StatusConflict, "schedule_amendment_pending", string(domain.ErrScheduleAmendmentPending))
 	case errors.Is(err, domain.ErrScheduleAmendmentNotFound):

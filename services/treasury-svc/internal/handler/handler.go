@@ -14,6 +14,7 @@ import (
 
 	"zoiko.io/treasury-svc/internal/domain"
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
+	"zoiko.io/treasury-svc/internal/problem"
 	"zoiko.io/treasury-svc/internal/tokenization"
 )
 
@@ -38,7 +39,7 @@ type Store interface {
 	ApproveTreasuryTransfer(ctx context.Context, p domain.ApproveTreasuryTransferParams) (*domain.TreasuryTransfer, error)
 	AuthorizeTreasuryTransfer(ctx context.Context, p domain.AuthorizeTreasuryTransferParams) (*domain.TreasuryTransfer, error)
 	RejectTreasuryTransfer(ctx context.Context, p domain.RejectTreasuryTransferParams) (*domain.TreasuryTransfer, error)
-	MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string) (*domain.TreasuryTransfer, error)
+	MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string, rail domain.RailCalendarEvidence) (*domain.TreasuryTransfer, error)
 	MarkTransferLedgerPosted(ctx context.Context, tenantID, transferID, sourceJournalID, actorPrincipalID string) (*domain.TreasuryTransfer, error)
 	MarkTransferIntercompanyPaired(ctx context.Context, tenantID, transferID, intercompanyEntryID, actorPrincipalID string) (*domain.TreasuryTransfer, error)
 	CompleteSettledTransfer(ctx context.Context, tenantID, transferID string) (*domain.TreasuryTransfer, error)
@@ -130,6 +131,8 @@ type Clients interface {
 	GetOutstandingObligations(ctx context.Context, tenantID, legalEntityID, currencyCode string) (domain.Decimal, domain.Decimal, error)
 	GetForecastedInflows(ctx context.Context, tenantID, legalEntityID, currencyCode string) (domain.Decimal, error)
 	GetLiquidityForecastData(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error)
+	// GetFXExposureFlows is the receivables and payables an FX exposure counts (TR-17b1: not obligations).
+	GetFXExposureFlows(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error)
 }
 
 // TransferClients defines BNK-09's outbound calls to
@@ -137,7 +140,11 @@ type Clients interface {
 // intercompany-accounting-svc — see internal/clients/bnk09_clients.go.
 type TransferClients interface {
 	SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, paymentKey, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string, executionDate time.Time) (string, error)
-	PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error)
+	// lineage is the transfer's (TR-05b2): required when TransferPostingIdentity is WORKLOAD, not sent otherwise.
+	PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string, lineage *domain.PostingLineage) (string, error)
+	// TransferPostingIdentity is how the tenant's transfer journals and pairs reach those services (TR-05b2):
+	// domain.CorrectionIdentityWorkload or domain.CorrectionIdentityForwarded.
+	TransferPostingIdentity(tenantID string) string
 	// TR-16b: the journal's accounting period from accounting-period-svc (REF-05), and the journal
 	// general-ledger-svc already committed for a transfer, if any.
 	ResolvePostingPeriod(ctx context.Context, tenantID, legalEntityID string, date time.Time) (domain.PostingPeriod, error)
@@ -214,6 +221,9 @@ type Handler struct {
 	// fxRates (FX_RATE_SOURCE_MODE=registry) is REF-03: exposure is translated at its approved SPOT rate and
 	// treasury's own fx_rates take no new rates. nil reads treasury's own table, as before.
 	fxRates FXRates
+	// entityCurrencies (TR-17b1) is REF-01: the legal entity's functional currency an FX exposure is measured against;
+	// nil answers every exposure calculation 503.
+	entityCurrencies EntityFunctionalCurrencies
 	// cashRates (TR-08) is REF-03's direct SPOT rate cash positions
 	// translate other currencies at; nil excludes them (partial position).
 	cashRates CashTranslationRates
@@ -221,6 +231,19 @@ type Handler struct {
 	// cross-entity journals.
 	dispatch       DispatchPolicy
 	bankValueDates BankValueDates
+	// rails (TR-15b4b, tr15b4_rail_calendar.go): the certified bank and rail calendar approvals are checked against; nil
+	// approves nothing.
+	rails RailCalendar
+	// now (TR-15b4c) is the clock a transfer's dates are decided by: the same instant is checked against the zone bounds,
+	// asked of the calendar and held by the store.
+	now func() time.Time
+
+	// returnCorrections and returnCorrectionClients (TR-05d3, tr05d3_return_correction.go): nil answers 503.
+	returnCorrections       ReturnCorrectionStore
+	returnCorrectionClients ReturnCorrectionClients
+
+	// transferLegs (TR-05c3, tr05c3_leg_evidence.go): nil answers 503.
+	transferLegs TransferLegStore
 }
 
 func New(store Store, authz AuthZClient, clients Clients, transferClients TransferClients, banking BankingConnector, log *zap.Logger, currency CurrencyClient) *Handler {
@@ -232,7 +255,14 @@ func New(store Store, authz AuthZClient, clients Clients, transferClients Transf
 		banking:         banking,
 		currency:        currency,
 		log:             log,
+		now:             time.Now,
 	}
+}
+
+// WithClock sets the clock transfer dates are decided by (TR-15b4c: tests of the day boundaries in each time zone).
+func (h *Handler) WithClock(now func() time.Time) *Handler {
+	h.now = now
+	return h
 }
 
 // WithTokenization wires the key-management-svc client RegisterBankAccount,
@@ -279,6 +309,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/transfers/{transferID}/cancel", h.CancelBeforeSubmission)
 		r.Post("/transfers/{transferID}/mark-returned", h.MarkTransferReturned)
 		r.Post("/transfers/{transferID}/resolve", h.ResolveTreasuryTransfer)
+		r.Get("/transfers/{transferID}/legs", h.GetTransferLegs)
+		r.Post("/transfers/{transferID}/legs/credit", h.LinkTransferCreditEvidence)
+		r.Get("/close-blockers", h.ListTreasuryCloseBlockers)
 		// ZS-FIN-CTO-003 Q1: the transfer type register.
 		r.Get("/transfer-types/enablements", h.ListTypeEnablements)
 		r.Post("/transfer-types/enablements", h.ProposeTypeEnablement)
@@ -296,6 +329,11 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/transfers/{transferID}/returns/{returnID}/evidence", h.RecordTransferReturnEvidence)
 		r.Post("/transfers/{transferID}/returns/{returnID}/verify", h.VerifyTransferReturn)
 		r.Post("/transfers/{transferID}/returns/{returnID}/dispute", h.DisputeTransferReturn)
+		// TR-05d3: a return's fee breakdown, its accounting correction, and the recovery queue.
+		r.Post("/transfers/{transferID}/returns/{returnID}/breakdown", h.RecordTransferReturnBreakdown)
+		r.Post("/transfers/{transferID}/returns/{returnID}/breakdown/verify", h.VerifyTransferReturnBreakdown)
+		r.Post("/transfers/{transferID}/returns/{returnID}/correct", h.CorrectTransferReturn)
+		r.Get("/return-corrections", h.ListReturnCorrections)
 		// Wave 11b — the live fingerprint payment-initiation-adapter-svc
 		// re-fetches to verify a BNK-09-originated PrepareAttempt, same
 		// idiom as payment-authorization-svc's own GET /authorizations/{id}.
@@ -907,9 +945,9 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	_ = json.NewEncoder(w).Encode(data)
 }
 
+// writeError answers a refusal as an RFC 9457 problem document (TR-18b, B52):
+// code is the stable code, msg the detail, and the request ids come from the
+// request problem.Capture stored on w. See internal/problem.
 func writeError(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]string{
-		"error":   code,
-		"message": msg,
-	})
+	problem.WriteFor(w, status, code, msg)
 }

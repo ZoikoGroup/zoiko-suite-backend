@@ -188,13 +188,13 @@ func (s *PgStore) createEntry(ctx context.Context, entry *domain.IntercompanyEnt
 				intercompany_entry_id, tenant_id, source_legal_entity_id, target_legal_entity_id,
 				source_journal_id, target_journal_id, amount, currency_code,
 				counterparty_amount, counterparty_currency_code, fiscal_period, dimensions,
-				match_status, created_at, updated_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9::numeric, $10, $11, $12, $13, $14, $15)
+				match_status, created_at, updated_at, created_by_workload
+			) VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9::numeric, $10, $11, $12, $13, $14, $15, $16)
 			ON CONFLICT (tenant_id, source_journal_id) DO NOTHING
 		`, entry.IntercompanyEntryID, tenantID, entry.SourceLegalEntityID, entry.TargetLegalEntityID,
 			entry.SourceJournalID, entry.TargetJournalID, string(entry.Amount), entry.CurrencyCode,
 			string(entry.CounterpartyAmount), entry.CounterpartyCurrencyCode, entry.FiscalPeriod, entry.Dimensions,
-			entry.MatchStatus, entry.CreatedAt, entry.UpdatedAt)
+			entry.MatchStatus, entry.CreatedAt, entry.UpdatedAt, entry.CreatedByWorkload)
 		if err != nil {
 			return err
 		}
@@ -252,7 +252,7 @@ var intercompanyEntryColumns = `
 	disputed_at, disputed_by_principal_id, dispute_reason,
 	resolved_at, resolved_by_principal_id, resolution_note, resolution_outcome,
 	closed_at, closed_by_principal_id, close_reason,
-	created_at, updated_at`
+	created_at, updated_at, created_by_workload`
 
 func scanIntercompanyEntry(row pgx.Row, entry *domain.IntercompanyEntry) error {
 	return row.Scan(
@@ -263,7 +263,7 @@ func scanIntercompanyEntry(row pgx.Row, entry *domain.IntercompanyEntry) error {
 		&entry.DisputedAt, &entry.DisputedByPrincipalID, &entry.DisputeReason,
 		&entry.ResolvedAt, &entry.ResolvedByPrincipalID, &entry.ResolutionNote, &entry.ResolutionOutcome,
 		&entry.ClosedAt, &entry.ClosedByPrincipalID, &entry.CloseReason,
-		&entry.CreatedAt, &entry.UpdatedAt,
+		&entry.CreatedAt, &entry.UpdatedAt, &entry.CreatedByWorkload,
 	)
 }
 

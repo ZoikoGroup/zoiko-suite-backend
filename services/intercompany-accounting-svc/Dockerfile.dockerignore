@@ -2,5 +2,6 @@
 *
 !intercompany-accounting-svc
 !eventing
+!identity-envelope
 intercompany-accounting-svc/deployments
 **/*_test.go

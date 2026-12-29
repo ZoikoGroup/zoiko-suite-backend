@@ -1,5 +1,5 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.canonical-transaction.confirmed (banking-connector-svc, schema 1.0.0). A NORMALIZED canonical transaction on an ACCEPTED statement: the point at which it is bank evidence other services may act on (tracker PY-06). Enqueued once per transaction by whichever of NormalizeTransaction, ReNormalizeTransaction or AcceptStatement completes the pair. Declared, not inferred.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.canonical-transaction.confirmed (banking-connector-svc, schema 1.1.0; 1.1.0 adds the optional bank value date, TR-05c1). A NORMALIZED canonical transaction on an ACCEPTED statement: the point at which it is bank evidence other services may act on (tracker PY-06). Enqueued once per transaction by whichever of NormalizeTransaction, ReNormalizeTransaction or AcceptStatement completes the pair. Declared, not inferred.",
   "properties": {
     "amount": {
       "description": "Exact signed decimal text, never a JSON number: negative is money out of the account, positive is money in.",
@@ -38,10 +38,16 @@
       "type": "string"
     },
     "transaction_date": {
+      "description": "The statement line's booking date (posted_date); the bank's value date is value_date.",
       "format": "date-time",
       "type": "string"
     },
     "transaction_id": {
+      "type": "string"
+    },
+    "value_date": {
+      "description": "The bank's value date of the statement line, YYYY-MM-DD (TR-05c1). Absent when the bank gave none: the value date is then unknown, and the booking date is never used in its place.",
+      "format": "date",
       "type": "string"
     }
   },

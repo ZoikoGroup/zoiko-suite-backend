@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -16,7 +17,7 @@ import (
 )
 
 // Tracker PC-06 (SPEC_DEVIATIONS A3): an accrual or prepayment schedule's terms change only through an amendment a second
-// person approves; a schedule with recognized periods is not amended (PC-06a); recognition waits while an amendment is
+// person approves; a schedule with recognized periods is re-spread only for a change in estimate (PC-06a); recognition waits while an amendment is
 // pending. The stub below mirrors the store's rules so the handler's wiring can be tested; the rules themselves are tested
 // against Postgres in internal/store/pc06_schedule_amendment_integration_test.go.
 
@@ -31,6 +32,9 @@ type stubSchedule struct {
 	amendable       [2]string
 	notFound        error
 	invalid         error
+	// PC-06a: the first period, and the recognized amounts the re-spread preserves.
+	start           string
+	recognizedCents []domain.RecognizedPeriod
 }
 
 func (s *stubStore) stubScheduleOf(kind, id string) (stubSchedule, bool) {
@@ -40,22 +44,28 @@ func (s *stubStore) stubScheduleOf(kind, id string) (stubSchedule, bool) {
 			return stubSchedule{notFound: domain.ErrPrepaymentNotFound}, false
 		}
 		rec := map[string]int{}
+		var cents []domain.RecognizedPeriod
 		for _, i := range s.prepaymentRecognitions[id] {
 			rec[i.FiscalPeriod] = i.ScheduleVersion
+			cents = append(cents, domain.RecognizedPeriod{Period: i.FiscalPeriod, Cents: int64(math.Round(i.RecognizedAmount * 100))})
 		}
 		return stubSchedule{&p.Status, &p.TotalAmount, &p.PeriodCount, &p.ScheduleVersion, &p.Version, rec,
-			[2]string{domain.PrepaymentStatusApproved, domain.PrepaymentStatusActive}, domain.ErrPrepaymentNotFound, domain.ErrInvalidPrepaymentTransition}, true
+			[2]string{domain.PrepaymentStatusApproved, domain.PrepaymentStatusActive}, domain.ErrPrepaymentNotFound, domain.ErrInvalidPrepaymentTransition,
+			p.StartFiscalPeriod, cents}, true
 	}
 	a, ok := s.schedules[id]
 	if !ok {
 		return stubSchedule{notFound: domain.ErrAccrualNotFound}, false
 	}
 	rec := map[string]int{}
+	var cents []domain.RecognizedPeriod
 	for _, i := range s.recognitions[id] {
 		rec[i.FiscalPeriod] = i.ScheduleVersion
+		cents = append(cents, domain.RecognizedPeriod{Period: i.FiscalPeriod, Cents: int64(math.Round(i.RecognizedAmount * 100))})
 	}
 	return stubSchedule{&a.Status, &a.TotalAmount, &a.PeriodCount, &a.ScheduleVersion, &a.Version, rec,
-		[2]string{domain.AccrualStatusApproved, domain.AccrualStatusActive}, domain.ErrAccrualNotFound, domain.ErrInvalidAccrualTransition}, true
+		[2]string{domain.AccrualStatusApproved, domain.AccrualStatusActive}, domain.ErrAccrualNotFound, domain.ErrInvalidAccrualTransition,
+		a.StartFiscalPeriod, cents}, true
 }
 
 func stubScheduleVersionOf(v int) int {
@@ -97,8 +107,11 @@ func (s *stubStore) RequestScheduleAmendment(ctx context.Context, a *domain.Sche
 	if *sch.status != sch.amendable[0] && *sch.status != sch.amendable[1] {
 		return false, sch.invalid
 	}
-	if len(sch.recognized) > 0 {
-		return false, domain.ErrScheduleHasRecognizedPeriods
+	if a.ChangeClass == "" {
+		a.ChangeClass = domain.ChangeClassUnspecified
+	}
+	if _, err := stubRespread(sch, a.ChangeClass, a.TotalAmount, a.PeriodCount); err != nil {
+		return false, err
 	}
 	if s.pendingAmendmentOf(a.ScheduleID) {
 		return false, domain.ErrScheduleAmendmentPending
@@ -152,9 +165,12 @@ func (s *stubStore) ApproveScheduleAmendment(ctx context.Context, kind, schedule
 	if stubScheduleVersionOf(*sch.scheduleVersion) != cur.FromScheduleVersion {
 		return false, domain.ErrScheduleAmendmentStale
 	}
-	if len(sch.recognized) > 0 {
-		return false, domain.ErrScheduleHasRecognizedPeriods
+	rs, err := stubRespread(sch, cur.ChangeClass, cur.TotalAmount, cur.PeriodCount)
+	if err != nil {
+		return false, err
 	}
+	cur.RecognizedAmount = float64(rs.RecognizedCents) / 100
+	cur.RecognizedPeriods, cur.EligiblePeriods = rs.RecognizedPeriods, rs.EligiblePeriods
 	next := cur.FromScheduleVersion + 1
 	cur.Status, cur.DecidedByPrincipalID, cur.DecidedAt, cur.ResultingScheduleVersion = domain.AmendmentStatusApproved, &principalID, &now, &next
 	if note != "" {
@@ -206,12 +222,45 @@ func (s *stubStore) ScheduleRecognitionBlocker(_ context.Context, kind, schedule
 	if s.pendingAmendmentOf(scheduleID) {
 		return domain.ErrScheduleAmendmentPending
 	}
-	for _, v := range sch.recognized {
+	basis, _ := s.ScheduleSpreadBasis(context.Background(), kind, scheduleID, stubScheduleVersionOf(*sch.scheduleVersion))
+	for period, v := range sch.recognized {
 		if stubScheduleVersionOf(v) != stubScheduleVersionOf(*sch.scheduleVersion) {
+			if basis != nil {
+				if state, _ := basis.PeriodState(period); state == domain.SpreadPeriodRecognizedBefore {
+					continue
+				}
+			}
 			return domain.ErrScheduleSpreadUndecided
 		}
 	}
 	return nil
+}
+
+// stubRespread mirrors the store's respreadFor, without closed periods (the store test covers those).
+func stubRespread(sch stubSchedule, changeClass string, total float64, periodCount int) (domain.Respread, error) {
+	if len(sch.recognizedCents) == 0 {
+		return domain.Respread{}, nil
+	}
+	if changeClass != domain.ChangeClassEstimate {
+		return domain.Respread{}, domain.ErrScheduleChangeRoutedToController
+	}
+	horizon, err := domain.SchedulePeriods(sch.start, periodCount)
+	if err != nil {
+		return domain.Respread{}, err
+	}
+	return domain.ComputeRespread(int64(math.Round(total*100)), horizon, sch.recognizedCents, nil)
+}
+
+// ScheduleSpreadBasis mirrors the store: the approved amendment that produced scheduleVersion, when it re-spread.
+func (s *stubStore) ScheduleSpreadBasis(_ context.Context, kind, scheduleID string, scheduleVersion int) (*domain.SpreadBasis, error) {
+	for _, a := range s.amendments {
+		if a.ScheduleKind == kind && a.ScheduleID == scheduleID && a.Status == domain.AmendmentStatusApproved &&
+			a.ResultingScheduleVersion != nil && *a.ResultingScheduleVersion == scheduleVersion && len(a.EligiblePeriods) > 0 {
+			return &domain.SpreadBasis{ScheduleVersion: scheduleVersion, RecognizedPeriods: a.RecognizedPeriods,
+				EligiblePeriods: a.EligiblePeriods, RemainingCents: int64(math.Round((a.TotalAmount - a.RecognizedAmount) * 100))}, nil
+		}
+	}
+	return nil, nil
 }
 
 func pc06Do(r chi.Router, path string, body any, principal, key, ifMatch string) *httptest.ResponseRecorder {
@@ -323,9 +372,10 @@ func TestPC06_AmendmentWaitsForAnIndependentApprover(t *testing.T) {
 			if lrr.Code != http.StatusOK || json.Unmarshal(lrr.Body.Bytes(), &list) != nil || len(list) != 1 || list[0].Status != domain.AmendmentStatusApproved {
 				t.Fatalf("history: %d %s", lrr.Code, lrr.Body.String())
 			}
-			// Once a period is recognized, the schedule is not amended (PC-06a).
+			// Once a period is recognized, only a change in estimate re-spreads it; an unclassified change goes to the
+			// Controller (PC-06a).
 			_, _, _, v = terms()
-			if rr := pc06Do(r, base+id+requestPath, body, "preparer-1", "k-after", fmt.Sprintf(`"%d"`, v)); rr.Code != http.StatusConflict || pc06ErrorCode(rr) != "schedule_has_recognized_periods" {
+			if rr := pc06Do(r, base+id+requestPath, body, "preparer-1", "k-after", fmt.Sprintf(`"%d"`, v)); rr.Code != http.StatusUnprocessableEntity || pc06ErrorCode(rr) != "routed_to_controller" {
 				t.Fatalf("amend after recognition: %d %s", rr.Code, rr.Body.String())
 			}
 		})

@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -155,10 +156,35 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "transfer_type_required", err.Error())
 	case errors.Is(err, domain.ErrDispatchCutoffUnverified):
 		writeError(w, http.StatusConflict, "cutoff_unverified", err.Error())
+	// TR-15b4b (B54): the certified bank and rail calendar's answer. A refused date is never moved to another one.
+	case errors.Is(err, domain.ErrRailDateRefused):
+		writeError(w, http.StatusConflict, domain.RailRefusalCode(err), err.Error())
+	case errors.Is(err, domain.ErrRailNotDueToday):
+		writeError(w, http.StatusConflict, "execution_date_not_today", err.Error())
+	case errors.Is(err, domain.ErrValueDateNotGuaranteed):
+		writeError(w, http.StatusConflict, "value_date_not_guaranteed", err.Error())
+	case errors.Is(err, domain.ErrRailCalendarNotBound):
+		writeError(w, http.StatusConflict, "rail_calendar_not_bound", err.Error())
+	case errors.Is(err, domain.ErrRailCalendarUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "rail_calendar_unavailable", err.Error())
 	case errors.Is(err, domain.ErrBankValueDateRequired):
 		writeError(w, http.StatusConflict, "bank_value_date_required", err.Error())
+	case errors.Is(err, domain.ErrLegValueDatesDiffer):
+		writeError(w, http.StatusConflict, "leg_value_dates_differ", err.Error())
 	case errors.Is(err, domain.ErrCrossCurrencyTransfer):
 		writeError(w, http.StatusUnprocessableEntity, "cross_currency_not_supported", err.Error())
+	// TR-05b2 (B50): a transfer's journal or pair sent as treasury's workload. Nothing is forwarded instead; the
+	// transfer stays where it is (its journal held, a close blocker) until someone acts and Execute runs again.
+	case errors.Is(err, domain.ErrWorkloadIdentityRefused):
+		writeError(w, http.StatusConflict, "workload_identity_refused", err.Error())
+	case errors.Is(err, domain.ErrWorkloadIdentityUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "workload_identity_unavailable", err.Error())
+	case errors.Is(err, domain.ErrTransferLedgerRefused):
+		writeError(w, http.StatusUnprocessableEntity, "ledger_refused", err.Error())
+	case errors.Is(err, domain.ErrTransferIntercompanyRefused):
+		writeError(w, http.StatusUnprocessableEntity, "intercompany_refused", err.Error())
+	case errors.Is(err, domain.ErrTransferLineageInvalid):
+		writeError(w, http.StatusUnprocessableEntity, "transfer_lineage_invalid", err.Error())
 	default:
 		h.log.Error("treasury transfer operation failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "transfer_operation_failed", err.Error())
@@ -167,10 +193,11 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 
 // validTransferSubject (TR-15, A26) checks a create or amend request's
 // value date and purpose and returns them normalized. A malformed or past
-// value date and a missing or over-long purpose are the request's fault:
-// 400, never a transfer without them.
-func validTransferSubject(w http.ResponseWriter, req domain.InitiateTransferRequest) (valueDate, purpose string, ok bool) {
-	valueDate, purpose, err := domain.ValidateTransferSubject(req.ValueDate, req.Purpose, time.Now())
+// value date (TR-15b4c: past in every time zone, at now) and a missing or
+// over-long purpose are the request's fault: 400, never a transfer without
+// them.
+func validTransferSubject(w http.ResponseWriter, req domain.InitiateTransferRequest, now time.Time) (valueDate, purpose string, ok bool) {
+	valueDate, purpose, err := domain.ValidateTransferSubject(req.ValueDate, req.Purpose, now)
 	switch {
 	case err == nil:
 		return valueDate, purpose, true
@@ -326,7 +353,7 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "missing_field", "correlation_id")
 		return
 	}
-	valueDate, purpose, ok := validTransferSubject(w, req)
+	valueDate, purpose, ok := validTransferSubject(w, req, h.now())
 	if !ok {
 		return
 	}
@@ -464,11 +491,34 @@ func (h *Handler) ApproveTreasuryTransfer(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if _, _, _, ok := h.loadAuthorizedTransfer(w, r, principalID, actionApproveTransfer); !ok {
+	transfer, src, _, ok := h.loadAuthorizedTransfer(w, r, principalID, actionApproveTransfer)
+	if !ok {
 		return
 	}
+	// ZS-FIN-CTO-003 Q4 (TR-15b4b): a pending transfer is approved only for a value date the paying bank's certified rail
+	// can execute on and guarantees; the profile that answered is bound into the approval. The store's own refusals that
+	// need no outbound call come first (any other status is refused there as an invalid transition). TR-15b4c: a date
+	// past in every time zone is refused without asking; past in the rail's own is the calendar's refusal.
+	now := h.now()
+	var rail domain.RailCalendarEvidence
+	if transfer.Status == domain.TransferPendingApproval {
+		if transfer.MakerPrincipalID == principalID {
+			h.writeTransferErr(w, domain.ErrTransferSelfApproval)
+			return
+		}
+		if domain.ValueDatePassedEverywhere(transfer.ValueDate, now) {
+			h.writeTransferErr(w, domain.ErrValueDatePassed)
+			return
+		}
+		ev, err := checkRailCalendar(r.Context(), h.rails, transfer, src, r.Header.Get("X-Correlation-ID"), false, now)
+		if err != nil {
+			h.writeTransferErr(w, err)
+			return
+		}
+		rail = ev
+	}
 	updated, err := h.store.ApproveTreasuryTransfer(r.Context(), domain.ApproveTreasuryTransferParams{
-		TenantID: tenantID, TransferID: transferID, CheckerPrincipalID: principalID,
+		TenantID: tenantID, TransferID: transferID, CheckerPrincipalID: principalID, Rail: rail, At: now,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)
@@ -596,6 +646,8 @@ func (h *Handler) GetTransferApproval(w http.ResponseWriter, r *http.Request) {
 		"authorized":              transfer.AuthorizerPrincipalID != "",
 		"is_cross_entity":         transfer.IsCrossEntity,
 		"reject_reason":           transfer.RejectReason,
+		// TR-15b4b: the certified rail calendar profile the approval relied on (absent before 000039).
+		"rail_calendar": railEvidenceOrNil(transfer.ApprovalRail()),
 	})
 }
 
@@ -622,6 +674,8 @@ func (h *Handler) GetTransferExecution(w http.ResponseWriter, r *http.Request) {
 		"settled_at":            transfer.SettledAt,
 		"accounting_basis":      transfer.AccountingBasis,
 		"awaiting_settlement":   domain.AwaitingSettlement(transfer),
+		// TR-15b4b: the certified rail calendar profile in force when the payment was released.
+		"rail_calendar": railEvidenceOrNil(transfer.DispatchRail()),
 	})
 }
 
@@ -672,6 +726,7 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		return
 	}
 	correlationID := r.Header.Get("X-Correlation-ID")
+	now := h.now() // TR-15b4c: one instant for the zone bounds, the calendar and the execution date
 
 	transfer, srcAcct, tgtAcct, ok := h.loadAuthorizedTransfer(w, r, principalID, actionExecuteTransfer)
 	if !ok {
@@ -725,8 +780,9 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		}
 		// A value date that has passed is not moved forward silently: the
 		// approval was for that date. The maker cancels the transfer and
-		// raises a new one.
-		if domain.ValueDatePassed(transfer.ValueDate, time.Now()) {
+		// raises a new one. TR-15b4c: passed in every time zone here, without
+		// asking; passed in the rail's own zone is the calendar's refusal.
+		if domain.ValueDatePassedEverywhere(transfer.ValueDate, now) {
 			h.writeTransferErr(w, domain.ErrValueDatePassed)
 			return
 		}
@@ -737,7 +793,8 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			h.writeTransferErr(w, domain.ErrExecutorNotIndependent)
 			return
 		}
-		if err := h.checkDispatch(r.Context(), transfer, time.Now()); err != nil {
+		rail, err := h.checkDispatch(r.Context(), transfer, srcAcct, correlationID, now)
+		if err != nil {
 			h.writeTransferErr(w, err)
 			return
 		}
@@ -781,12 +838,12 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		}
 		attemptID, err := h.transferClients.SubmitTreasuryPayment(r.Context(), tenantID, principalID, correlationID,
 			srcAcct.LegalEntityID, domain.TransferPaymentKey(transfer.TransferID, transfer.PaymentGeneration), transfer.SourceBankAccountID, transfer.TargetBankAccountID, fingerprint, transfer.Amount, transfer.CurrencyCode,
-			transferExecutionDate(transfer, time.Now()))
+			transferExecutionDate(transfer, now))
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
 		}
-		transfer, err = h.store.MarkTransferSubmitted(r.Context(), tenantID, transferID, attemptID, principalID)
+		transfer, err = h.store.MarkTransferSubmitted(r.Context(), tenantID, transferID, attemptID, principalID, rail)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -808,25 +865,40 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusOK, transfer)
 			return
 		}
+	}
+
+	transfer, err = h.advanceCrossEntity(r.Context(), tenantID, principalID, correlationID, transfer, srcAcct, tgtAcct)
+	if err != nil {
+		h.writeTransferErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, transfer)
+}
+
+// advanceCrossEntity runs what is left of a submitted cross-entity transfer's accounting: the journal, then the
+// intercompany pair, then COMPLETED. Execute and the posting resumer (TR-05b3) share it, so both take exactly the same
+// steps; each step it repeats is idempotent downstream (general-ledger-svc on the transfer id, intercompany-accounting-svc
+// on the journal) and fenced here by the transfer's status. A transfer in any other status is returned as it is.
+func (h *Handler) advanceCrossEntity(ctx context.Context, tenantID, principalID, correlationID string, transfer *domain.TreasuryTransfer, srcAcct, tgtAcct *domain.BankAccount) (*domain.TreasuryTransfer, error) {
+	var err error
+	transferID := transfer.TransferID
+	if transfer.Status == domain.TransferSubmitted && transfer.IsCrossEntity {
 		// T8 containment (ZS-FIN-CTO-002): BNK-06's SUBMITTED is instruction
 		// evidence, not execution. No journal and no intercompany pairing is
 		// recorded until BNK-07 reports the payment settled; until then the
 		// transfer is returned as it is, like a same-entity transfer awaiting
-		// settlement. A later Execute posts it.
+		// settlement. A later Execute (or the resumer, once it settles) posts it.
 		if domain.AwaitingSettlement(transfer) {
-			writeJSON(w, http.StatusOK, transfer)
-			return
+			return transfer, nil
 		}
 		// Cross-entity: post the journal before pairing intercompany.
-		journalID, err := h.postTransferJournal(r, tenantID, principalID, correlationID, srcAcct.LegalEntityID, transfer)
+		journalID, err := h.postTransferJournal(ctx, tenantID, principalID, correlationID, srcAcct.LegalEntityID, transfer)
 		if err != nil {
-			h.writeTransferErr(w, err)
-			return
+			return nil, err
 		}
-		transfer, err = h.store.MarkTransferLedgerPosted(r.Context(), tenantID, transferID, journalID, principalID)
+		transfer, err = h.store.MarkTransferLedgerPosted(ctx, tenantID, transferID, journalID, principalID)
 		if err != nil {
-			h.writeTransferErr(w, err)
-			return
+			return nil, err
 		}
 	}
 
@@ -834,32 +906,27 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		// A journal posted at submission, before T8 containment, is not
 		// paired until the payment settles either.
 		if domain.AwaitingSettlement(transfer) {
-			writeJSON(w, http.StatusOK, transfer)
-			return
+			return transfer, nil
 		}
-		entryID, err := h.transferClients.PairTreasuryTransferIntercompany(r.Context(), tenantID, principalID, correlationID,
+		entryID, err := h.transferClients.PairTreasuryTransferIntercompany(ctx, tenantID, principalID, correlationID,
 			srcAcct.LegalEntityID, tgtAcct.LegalEntityID, transfer.SourceJournalID, transfer.Amount, transfer.CurrencyCode)
 		if err != nil {
-			h.writeTransferErr(w, err)
-			return
+			return nil, err
 		}
-		transfer, err = h.store.MarkTransferIntercompanyPaired(r.Context(), tenantID, transferID, entryID, principalID)
+		transfer, err = h.store.MarkTransferIntercompanyPaired(ctx, tenantID, transferID, entryID, principalID)
 		if err != nil {
-			h.writeTransferErr(w, err)
-			return
+			return nil, err
 		}
 	}
 
 	if transfer.Status == domain.TransferIntercompanyPaired {
 		// TR-05: as above — COMPLETED only with BNK-07's settlement.
-		transfer, err = h.store.CompleteSettledTransfer(r.Context(), tenantID, transferID)
+		transfer, err = h.store.CompleteSettledTransfer(ctx, tenantID, transferID)
 		if err != nil {
-			h.writeTransferErr(w, err)
-			return
+			return nil, err
 		}
 	}
-
-	writeJSON(w, http.StatusOK, transfer)
+	return transfer, nil
 }
 
 // AmendTreasuryTransfer handles POST /v1/treasury/transfers/{id}/amend —
@@ -888,7 +955,7 @@ func (h *Handler) AmendTreasuryTransfer(w http.ResponseWriter, r *http.Request) 
 	if !h.validateCurrencyPrecision(w, r, amendAmountRat, req.CurrencyCode) {
 		return
 	}
-	valueDate, purpose, ok := validTransferSubject(w, req)
+	valueDate, purpose, ok := validTransferSubject(w, req, h.now())
 	if !ok {
 		return
 	}

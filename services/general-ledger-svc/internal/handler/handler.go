@@ -130,6 +130,10 @@ type Store interface {
 	QueryPostSealEntries(ctx context.Context, tenantID string, q domain.PostSealEntriesQuery) (*domain.ControlPopulationPage, error)
 	QueryFXRateObservations(ctx context.Context, tenantID string, q domain.FXRateObservationsQuery) (*domain.ControlPopulationPage, error)
 	QueryMigrationBatchTieout(ctx context.Context, tenantID string, q domain.MigrationBatchTieoutQuery) (*domain.ControlPopulationPage, error)
+
+	// Linked corrections (tracker TR-05d1, ZS-FIN-CTO-003 Q8).
+	PostCorrectionJournal(ctx context.Context, tenantID string, header *domain.JournalHeader, link *domain.JournalCorrection, plan domain.CorrectionPlanner) (correctionJournalID string, created bool, err error)
+	JournalCorrections(ctx context.Context, tenantID, journalID string) (corrections []domain.JournalCorrection, residuals []domain.LineResidual, found bool, err error)
 }
 
 // Publisher is the event-publishing contract the handler depends on.
@@ -304,6 +308,10 @@ type Handler struct {
 
 	// legacyPostings counts calls to the deprecated /v1/postings write routes; nil counts nothing.
 	legacyPostings LegacyPostingObserver
+
+	// rejectUnregisteredFrom (ZS-FIN-CTO-003 Q16, GL_REJECT_UNREGISTERED_ACCOUNTS_FROM): from this date a line on an
+	// unregistered account code is refused. Zero is off.
+	rejectUnregisteredFrom time.Time
 }
 
 // CurrencyUnits is the REF-02 read the journal API needs: a currency's minor units in force at a date. Implemented by
@@ -360,6 +368,18 @@ func journalLineAmounts(lines []domain.CreateJournalLineInput) []domain.Amount {
 
 func New(store Store, publisher Publisher, authz AuthZClient, closeClient close.Client, log *zap.Logger) *Handler {
 	return &Handler{store: store, publisher: publisher, authz: authz, closeClient: closeClient, log: log}
+}
+
+// WithRejectUnregisteredAccountsFrom sets the approved cut-over from which an account code the chart does not
+// register can no longer be posted to (ZS-FIN-CTO-003 Q16: "No bootstrap exception in production").
+func (h *Handler) WithRejectUnregisteredAccountsFrom(from time.Time) *Handler {
+	h.rejectUnregisteredFrom = from
+	return h
+}
+
+// unregisteredAccountsRefused reports whether, now, a posting to an account the chart does not register is refused.
+func (h *Handler) unregisteredAccountsRefused() bool {
+	return !h.rejectUnregisteredFrom.IsZero() && !h.now().UTC().Before(h.rejectUnregisteredFrom)
 }
 
 // WithClock returns h with its clock replaced, for tests.
@@ -450,6 +470,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{journal_id}/correct", h.RequestCorrection)
 		r.Get("/{journal_id}/available-actions", h.GetAvailableActions)
 		r.Get("/{journal_id}/history", h.GetJournalHistory)
+		r.Get("/{journal_id}/corrections", h.GetJournalCorrections)
 	})
 	r.Route("/v1/recurring-journal-templates", func(r chi.Router) {
 		r.Post("/", h.CreateRecurringTemplate)
@@ -785,7 +806,13 @@ func (h *Handler) checkAccountRestrictions(w http.ResponseWriter, r *http.Reques
 
 		acct, err := h.store.GetAccountByCode(r.Context(), req.TenantID, l.AccountCode)
 		if errors.Is(err, domain.ErrAccountNotFound) {
-			continue // unregistered legacy account code — deliberately allowed, see caller comment
+			// ZS-FIN-CTO-003 Q16: from the approved cut-over an unregistered code is refused, on every posting path.
+			if h.unregisteredAccountsRefused() {
+				writeError(w, http.StatusUnprocessableEntity, "account_not_registered",
+					domain.ErrAccountNotRegistered.Error()+": "+l.AccountCode)
+				return false
+			}
+			continue // unregistered legacy account code — allowed until the cut-over, see caller comment
 		}
 		if err != nil {
 			h.log.Error("checkAccountRestrictions: store unavailable", zap.Error(err))
@@ -915,10 +942,19 @@ func (h *Handler) GetJournal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "journal_not_found", "")
 		return
 	}
+	if !h.workloadMayRead(w, r, header) {
+		return
+	}
 	if !h.resolveIntercompanyLines(w, r, header.TenantID, lines) {
 		return
 	}
-	writeJSON(w, http.StatusOK, domain.JournalWithLines{JournalHeader: *header, Lines: lines})
+	kind, err := h.sourceExecutionKind(r.Context(), header) // tracker TR-05b1
+	if err != nil {
+		h.log.Error("GetJournal: the journal's posting execution could not be read", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+		return
+	}
+	writeJSON(w, http.StatusOK, domain.JournalWithLines{JournalHeader: *header, Lines: lines, SourceExecutionKind: kind})
 }
 
 // resolveIntercompanyLines sets IsIntercompanyAccount on each line from the
@@ -1484,7 +1520,11 @@ func (h *Handler) ResolvePostingEligibility(w http.ResponseWriter, r *http.Reque
 
 	acct, err := h.store.GetAccountByCode(r.Context(), tenantID, accountCode)
 	if errors.Is(err, domain.ErrAccountNotFound) {
-		writeJSON(w, http.StatusOK, domain.EvaluatePostingEligibility(accountCode, nil, false))
+		e := domain.EvaluatePostingEligibility(accountCode, nil, false)
+		if h.unregisteredAccountsRefused() {
+			e.Eligible, e.Reason = false, domain.ErrAccountNotRegistered.Error()
+		}
+		writeJSON(w, http.StatusOK, e)
 		return
 	}
 	if err != nil {
@@ -2655,6 +2695,10 @@ func (h *Handler) ReverseJournal(w http.ResponseWriter, r *http.Request) {
 				domain.ErrOnlyFinalizedReversible.Error())
 			return
 		}
+		if errors.Is(err, domain.ErrJournalHasCorrections) {
+			writeError(w, http.StatusConflict, "journal_has_corrections", err.Error())
+			return
+		}
 		if errors.Is(err, domain.ErrPeriodLocked) {
 			writeError(w, http.StatusPreconditionFailed, "period_locked", err.Error())
 			return
@@ -3386,6 +3430,21 @@ func (h *Handler) PostAccountingEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "no_lines", domain.ErrNoLines.Error())
 		return
 	}
+	if req.Correction != nil {
+		c := req.Correction
+		c.CorrectsJournalID, c.CorrectionReason, c.EvidenceRef = strings.TrimSpace(c.CorrectsJournalID), strings.TrimSpace(c.CorrectionReason), strings.TrimSpace(c.EvidenceRef)
+		if !domain.ValidCorrectionRequest(c) {
+			writeError(w, http.StatusBadRequest, "invalid_correction", domain.ErrCorrectionInvalid.Error())
+			return
+		}
+	} else {
+		for _, l := range req.Lines {
+			if l.CorrectsLineID != nil {
+				writeError(w, http.StatusBadRequest, "invalid_line", "corrects_line_id is accepted only with a correction")
+				return
+			}
+		}
+	}
 
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
@@ -3395,19 +3454,32 @@ func (h *Handler) PostAccountingEvent(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionPostingExecute); err != nil {
-		h.writeAuthzErr(w, err)
+	if !h.authorizeEventPosting(w, r, tenantID, principalID, req) {
 		return
 	}
 
 	// Duplicate source event: return the PRIOR execution, never a second
-	// posting consequence for the same source fact.
+	// posting consequence for the same source fact. A correction (TR-05d1)
+	// is replayed only for the same request; a different one is a conflict.
 	if existing, err := h.store.GetPostingExecutionBySource(r.Context(), tenantID, req.SourceEventID); err == nil {
+		if workloadReplayRefused(r.Context(), existing, req) {
+			writeError(w, http.StatusConflict, "source_event_conflict",
+				"another posting is recorded under this source event; a workload gets back only its transfer's own journal")
+			return
+		}
+		if sourceEventConflict(existing, req) {
+			writeError(w, http.StatusConflict, "source_event_conflict", domain.ErrSourceEventConflict.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, existing)
 		return
 	} else if !errors.Is(err, domain.ErrPostingExecutionNotFound) {
 		h.log.Error("PostAccountingEvent: failed to check for an existing execution", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+		return
+	}
+	if req.Correction != nil {
+		h.postCorrection(w, r, tenantID, principalID, req)
 		return
 	}
 
@@ -3468,6 +3540,8 @@ func (h *Handler) PostAccountingEvent(w http.ResponseWriter, r *http.Request) {
 		CalculationTrace: string(traceJSON), CorrelationID: req.CorrelationID,
 		CreatedAt: time.Now().UTC(), CreatedByPrincipalID: principalID,
 		RequestPayload: requestPayload,
+		// Tracker TR-05b1: the workload that recorded it and, for its ordinary event, the lineage (B36).
+		CreatedByWorkload: workloadOf(r.Context()), Lineage: req.Lineage,
 	}
 	if err := h.store.CreatePostingExecution(r.Context(), exec); err != nil {
 		h.log.Error("PostAccountingEvent: failed to record posting execution", zap.Error(err))
@@ -3620,6 +3694,9 @@ func (h *Handler) replayFailedEvent(w http.ResponseWriter, r *http.Request, tena
 // id, or false after writing the response.
 func (h *Handler) postReplayedEvent(w http.ResponseWriter, r *http.Request, tenantID, principalID string, exec *domain.PostingExecution, req domain.PostAccountingEventRequest) (string, bool) {
 	ctx := r.Context()
+	if req.Correction != nil {
+		return h.replayCorrection(w, r, tenantID, principalID, exec, req)
+	}
 	resolvedLines, trace, err := h.resolvePostingLines(ctx, tenantID, req.Lines)
 	if err != nil {
 		h.failExecution(ctx, tenantID, exec.ExecutionID, err)
@@ -4053,6 +4130,10 @@ func (h *Handler) CreateReversalPosting(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusUnprocessableEntity, "only_finalized_reversible", domain.ErrOnlyFinalizedReversible.Error())
 			return
 		}
+		if errors.Is(err, domain.ErrJournalHasCorrections) {
+			writeError(w, http.StatusConflict, "journal_has_corrections", err.Error())
+			return
+		}
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 		return
 	}
@@ -4251,8 +4332,11 @@ func (h *Handler) GetPostingBySource(w http.ResponseWriter, r *http.Request) {
 		h.writePostingExecutionErr(w, err)
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, exec.LegalEntityID, actionPostingView); err != nil {
+	if err := h.executionReadAllowed(r.Context(), principalID, sourceEventID, exec.LegalEntityID); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	if !workloadMayReadExecution(w, r, exec) {
 		return
 	}
 	writeJSON(w, http.StatusOK, exec)

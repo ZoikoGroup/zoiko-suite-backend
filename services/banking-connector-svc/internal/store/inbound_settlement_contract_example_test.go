@@ -66,7 +66,8 @@ func decodeJSON(t *testing.T, b []byte) any {
 
 func TestInboundSettlement_EmittedEventsMatchTheContractExamples(t *testing.T) {
 	f := newSettleFx(t, "tenant-d5-contract")
-	txn := f.credit("250.50", "INV-77", true)
+	valueDate := "2026-11-30" // the example carries bank_value_date (TR-05c1)
+	txn := f.creditDated("250.50", "INV-77", true, &valueDate)
 	s, _, err := f.confirm(txn, domain.ClassCustomerReceipt, "INV-77")
 	if err != nil {
 		t.Fatal(err)

@@ -103,6 +103,9 @@ func (p *PgStore) notFoundOrInvalidConnection(ctx context.Context, connectionID 
 	if c == nil {
 		return domain.ErrConnectionNotFound
 	}
+	if c.Status == domain.ConnStatusRevoked {
+		return domain.ErrConnectionRevoked
+	}
 	return domain.ErrInvalidConnectionTransition
 }
 

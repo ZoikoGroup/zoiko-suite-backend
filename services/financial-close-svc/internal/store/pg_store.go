@@ -61,6 +61,9 @@ type PgStore struct {
 	pool        *pgxpool.Pool
 	log         *zap.Logger
 	eventRegion string
+	// exceptionReperformFrom (ZS-FIN-CTO-003 Q15, FINCLOSE_EXCEPTION_REPERFORM_FROM): an ACC-06 EXCEPTION run recorded on
+	// or after it is not certified. Zero is off.
+	exceptionReperformFrom time.Time
 }
 
 // Option configures a PgStore.
@@ -70,6 +73,11 @@ type Option func(*PgStore)
 // (config EVENT_RESIDENCY_REGION).
 func WithEventRegion(region string) Option {
 	return func(s *PgStore) { s.eventRegion = region }
+}
+
+// WithExceptionReperformFrom sets the approved cut-over from which an EXCEPTION run must be reperformed, not certified.
+func WithExceptionReperformFrom(from time.Time) Option {
+	return func(s *PgStore) { s.exceptionReperformFrom = from }
 }
 
 func New(pool *pgxpool.Pool, log *zap.Logger, opts ...Option) *PgStore {
@@ -178,13 +186,18 @@ func (s *PgStore) enqueueScheduleEvent(ctx context.Context, tx pgx.Tx, aggregate
 
 // factSchemaVersion is the payload schema version of com.zoikosuite.accounting.<aggregate>.<fact> (contracts/events):
 // 1.1.0 for prepayment-schedule.future-periods-amended since PC-06 (amendment approval) and control-run.started since
-// PC-05 D3 (population_assertion), 1.0.0 otherwise.
+// PC-05 D3 (population_assertion), 1.0.0 otherwise. PC-06a's re-spread fields bring the two future-periods-amended facts to
+// 1.1.0 (accrual) and 1.2.0 (prepayment). close-gate-mode.approved is 1.1.0 since TR-05c4 (the TREASURY_TRANSFER gate).
 func factSchemaVersion(aggregate, fact string) string {
 	switch aggregate + "." + fact {
-	case "prepayment-schedule.future-periods-amended":
+	case "accrual-schedule.future-periods-amended":
 		return "1.1.0"
+	case "prepayment-schedule.future-periods-amended":
+		return "1.2.0"
 	case "control-run.started": // 1.2.0: PC-05a's engine projection fields
 		return "1.2.0"
+	case "close-gate-mode.approved": // 1.1.0: TR-05c4's TREASURY_TRANSFER gate
+		return "1.1.0"
 	}
 	return "1.0.0"
 }
@@ -1229,6 +1242,13 @@ func (s *PgStore) CertifyControlRun(ctx context.Context, controlRunID, certifica
 		}
 		if resolvedEarlier {
 			return domain.ErrControlSelfCertification
+		}
+		// ZS-FIN-CTO-003 Q15: "Explanation alone is not reperformance." From the approved cut-over an EXCEPTION run is
+		// not certified, however well explained: it is reperformed from its frozen evidence, and the reperformance is
+		// what is certified. Rejecting it (FAILED) stays possible.
+		if run.Status == "EXCEPTION" && certificationStatus == domain.ControlCertificationCertified &&
+			!s.exceptionReperformFrom.IsZero() && !run.RunAt.Before(s.exceptionReperformFrom) {
+			return domain.ErrControlExceptionNotCertifiable
 		}
 		if run.Status == "EXCEPTION" {
 			exc, eerr := scanControlException(tx.QueryRow(ctx, `
