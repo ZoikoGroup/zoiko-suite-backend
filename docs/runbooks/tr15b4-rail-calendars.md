@@ -59,8 +59,10 @@ Example proposal (a GBP Faster Payments profile for 2027):
  "evidence_ref": "Bank notice 2026-11 cut-off schedule", "reason": "2027 calendar"}
 ```
 
-- Retrying with the same `Idempotency-Key` and the same terms returns the first proposal (`200`). Different terms, or a
-  different proposer, under the same key is `409 idempotency_key_conflict`.
+- Retrying with the same `Idempotency-Key` and the same request replays the first answer (`201`, with the header
+  `X-Idempotent-Replay: true`). A different request, or a different proposer, under the same key is
+  `409 idempotency_mismatch`. If no answer was stored (the service stopped after saving the proposal), the proposal's own
+  key still protects it: the same terms return the first proposal (`200`), anything else is `409 idempotency_key_conflict`.
 - The approver must not be the proposer (`403 self_approval_forbidden`). The database enforces this too.
 - Only one ACTIVE profile per bank and currency may cover a date. Approving one whose window overlaps an ACTIVE profile is
   `409 rail_calendar_overlap`, and the detail names the profile in the way.
@@ -114,6 +116,7 @@ The clock is the service's own. A caller cannot ask "as of" another time.
 | Propose answers `503 holiday_calendar_unavailable` | jurisdiction-rules-svc unreachable or answered garbage (3 s timeout) | Check `JURISDICTION_RULES_URL` and jurisdiction-rules-svc health. Nothing was written; retry with the same key. Approved profiles are unaffected: eligibility never calls REF-10. |
 | Propose answers `422 holiday_calendar_not_found` | That code/version does not exist | Check the code and version. |
 | Propose answers `422 holiday_calendar_mismatch` | Not PUBLISHED, digest differs, the version starts after the profile, or its holidays stop before the profile's last year | Read the detail. Fix the declaration or get the right version published. |
+| Approve, reject or revoke answers `503 authorization_unavailable` while proposing works | authorization-svc cannot evaluate approval limits: a banking-connector build from before B20 sends no tenant (its log says "delegation operations require a verified tenant scope"), or authorization-svc is down | Deploy a build with B20; otherwise check authorization-svc `/readyz`. Nothing was decided; retry. |
 | Every dispatch for a bank refused `date_not_covered` from 1 January | The year rollover was missed | Propose and approve the next profile (above). |
 | `cutoff_passed` earlier or later than expected | The cut-off is rail-local in `timezone` | Read `cutoff_at` (UTC) in the answer. If the bank's cut-off really changed, supersede the profile. |
 

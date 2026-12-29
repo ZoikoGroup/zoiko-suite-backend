@@ -122,7 +122,8 @@ func railSnapshot() *domain.HolidayCalendarSnapshot {
 		Timezone: "Europe/London", WeekendDays: []int{0, 6}, Holidays: []domain.SnapshotHoliday{{Date: "2027-12-27", Name: "Christmas (observed)"}}}
 }
 
-// railAuthz grants (principal|action) pairs and records the scope every check named.
+// railAuthz grants (principal|action) pairs and records the scope every check named. Like authorization-svc, it cannot
+// decide a platform-scope approval for a caller that names no tenant.
 type railAuthz struct {
 	mu     sync.Mutex
 	grants map[string]bool
@@ -137,6 +138,10 @@ func (a *railAuthz) server(t *testing.T) string {
 			ActionType    string `json:"action_type"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.ActionType == BANKING_RAIL_CALENDAR_APPROVE && r.Header.Get("X-Tenant-Id") != "tenant-rail" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		a.mu.Lock()
 		a.scopes = append(a.scopes, req.LegalEntityID+"|"+req.ActionType)
 		ok := a.grants[req.PrincipalID+"|"+req.ActionType]
