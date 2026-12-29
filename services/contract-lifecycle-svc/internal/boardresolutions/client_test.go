@@ -51,6 +51,38 @@ func TestVerifyOverHTTP(t *testing.T) {
 	}
 }
 
+// Q19 (decided 29 Dec 2026): the check refuses a superseded resolution and consults no separate revocation state.
+// Supersession is read from superseded_by or status SUPERSEDED; an empty superseded_by is not supersession.
+func TestVerifySupersededResolution(t *testing.T) {
+	const tail = `"tenant_id":"t","legal_entity_id":"le","row_version":4,
+"lifecycle":{"text_version":1,"content_digest":"d","effective_state":"EFFECTIVE","execution_vault_id":"v-1"}}`
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantResult string
+		wantReason string
+		wantBy     string
+	}{
+		{"superseded_by set", `{"resolution_id":"res-1","status":"EXECUTED","superseded_by":"res-2",` + tail, domain.BoardResolutionUnverified, "resolution_superseded", "res-2"},
+		{"status superseded", `{"resolution_id":"res-1","status":"SUPERSEDED",` + tail, domain.BoardResolutionUnverified, "resolution_superseded", ""},
+		{"empty superseded_by is not supersession", `{"resolution_id":"res-1","status":"EXECUTED","superseded_by":"",` + tail, domain.BoardResolutionVerified, "", ""},
+		{"null superseded_by is not supersession", `{"resolution_id":"res-1","status":"EXECUTED","superseded_by":null,` + tail, domain.BoardResolutionVerified, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := Verify(context.Background(), serve(t, 200, tc.body, nil), "t", "le", "res-1", time.Now())
+			if v.Result != tc.wantResult {
+				t.Fatalf("result %s, want %s: %+v", v.Result, tc.wantResult, v)
+			}
+			if tc.wantReason != "" && (len(v.Reasons) != 1 || v.Reasons[0] != tc.wantReason) {
+				t.Fatalf("reasons %v, want [%s]", v.Reasons, tc.wantReason)
+			}
+			if v.SupersededBy != tc.wantBy {
+				t.Fatalf("superseded_by %q, want %q", v.SupersededBy, tc.wantBy)
+			}
+		})
+	}
+}
+
 func TestVerifyErrorsAreNeverVerified(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
