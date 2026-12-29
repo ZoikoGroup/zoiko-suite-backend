@@ -213,3 +213,19 @@ func TestF6_Paging_RealPageSize500(t *testing.T) {
 		t.Fatal("the sweep changed a switch")
 	}
 }
+
+// Page size 1 is the sharpest check that the keyset cursor moves strictly past the last row: a cursor that repeated it would
+// never advance. The sweep runs under a deadline so a regression fails instead of hanging.
+func TestF6_Paging_PageSizeOne_CursorAdvances(t *testing.T) {
+	s, pool := containmentStore(t)
+	engaged := seedEntitySwitches(t, pool, 12, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	n, err := s.SweepOverdueReviews(ctx, time.Now().Add(72*time.Hour), 1)
+	if err != nil || n != engaged {
+		t.Fatalf("page size 1: announced %d (%v), want %d", n, err, engaged)
+	}
+	if rows, aggs := overdueEventCount(t, pool); rows != engaged || aggs != engaged {
+		t.Fatalf("outbox has %d rows over %d switches, want %d each once", rows, aggs, engaged)
+	}
+}

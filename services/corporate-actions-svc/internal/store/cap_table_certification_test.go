@@ -695,3 +695,20 @@ func TestCertification_ManifestVaultAnswerIsRecordedAndRead(t *testing.T) {
 		t.Fatalf("approve with no lookup at all: %+v %v", out3, err)
 	}
 }
+
+// An executor whose only counted transaction is still EFFECTIVE (never registered) is excluded too: the exclusion covers
+// every status the ledger fingerprint counts, not just REGISTERED.
+func TestCertification_ExecutorOfAnEffectiveOnlyTransactionCannotCertify(t *testing.T) {
+	c := newCertFx(t) // the 600 issued on 2026-01-10 was effected by "secretary" and stays EFFECTIVE
+	txn := c.shareFixture.propose(t, domain.ShareTxnTransfer, 50, "alice", "bob", "2026-02-15")
+	if _, err := c.s.ApproveShareTransaction(c.ctx, txn.TxnID, "approver"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.s.EffectShareTransaction(c.ctx, txn.TxnID, "junior"); err != nil {
+		t.Fatal(err)
+	}
+	cert := c.propose(t, "2026-03-01", "snapper", "maker")
+	if _, err := c.s.DecideCertification(c.ctx, cert.CertificationID, "junior", true, approveReq("")); !errors.Is(err, domain.ErrCertificationExecutor) {
+		t.Fatalf("the executor of an EFFECTIVE (unregistered) transaction must not certify: %v", err)
+	}
+}
