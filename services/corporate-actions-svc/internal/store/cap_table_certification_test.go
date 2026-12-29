@@ -610,8 +610,8 @@ func TestCertification_ExistingReadsAndLifecycleStayUngated(t *testing.T) {
 	}
 }
 
-// Directive 083 C2 (Q13, decided 29 Dec 2026): a person who took a counted transaction into effect or registered it cannot
-// certify the cap table. Proposers and approvers of counted transactions are not excluded. Rejecting is not certifying.
+// Directive 083 C2 (Q13, decided 29 Dec 2026): a person who took a counted transaction into effect cannot
+// certify the cap table (decided: taking effect only, registering does not count). Proposers, approvers and registrars are not excluded. Rejecting is not certifying.
 func TestCertification_ExecutorOfCountedTransactionCannotCertify(t *testing.T) {
 	c := newCertFx(t) // 600 issued on 2026-01-10: proposed and effected by "secretary", approved by "approver"
 	reg := c.run(t, domain.ShareTxnTransfer, 100, "alice", "bob", "2026-02-10")
@@ -622,7 +622,7 @@ func TestCertification_ExecutorOfCountedTransactionCannotCertify(t *testing.T) {
 	c.run(t, domain.ShareTxnIssue, 10, "", "carol", "2026-06-01")
 	cert := c.propose(t, "2026-03-01", "snapper", "maker")
 
-	for _, who := range []string{"secretary", "SECRETARY", " Secretary ", "registrar", "Registrar"} {
+	for _, who := range []string{"secretary", "SECRETARY", " Secretary "} {
 		if _, err := c.s.DecideCertification(c.ctx, cert.CertificationID, who, true, approveReq("")); !errors.Is(err, domain.ErrCertificationExecutor) {
 			t.Errorf("executor %q must not certify: %v", who, err)
 		}
@@ -635,8 +635,13 @@ func TestCertification_ExecutorOfCountedTransactionCannotCertify(t *testing.T) {
 	if out, err := c.s.DecideCertification(c.ctx, rej.CertificationID, "secretary", false, domain.DecideCertificationRequest{Reason: "not satisfied"}); err != nil || out.Status != domain.CertRejected {
 		t.Fatalf("an executor may reject: %+v %v", out, err)
 	}
-	// Approvers (and proposers who did not execute) are not excluded; neither is an unrelated checker.
-	if out, err := c.s.DecideCertification(c.ctx, cert.CertificationID, "approver", true, approveReq("")); err != nil || out.Status != domain.CertCertified {
+	// Registrars are not excluded (executor means took effect only).
+	if out, err := c.s.DecideCertification(c.ctx, cert.CertificationID, "registrar", true, approveReq("")); err != nil || out.Status != domain.CertCertified {
+		t.Fatalf("a registrar of a counted transaction is not excluded: %+v %v", out, err)
+	}
+	// Approvers are not excluded either.
+	cert2 := c.propose(t, "2026-03-03", "snapper", "maker")
+	if out, err := c.s.DecideCertification(c.ctx, cert2.CertificationID, "approver", true, approveReq("")); err != nil || out.Status != domain.CertCertified {
 		t.Fatalf("an approver of a counted transaction is not excluded: %+v %v", out, err)
 	}
 }

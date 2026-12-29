@@ -1370,7 +1370,7 @@ paths:
       summary: Approve a proposed certification (the checker step)
       description: |
         The checker must differ from the maker and from the person who certified the snapshot (403). Directive 083 C2: a
-        person who took a counted transaction into effect or registered it cannot approve (403
+        person who took a counted transaction into effect cannot approve (403
         cap_table_certification_checker_is_executor); counted means the transactions the ledger fingerprint covers up to the
         certification date. Proposers and approvers of those transactions are not excluded, and rejecting is not restricted.
         expected_version is

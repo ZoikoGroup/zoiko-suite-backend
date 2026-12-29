@@ -62,7 +62,7 @@ var (
 	ErrCertificationStatus     = errors.New("cap table certification is not in a status that allows this step")
 	ErrCertificationChecker    = errors.New("the checker must be a different person from the maker and from the person who certified the snapshot")
 	// Directive 083 C2, decided 29 Dec 2026 (Q13): a person who executed a counted transaction cannot certify.
-	ErrCertificationExecutor = errors.New("the checker took effect or registered a transaction counted in this cap table and cannot certify it")
+	ErrCertificationExecutor = errors.New("the checker took effect a transaction counted in this cap table and cannot certify it")
 	ErrCertificationOpen       = errors.New("a certified cap table certification already exists for this entity and date; revoke it first")
 	ErrCertificationStale      = errors.New("the register has changed since the snapshot was certified (ledger fingerprint or cap table drift); certify the cap table again")
 	ErrCertificationNoEvidence = errors.New("at least one evidence reference is required")

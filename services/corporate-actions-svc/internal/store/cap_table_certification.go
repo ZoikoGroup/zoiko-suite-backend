@@ -444,14 +444,14 @@ func (s *PgStore) DecideCertification(ctx context.Context, id, principalID strin
 	}
 	if approve {
 		// Directive 083 C2 (Q13, decided 29 Dec 2026): executors of counted transactions cannot certify. Executor means the
-		// person who took the transaction into effect or registered it, over the same population the ledger fingerprint
-		// counts. Proposers and approvers are NOT excluded, and "where conflict applies" is not defined, so nothing wider
+		// person who took the transaction into effect (effected_by), not the person who registered it, over the same
+		// population the ledger fingerprint counts. Proposers and approvers are NOT excluded, and "where conflict applies" is not defined, so nothing wider
 		// is enforced. Rejecting is not certifying and stays open to anyone independent of the maker.
 		var executed bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM share_transactions
 			WHERE tenant_id = $1 AND legal_entity_id = $2 AND status IN ('EFFECTIVE','REGISTERED','SUPERSEDED')
 			  AND effective_date <= $3::date
-			  AND (lower(btrim(effected_by)) = $4 OR lower(btrim(registered_by)) = $4))`,
+			  AND lower(btrim(effected_by)) = $4)`,
 			c.TenantID, c.LegalEntityID, c.AsOf, domain.NormalizeSubject(principalID)).Scan(&executed); err != nil {
 			return nil, err
 		}
