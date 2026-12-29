@@ -38,8 +38,8 @@ func ValidCorrectionKind(k string) bool { return correctionKinds[k] }
 // RecurringLine is one line of a recurring journal template.
 type RecurringLine struct {
 	AccountCode  string     `json:"account_code"`
-	DebitAmount  float64    `json:"debit_amount,omitempty"`
-	CreditAmount float64    `json:"credit_amount,omitempty"`
+	DebitAmount  Amount     `json:"debit_amount,omitempty"`
+	CreditAmount Amount     `json:"credit_amount,omitempty"`
 	Description  string     `json:"description,omitempty"`
 	Dimensions   Dimensions `json:"dimensions,omitempty"`
 }

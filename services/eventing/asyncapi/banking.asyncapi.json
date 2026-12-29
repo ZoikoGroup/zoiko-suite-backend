@@ -59,6 +59,9 @@
     "canonical-transaction": {
       "address": "zoikosuite.banking.canonical-transaction.v1",
       "messages": {
+        "confirmed": {
+          "$ref": "#/components/messages/canonical-transaction.confirmed"
+        },
         "normalized": {
           "$ref": "#/components/messages/canonical-transaction.normalized"
         },
@@ -72,6 +75,17 @@
       "messages": {
         "calculated": {
           "$ref": "#/components/messages/cash-position.calculated"
+        }
+      }
+    },
+    "inbound-settlement": {
+      "address": "zoikosuite.banking.inbound-settlement.v1",
+      "messages": {
+        "confirmed": {
+          "$ref": "#/components/messages/inbound-settlement.confirmed"
+        },
+        "reversed": {
+          "$ref": "#/components/messages/inbound-settlement.reversed"
         }
       }
     },
@@ -162,6 +176,12 @@
         "settled": {
           "$ref": "#/components/messages/payment-execution-state.settled"
         },
+        "settlement-evidenced": {
+          "$ref": "#/components/messages/payment-execution-state.settlement-evidenced"
+        },
+        "statement-conflict-raised": {
+          "$ref": "#/components/messages/payment-execution-state.statement-conflict-raised"
+        },
         "status-updated": {
           "$ref": "#/components/messages/payment-execution-state.status-updated"
         },
@@ -227,8 +247,41 @@
         "ingested": {
           "$ref": "#/components/messages/reconciliation.ingested"
         },
+        "match-group.confirmed": {
+          "$ref": "#/components/messages/reconciliation.match-group.confirmed"
+        },
+        "match-group.created": {
+          "$ref": "#/components/messages/reconciliation.match-group.created"
+        },
+        "match-group.rejected": {
+          "$ref": "#/components/messages/reconciliation.match-group.rejected"
+        },
+        "match-group.reversed": {
+          "$ref": "#/components/messages/reconciliation.match-group.reversed"
+        },
         "matched": {
           "$ref": "#/components/messages/reconciliation.matched"
+        },
+        "matching-rules.approved": {
+          "$ref": "#/components/messages/reconciliation.matching-rules.approved"
+        },
+        "matching-rules.pinned": {
+          "$ref": "#/components/messages/reconciliation.matching-rules.pinned"
+        },
+        "matching-rules.published": {
+          "$ref": "#/components/messages/reconciliation.matching-rules.published"
+        },
+        "reconciling-item.approved": {
+          "$ref": "#/components/messages/reconciliation.reconciling-item.approved"
+        },
+        "reconciling-item.cleared": {
+          "$ref": "#/components/messages/reconciliation.reconciling-item.cleared"
+        },
+        "reconciling-item.declared": {
+          "$ref": "#/components/messages/reconciliation.reconciling-item.declared"
+        },
+        "reconciling-item.rejected": {
+          "$ref": "#/components/messages/reconciliation.reconciling-item.rejected"
         },
         "run.certified": {
           "$ref": "#/components/messages/reconciliation.run.certified"
@@ -241,6 +294,21 @@
         },
         "run.superseded": {
           "$ref": "#/components/messages/reconciliation.run.superseded"
+        },
+        "run.supersession.approved": {
+          "$ref": "#/components/messages/reconciliation.run.supersession.approved"
+        },
+        "run.supersession.cancelled": {
+          "$ref": "#/components/messages/reconciliation.run.supersession.cancelled"
+        },
+        "run.supersession.executed": {
+          "$ref": "#/components/messages/reconciliation.run.supersession.executed"
+        },
+        "run.supersession.rejected": {
+          "$ref": "#/components/messages/reconciliation.run.supersession.rejected"
+        },
+        "run.supersession.requested": {
+          "$ref": "#/components/messages/reconciliation.run.supersession.requested"
         }
       }
     },
@@ -375,6 +443,18 @@
         "x-zoiko-event-type": "com.zoikosuite.banking.bank-transaction.normalized",
         "x-zoiko-origin": "spec"
       },
+      "canonical-transaction.confirmed": {
+        "contentType": "application/json",
+        "description": "Producer: Banking Connector Service. Primary consumers / intent: payment-status-svc (BNK-07 statement confirmation of payments, tracker PY-06). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.canonical-transaction.confirmed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Canonical Transaction: confirmed.",
+        "title": "canonical-transaction confirmed",
+        "x-zoiko-event-type": "com.zoikosuite.banking.canonical-transaction.confirmed",
+        "x-zoiko-origin": "extension"
+      },
       "canonical-transaction.normalized": {
         "contentType": "application/json",
         "description": "Producer: Banking Connector Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -410,6 +490,30 @@
         "title": "cash-position calculated",
         "x-zoiko-event-type": "com.zoikosuite.banking.cash-position.calculated",
         "x-zoiko-origin": "spec"
+      },
+      "inbound-settlement.confirmed": {
+        "contentType": "application/json",
+        "description": "Producer: Banking Connector Service. Primary consumers / intent: Accounts Receivable cash application (AR-08 receipt create or link); Treasury (D5, CTO directive ZS-BNK05-CTO-001); treasury-svc (TR-05c3: a TRANSFER credit into a treasury account, kept for a person to link as a transfer's credit leg). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.inbound-settlement.confirmed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Inbound settlement: confirmed.",
+        "title": "inbound-settlement confirmed",
+        "x-zoiko-event-type": "com.zoikosuite.banking.inbound-settlement.confirmed",
+        "x-zoiko-origin": "extension"
+      },
+      "inbound-settlement.reversed": {
+        "contentType": "application/json",
+        "description": "Producer: Banking Connector Service. Primary consumers / intent: Accounts Receivable cash application (blocks the receipt); Treasury (D5, CTO directive ZS-BNK05-CTO-001); treasury-svc (TR-05c3: a reversed TRANSFER credit evidences no transfer leg). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.inbound-settlement.reversed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Inbound settlement: reversed.",
+        "title": "inbound-settlement reversed",
+        "x-zoiko-event-type": "com.zoikosuite.banking.inbound-settlement.reversed",
+        "x-zoiko-origin": "extension"
       },
       "mapping-exception.approved": {
         "contentType": "application/json",
@@ -615,6 +719,30 @@
         "x-zoiko-event-type": "com.zoikosuite.banking.payment-execution-state.settled",
         "x-zoiko-origin": "extension"
       },
+      "payment-execution-state.settlement-evidenced": {
+        "contentType": "application/json",
+        "description": "Producer: Payment Status Service. Primary consumers / intent: treasury-svc (TR-05c3: the paying leg's bank booking and value dates for a held cross-entity journal; tracker TR-05c2). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.payment-execution-state.settlement-evidenced",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Payment Execution State: settlement-evidenced.",
+        "title": "payment-execution-state settlement-evidenced",
+        "x-zoiko-event-type": "com.zoikosuite.banking.payment-execution-state.settlement-evidenced",
+        "x-zoiko-origin": "extension"
+      },
+      "payment-execution-state.statement-conflict-raised": {
+        "contentType": "application/json",
+        "description": "Producer: Payment Status Service. Primary consumers / intent: Not yet declared (BNK-07 statement-evidence exception, tracker PY-06; operators read it from the payment's status history). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.payment-execution-state.statement-conflict-raised",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Payment Execution State: statement-conflict-raised.",
+        "title": "payment-execution-state statement-conflict-raised",
+        "x-zoiko-event-type": "com.zoikosuite.banking.payment-execution-state.statement-conflict-raised",
+        "x-zoiko-origin": "extension"
+      },
       "payment-execution-state.status-updated": {
         "contentType": "application/json",
         "description": "Producer: Payment Status Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -641,7 +769,7 @@
       },
       "payment-initiation-attempt.ambiguous": {
         "contentType": "application/json",
-        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: payment-status-svc (BNK-07 SUBMITTED/PENDING_UNKNOWN and the payment subject a statement is checked against). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
         "name": "com.zoikosuite.banking.payment-initiation-attempt.ambiguous",
         "payload": {
           "$ref": "#/components/schemas/CloudEventEnvelope"
@@ -677,7 +805,7 @@
       },
       "payment-initiation-attempt.rejected": {
         "contentType": "application/json",
-        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: payment-status-svc (the payment subject a statement is checked against; no BNK-07 status change). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
         "name": "com.zoikosuite.banking.payment-initiation-attempt.rejected",
         "payload": {
           "$ref": "#/components/schemas/CloudEventEnvelope"
@@ -689,7 +817,7 @@
       },
       "payment-initiation-attempt.submitted": {
         "contentType": "application/json",
-        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: payment-status-svc (BNK-07 SUBMITTED/PENDING_UNKNOWN and the payment subject a statement is checked against). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
         "name": "com.zoikosuite.banking.payment-initiation-attempt.submitted",
         "payload": {
           "$ref": "#/components/schemas/CloudEventEnvelope"
@@ -867,6 +995,54 @@
         "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.ingested",
         "x-zoiko-origin": "extension"
       },
+      "reconciliation.match-group.confirmed": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.match-group.confirmed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Match group: confirmed.",
+        "title": "reconciliation match-group confirmed",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.match-group.confirmed",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.match-group.created": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.match-group.created",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Match group: created.",
+        "title": "reconciliation match-group created",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.match-group.created",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.match-group.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.match-group.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Match group: rejected.",
+        "title": "reconciliation match-group rejected",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.match-group.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.match-group.reversed": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.match-group.reversed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Match group: reversed.",
+        "title": "reconciliation match-group reversed",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.match-group.reversed",
+        "x-zoiko-origin": "extension"
+      },
       "reconciliation.matched": {
         "contentType": "application/json",
         "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -877,6 +1053,90 @@
         "summary": "Reconciliation: matched.",
         "title": "reconciliation matched",
         "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.matched",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.matching-rules.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.matching-rules.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Matching rule version: approved.",
+        "title": "reconciliation matching-rules approved",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.matching-rules.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.matching-rules.pinned": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.matching-rules.pinned",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Run matching pin: pinned.",
+        "title": "reconciliation matching-rules pinned",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.matching-rules.pinned",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.matching-rules.published": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.matching-rules.published",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Matching rule version: published.",
+        "title": "reconciliation matching-rules published",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.matching-rules.published",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.reconciling-item.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.reconciling-item.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Reconciling item: approved.",
+        "title": "reconciliation reconciling-item approved",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.reconciling-item.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.reconciling-item.cleared": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.reconciling-item.cleared",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Reconciling item: cleared.",
+        "title": "reconciliation reconciling-item cleared",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.reconciling-item.cleared",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.reconciling-item.declared": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.reconciling-item.declared",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Reconciling item: declared.",
+        "title": "reconciliation reconciling-item declared",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.reconciling-item.declared",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.reconciling-item.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: audit-event-store-svc (AUD-01 generic ingest of the zoiko.bank-reconciliation.events topic); no other event consumer found, checked 2026-12-04. Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.reconciling-item.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Reconciling item: rejected.",
+        "title": "reconciliation reconciling-item rejected",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.reconciling-item.rejected",
         "x-zoiko-origin": "extension"
       },
       "reconciliation.run.certified": {
@@ -925,6 +1185,66 @@
         "summary": "Reconciliation: superseded.",
         "title": "reconciliation run superseded",
         "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.superseded",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.run.supersession.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Financial close (amendment pending and review requirements); audit (D3, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.run.supersession.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Governed supersession of a certified reconciliation run: approved.",
+        "title": "reconciliation run supersession approved",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.supersession.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.run.supersession.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Financial close (amendment pending and review requirements); audit (D3, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.run.supersession.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Governed supersession of a certified reconciliation run: cancelled.",
+        "title": "reconciliation run supersession cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.supersession.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.run.supersession.executed": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Financial close (amendment pending and review requirements); audit (D3, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.run.supersession.executed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Governed supersession of a certified reconciliation run: executed.",
+        "title": "reconciliation run supersession executed",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.supersession.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.run.supersession.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Financial close (amendment pending and review requirements); audit (D3, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.run.supersession.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Governed supersession of a certified reconciliation run: rejected.",
+        "title": "reconciliation run supersession rejected",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.supersession.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.run.supersession.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Financial close (amendment pending and review requirements); audit (D3, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.run.supersession.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Governed supersession of a certified reconciliation run: requested.",
+        "title": "reconciliation run supersession requested",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.supersession.requested",
         "x-zoiko-origin": "extension"
       },
       "treasury-transfer.settled": {
@@ -1148,6 +1468,9 @@
       "description": "Producer(s): Banking Connector Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
       "messages": [
         {
+          "$ref": "#/channels/canonical-transaction/messages/confirmed"
+        },
+        {
           "$ref": "#/channels/canonical-transaction/messages/normalized"
         },
         {
@@ -1168,6 +1491,22 @@
         }
       ],
       "summary": "Publish cash-position facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.inbound-settlement": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/inbound-settlement"
+      },
+      "description": "Producer(s): Banking Connector Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/inbound-settlement/messages/confirmed"
+        },
+        {
+          "$ref": "#/channels/inbound-settlement/messages/reversed"
+        }
+      ],
+      "summary": "Publish inbound-settlement facts after the authoritative commit (transactional outbox)."
     },
     "publish.mapping-exception": {
       "action": "send",
@@ -1276,6 +1615,12 @@
           "$ref": "#/channels/payment-execution-state/messages/settled"
         },
         {
+          "$ref": "#/channels/payment-execution-state/messages/settlement-evidenced"
+        },
+        {
+          "$ref": "#/channels/payment-execution-state/messages/statement-conflict-raised"
+        },
+        {
           "$ref": "#/channels/payment-execution-state/messages/status-updated"
         },
         {
@@ -1361,7 +1706,40 @@
           "$ref": "#/channels/reconciliation/messages/ingested"
         },
         {
+          "$ref": "#/channels/reconciliation/messages/match-group.confirmed"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/match-group.created"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/match-group.rejected"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/match-group.reversed"
+        },
+        {
           "$ref": "#/channels/reconciliation/messages/matched"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/matching-rules.approved"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/matching-rules.pinned"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/matching-rules.published"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/reconciling-item.approved"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/reconciling-item.cleared"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/reconciling-item.declared"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/reconciling-item.rejected"
         },
         {
           "$ref": "#/channels/reconciliation/messages/run.certified"
@@ -1374,6 +1752,21 @@
         },
         {
           "$ref": "#/channels/reconciliation/messages/run.superseded"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/run.supersession.approved"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/run.supersession.cancelled"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/run.supersession.executed"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/run.supersession.rejected"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/run.supersession.requested"
         }
       ],
       "summary": "Publish reconciliation facts after the authoritative commit (transactional outbox)."

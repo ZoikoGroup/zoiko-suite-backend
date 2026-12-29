@@ -81,7 +81,7 @@ func TestHTTPClient_CheckPeriodOpen_PostingPolicy(t *testing.T) {
 	}
 }
 
-func TestHTTPClient_CheckPeriodOpen_404_ReturnsNil(t *testing.T) {
+func TestHTTPClient_CheckPeriodOpen_404_FailsClosed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -90,8 +90,22 @@ func TestHTTPClient_CheckPeriodOpen_404_ReturnsNil(t *testing.T) {
 	client := NewHTTPClient(srv.URL, zap.NewNop())
 	err := client.CheckPeriodOpen(context.Background(), "tenant1", "le1", "2026-10")
 
-	if err != nil {
-		t.Errorf("expected nil for 404, got %v", err)
+	if !errors.Is(err, domain.ErrCloseServiceUnavailable) {
+		t.Errorf("expected ErrCloseServiceUnavailable for 404 (misrouted call must not read as OPEN), got %v", err)
+	}
+}
+
+// An unregistered period is close-svc's 200 UNREGISTERED answer: nothing posts into it (REF-05).
+func TestHTTPClient_CheckPeriodOpen_UnregisteredPeriod_IsNotRegistered(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"close_status":"UNREGISTERED","period_state":"UNREGISTERED","posting_policy":"UNREGISTERED"}`))
+	}))
+	defer srv.Close()
+
+	client := NewHTTPClient(srv.URL, zap.NewNop())
+	if err := client.CheckPeriodOpen(context.Background(), "tenant1", "le1", "2026-10"); !errors.Is(err, domain.ErrPeriodNotRegistered) {
+		t.Errorf("expected ErrPeriodNotRegistered for an unregistered period, got %v", err)
 	}
 }
 

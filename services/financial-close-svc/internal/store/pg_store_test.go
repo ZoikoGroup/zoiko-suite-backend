@@ -43,6 +43,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	base := filepath.Dir(filename)
 
 	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS
+		period_reperform_grants,
 		close_workflow_refs, close_evidences, fiscal_periods, period_reopen_events,
 		period_reopen_requests, period_state_transitions,
 		control_exceptions, subledger_control_runs,
@@ -53,8 +54,8 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		fx_revaluation_items, fx_revaluation_runs,
 		migration_crosswalk_entries, migration_batches,
 		financial_snapshots,
-		lineage_edges, lineage_projection_status, lineage_trace_verifications, lineage_quarantined_gaps,
-		eventing_outbox, command_idempotency
+		lineage_edges, lineage_projection_status, lineage_trace_verifications, lineage_quarantined_gaps, lineage_gap_detections,
+		eventing_outbox, command_idempotency, schedule_amendments, close_gate_modes
 		CASCADE;`)
 	// Functions are not dropped with their tables, and 000021 creates its
 	// trigger functions with CREATE OR REPLACE, so a re-run is clean.

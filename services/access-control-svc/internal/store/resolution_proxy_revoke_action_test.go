@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000086 registers RESOLUTION_PROXY_REVOKE, enforced by board-resolutions-svc. It is deny-by-default and
-// lives in its own template, apart from the recorder and verifier templates of 000085.
+// Migration 000100 registers RESOLUTION_PROXY_REVOKE, enforced by board-resolutions-svc. It is deny-by-default and
+// lives in its own template, apart from the recorder and verifier templates of 000099.
 
-func TestMigration000086_ProxyRevokeRegisteredDenyByDefaultAndApart(t *testing.T) {
+func TestMigration000100_ProxyRevokeRegisteredDenyByDefaultAndApart(t *testing.T) {
 	ctx := context.Background()
 	var risk string
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT risk_tier FROM permission_definitions WHERE action_name = 'RESOLUTION_PROXY_REVOKE' AND active_flag`).Scan(&risk))
@@ -31,9 +31,9 @@ func TestMigration000086_ProxyRevokeRegisteredDenyByDefaultAndApart(t *testing.T
 	require.Equal(t, 0, n, "no template holds revoke together with record or verify")
 }
 
-func TestMigration000086_DownRemovesItsOwnActionAndTemplate(t *testing.T) {
+func TestMigration000100_DownRemovesItsOwnActionAndTemplate(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000086_register_resolution_proxy_revoke_action.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000100_register_resolution_proxy_revoke_action.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -43,9 +43,9 @@ func TestMigration000086_DownRemovesItsOwnActionAndTemplate(t *testing.T) {
 	var n int
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name = 'RESOLUTION_PROXY_REVOKE'`).Scan(&n))
 	require.Equal(t, 0, n)
-	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000086'`).Scan(&n))
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000100'`).Scan(&n))
 	require.Equal(t, 0, n)
-	// the 000085 actions are untouched
+	// the 000099 actions are untouched
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name = 'RESOLUTION_PROXY_VERIFY'`).Scan(&n))
 	require.Equal(t, 1, n)
 }

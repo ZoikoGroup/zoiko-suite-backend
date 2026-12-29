@@ -88,6 +88,12 @@ type Repo interface {
 	ListEvents(ctx context.Context, tenant string, f EventFilter) ([]AccountingEvent, error)
 
 	InsertRuleSet(ctx context.Context, r *RuleSet, ev RuleEvent, out OutEvent) error
+	// InstantiateRuleSets inserts the rule sets of a pack in one transaction (tracker ID-11). A rule set whose name and version
+	// already exist in the tenant is not inserted: same(stored, wanted) decides whether it is the same rule set, which then
+	// replaces wanted in sets, or a conflict, whose error rolls the whole pack back. events builds the rule event and outbox
+	// event of each rule set actually inserted. It reports whether any rule set was created.
+	InstantiateRuleSets(ctx context.Context, tenant string, sets []RuleSet, same func(stored, wanted *RuleSet) error,
+		events func(*RuleSet) (RuleEvent, OutEvent)) (created bool, err error)
 	GetRuleSet(ctx context.Context, tenant, id string) (*RuleSet, error)
 	ListRuleSets(ctx context.Context, tenant string, f RuleFilter) ([]RuleSet, error)
 	UpdateRuleSet(ctx context.Context, tenant, id string, fn func(*RuleSet) (RuleEvent, OutEvent, error)) (*RuleSet, error)
@@ -250,19 +256,81 @@ func (s *Service) registerEvent(ctx context.Context, tenant string, a Actor, e A
 
 // CreateRuleSet validates and stores a draft rule-set version.
 func (s *Service) CreateRuleSet(ctx context.Context, tenant string, a Actor, r RuleSet) (*RuleSet, error) {
+	if err := s.newDraft(tenant, a, &r); err != nil {
+		return nil, err
+	}
+	ev, out := ruleCreated(&r, a)
+	if err := s.Repo.InsertRuleSet(ctx, &r, ev, out); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// newDraft makes a requested rule set a new, validated DRAFT owned by the actor. Whatever the request said about identity,
+// status, approval or activation is replaced: a rule set is always born a draft.
+func (s *Service) newDraft(tenant string, a Actor, r *RuleSet) error {
 	r.RuleSetID, r.TenantID, r.Status, r.CreatedBy, r.RowVersion = uuid.NewString(), tenant, RuleDraft, a.PrincipalID, 1
 	r.EffectiveFrom = today(r.EffectiveFrom)
 	r.ApprovedBy, r.ApprovedAt, r.ActivatedBy, r.ActivatedAt, r.TestsPassedHash = "", nil, "", nil, ""
 	r.CreatedAt, r.UpdatedAt = s.now(), s.now()
 	if err := r.Validate(); err != nil {
-		return nil, err
+		return err
 	}
 	r.ContentHash = HashContent(r.Content, r.TestPack)
-	err := s.Repo.InsertRuleSet(ctx, &r, RuleEvent{Kind: "CREATED", Actor: a.PrincipalID, At: r.CreatedAt}, ruleOut("rule-set.created", &r, a, nil))
-	if err != nil {
-		return nil, err
+	return nil
+}
+
+// ruleCreated is the history entry and the outbox event of a newly created rule set.
+func ruleCreated(r *RuleSet, a Actor) (RuleEvent, OutEvent) {
+	return RuleEvent{Kind: "CREATED", Actor: a.PrincipalID, At: r.CreatedAt}, ruleOut("rule-set.created", r, a, nil)
+}
+
+// InstantiatePack creates the drafts of a rule pack as one unit (tracker ID-11). Either every rule set of the pack exists
+// afterwards or none was written. A rule set already recorded under the same name and version is reused when it is the same
+// rule set (sameRuleSet) and refuses the whole pack when it is not, so a retry after a lost response or a partial failure
+// completes the pack and a different rule set is never mixed into it. created is false when every rule set already existed.
+func (s *Service) InstantiatePack(ctx context.Context, tenant string, a Actor, drafts []RuleSet) (sets []RuleSet, created bool, err error) {
+	sets = make([]RuleSet, len(drafts))
+	for i := range drafts {
+		sets[i] = drafts[i]
+		if err := s.newDraft(tenant, a, &sets[i]); err != nil {
+			return nil, false, err
+		}
 	}
-	return &r, nil
+	created, err = s.Repo.InstantiateRuleSets(ctx, tenant, sets, sameRuleSet, func(r *RuleSet) (RuleEvent, OutEvent) { return ruleCreated(r, a) })
+	if err != nil {
+		return nil, false, err
+	}
+	return sets, created, nil
+}
+
+// sameRuleSet decides whether a stored rule set is the one a pack would create under its name and version: the same content and
+// test pack (the content hash), for the same event, book type, framework, jurisdiction and effective window. Status, ids and
+// approvals are not compared: a retry after the draft was tested or approved is still the same rule set.
+func sameRuleSet(stored, wanted *RuleSet) error {
+	day := func(t *time.Time) string {
+		if t == nil {
+			return ""
+		}
+		return t.Format("2006-01-02")
+	}
+	for _, f := range []struct{ field, have, want string }{
+		{"content", stored.ContentHash, wanted.ContentHash},
+		{"domain", stored.Domain, wanted.Domain},
+		{"event_type", stored.EventType, wanted.EventType},
+		{"book_type", stored.BookType, wanted.BookType},
+		{"accounting_framework_id", stored.FrameworkID, wanted.FrameworkID},
+		{"jurisdiction", stored.Jurisdiction, wanted.Jurisdiction},
+		{"test_pack_id", stored.TestPackID, wanted.TestPackID},
+		{"effective_from", day(&stored.EffectiveFrom), day(&wanted.EffectiveFrom)},
+		{"effective_to", day(stored.EffectiveTo), day(wanted.EffectiveTo)},
+	} {
+		if f.have != f.want {
+			return exc(FamDup, "RULE_SET_VERSION_CONFLICT", "rule set %s %s already exists with another %s; instantiate the pack under a new version",
+				wanted.Name, wanted.Version, f.field).with("rule_set", wanted.Name).with("version", wanted.Version).with("field", f.field).with("posting_rule_set_id", stored.RuleSetID)
+		}
+	}
+	return nil
 }
 
 func ruleOut(fact string, r *RuleSet, a Actor, extra map[string]any) OutEvent {

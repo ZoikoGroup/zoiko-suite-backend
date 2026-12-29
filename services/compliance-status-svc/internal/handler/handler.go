@@ -35,10 +35,17 @@ type Handler struct {
 	publisher events.Publisher
 	authz     AuthZClient
 	logger    *zap.Logger
+	// evals serves evaluations and the gap register (evaluation_handler.go);
+	// nil when st does not implement store.EvaluationStore.
+	evals store.EvaluationStore
 }
 
 func New(st store.Store, pub events.Publisher, az AuthZClient, logger *zap.Logger) *Handler {
-	return &Handler{store: st, publisher: pub, authz: az, logger: logger}
+	h := &Handler{store: st, publisher: pub, authz: az, logger: logger}
+	if es, ok := st.(store.EvaluationStore); ok {
+		h.evals = es
+	}
+	return h
 }
 
 func (h *Handler) requirePrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -60,6 +67,15 @@ func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 
 func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/compliance-status", func(r chi.Router) {
+		// Evaluations and the gap register (evaluation_handler.go). Static
+		// paths, so they are matched before /{compliance_status_id}.
+		r.Post("/evaluate", h.Evaluate)
+		r.Get("/evaluations", h.ListEvaluations)
+		r.Get("/evaluations/{status_id}", h.GetEvaluation)
+		r.Post("/gaps", h.CreateGap)
+		r.Get("/gaps", h.ListGaps)
+		r.Post("/gaps/{gap_id}/resolve", h.ResolveGap)
+
 		r.Post("/", h.CreateComplianceStatus)
 		r.Get("/", h.ListComplianceStatuses)
 		r.Get("/{compliance_status_id}", h.GetComplianceStatus)
@@ -323,6 +339,11 @@ func (h *Handler) UpdateComplianceStatus(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		if errors.Is(err, domain.ErrComplianceStatusNotFound) {
 			writeError(w, http.StatusNotFound, "compliance status not found")
+			return
+		}
+		// A stale expected_version is the caller's conflict, not a server error.
+		if errors.Is(err, domain.ErrVersionMismatch) {
+			writeError(w, http.StatusConflict, "version mismatch: the status changed since it was read; read it again")
 			return
 		}
 		h.logger.Error("update compliance status failed", zap.Error(err))

@@ -59,6 +59,13 @@ type listRequest struct {
 // that are not filter[...] (the People search box).
 func (h *Handler) beginList(w http.ResponseWriter, r *http.Request, op, action string,
 	allowedFilters []string, extraScope string) (*listRequest, bool) {
+	return h.beginListFor(w, r, op, action, allowedFilters, extraScope, "")
+}
+
+// beginListFor is beginList for a list about one person (subject): under a
+// support grant covering that person, authorization names the grant.
+func (h *Handler) beginListFor(w http.ResponseWriter, r *http.Request, op, action string,
+	allowedFilters []string, extraScope, subject string) (*listRequest, bool) {
 	if h.console == nil || h.cursors == nil {
 		writeCoded(w, r, http.StatusNotImplemented, "not_configured", "console read models are not configured in this deployment")
 		return nil, false
@@ -74,7 +81,7 @@ func (h *Handler) beginList(w http.ResponseWriter, r *http.Request, op, action s
 	if _, ok := h.throttle(w, r, op, tenantID); !ok {
 		return nil, false
 	}
-	if !h.authorize(w, r, callerPrincipalID, tenantID, action) {
+	if !h.authorizeFor(w, r, callerPrincipalID, tenantID, action, subject) {
 		return nil, false
 	}
 	page, prob := apicontract.ParsePage(r, allowedFilters, nil, "")
@@ -156,7 +163,8 @@ func (h *Handler) ListPrincipals(w http.ResponseWriter, r *http.Request) {
 
 // ListSessions is GET /v1/context/sessions: the Sessions register.
 func (h *Handler) ListSessions(w http.ResponseWriter, r *http.Request) {
-	lr, ok := h.beginList(w, r, "list_sessions", IdentitySessionRead, []string{"principal_id", "status"}, "")
+	lr, ok := h.beginListFor(w, r, "list_sessions", IdentitySessionRead, []string{"principal_id", "status"}, "",
+		r.URL.Query().Get("filter[principal_id]"))
 	if !ok {
 		return
 	}
@@ -186,8 +194,8 @@ func (h *Handler) ListSupportContexts(w http.ResponseWriter, r *http.Request) {
 // ListAuthenticationEvents is GET /v1/authentication-events (ORG-1
 // ListAuthenticationEvents): the Sign-in events register.
 func (h *Handler) ListAuthenticationEvents(w http.ResponseWriter, r *http.Request) {
-	lr, ok := h.beginList(w, r, "list_authentication_events", IdentityAuthEventsRead,
-		[]string{"principal_id", "outcome", "since"}, "")
+	lr, ok := h.beginListFor(w, r, "list_authentication_events", IdentityAuthEventsRead,
+		[]string{"principal_id", "outcome", "since"}, "", r.URL.Query().Get("filter[principal_id]"))
 	if !ok {
 		return
 	}
@@ -215,7 +223,7 @@ func (h *Handler) ListAuthenticationEvents(w http.ResponseWriter, r *http.Reques
 // GetAssuranceHistory is GET /v1/principals/{id}/assurance-history (ORG-1
 // GetAssuranceHistory).
 func (h *Handler) GetAssuranceHistory(w http.ResponseWriter, r *http.Request) {
-	lr, ok := h.beginList(w, r, "assurance_history", IdentityPrincipalRead, nil, "")
+	lr, ok := h.beginListFor(w, r, "assurance_history", IdentityPrincipalRead, nil, "", chi.URLParam(r, "principalID"))
 	if !ok {
 		return
 	}

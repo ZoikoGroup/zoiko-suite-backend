@@ -2,6 +2,7 @@ package authz_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -300,3 +301,33 @@ func TestConfiguredURLWinsOverTheStubInDevelopment(t *testing.T) {
 }
 
 var _ authz.Client = (*authz.HTTPClient)(nil)
+
+// ── Support grants (11 Dec 2026) ─────────────────────────────────────────────
+
+// A read made under a support grant names the grant and the person whose data
+// it is, so authorization-svc can grant it under the subject-scoped support
+// session; and the decision cache never lets one answer stand for the other.
+func TestAuthzClient_SendsSupportFields(t *testing.T) {
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&b))
+		bodies = append(bodies, b)
+		_, _ = w.Write([]byte(`{"decision_outcome":"GRANTED"}`))
+	}))
+	t.Cleanup(srv.Close)
+	c := authz.NewHTTPClient(srv.URL, zap.NewNop())
+
+	require.NoError(t, c.CheckAllowedUnderSupport(context.Background(), "p-1", "entity-1", "IDENTITY_PRINCIPAL_READ", "tenant-a", "sup-1", "p-subject"))
+	require.Len(t, bodies, 1)
+	assert.Equal(t, "sup-1", bodies[0]["support_context_id"])
+	assert.Equal(t, "p-subject", bodies[0]["data_subject_id"])
+
+	require.NoError(t, check(c))
+	require.Len(t, bodies, 2, "a plain check is not answered from the support grant's cached decision")
+	_, named := bodies[1]["support_context_id"]
+	assert.False(t, named, "a plain check names no grant")
+
+	require.NoError(t, c.CheckAllowedUnderSupport(context.Background(), "p-1", "entity-1", "IDENTITY_PRINCIPAL_READ", "tenant-a", "sup-1", "p-other"))
+	require.Len(t, bodies, 3, "another subject is another question")
+}

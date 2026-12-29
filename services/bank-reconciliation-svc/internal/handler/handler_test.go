@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	"zoiko.io/bank-reconciliation-svc/internal/close"
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 	"zoiko.io/bank-reconciliation-svc/internal/handler"
 	"zoiko.io/bank-reconciliation-svc/internal/ledger"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
@@ -24,6 +26,12 @@ import (
 // ── stubs ────────────────────────────────────────────────────────────────────
 
 type stubStore struct {
+	matchCalls int
+	recorded   []domain.IdempotencyClaim
+	previewErr             error
+	preview                *domain.CertificationPreview
+	certifyFingerprint     string
+	certifyFingerprintSent bool
 	periodStatus     []domain.AccountReconciliationStatus
 	periodStatusErr  error
 	periodStatusArgs []string
@@ -51,8 +59,17 @@ type stubStore struct {
 	freezeErr           error
 	getPopulationErr    error
 	certifyRunErr       error
+	certifyCalls        int
+	certifyDecision     domain.AuthorityDecision
+	certifyDecisionSent bool
+	certifyPeriodAuth     domain.PeriodAuthorization
+	certifyPeriodAuthSent bool
 	reperformErr        error
 	bindPolicyErr       error
+	manifestErr         error
+	commandErr          error
+	commands            map[string]*domain.CommandRecord
+	onLookup            func(domain.IdempotencyClaim)
 	createPolicyErr     error
 	getCurrentPolicyErr error
 	raiseConflictErr    error
@@ -66,6 +83,44 @@ type stubStore struct {
 	unmatchedInPopulation []domain.StatementLine
 	listUnmatchedErr      error
 	runPopulationID       *string
+
+	// BR-02a: the cash account ResolveRunCashAccount reports ("1000" when
+	// empty), an error to return instead, and the BOOK side FreezePopulation
+	// was handed.
+	cashAccount string
+	resolveErr  error
+	frozenBook  *domain.BookPopulation
+	// BR-11b: the BANK side FreezePopulation was handed (nil in legacy mode),
+	// and the gl_cash_account_code / bank account GetRun's run reports.
+	frozenBank *domain.BankPopulation
+	// BR-02b: what GetBalanceProof returns.
+	balanceProof    *domain.BalanceProof
+	balanceProofErr error
+	// BR-03a: match groups.
+	matchGroup        *domain.MatchGroup
+	group             groupCalls // BR-03b1
+	matchGroupErr     error
+	matchGroupFilters []domain.MatchGroupFilter
+	runCashAccount    *string
+	runBankAccount    string
+
+	// BR-02c: reconciling-item stub controls and recordings.
+	recErr           error
+	recGetErr        error
+	recReplay        bool
+	recCalls         int
+	recLastDeclare   domain.DeclareReconcilingItemRequest
+	recLastPrincipal string
+	recLastReason    string
+	recLastFilter    domain.ReconcilingItemFilter
+
+	// BR-11a: the account scope the stub registry reports, and verifications.
+	scope         *domain.BankAccountScope
+	scopeErr      error
+	verifyErr     error
+	scopeVerified []string
+	freezeCalls   int
+	resolveCalls  int
 
 	// lastListFilter records what ListStatementLines was actually asked for,
 	// so a test can assert the tenant came from the verified header rather
@@ -116,9 +171,23 @@ func (s *stubStore) ListStatementLines(_ context.Context, f domain.ListStatement
 	return out, nil
 }
 
-func (s *stubStore) MatchStatementLine(_ context.Context, _, statementLineID, journalID, _ string) error {
+func (s *stubStore) MatchStatementLine(ctx context.Context, _, statementLineID, journalID, _ string) error {
+	s.matchCalls++
+	// A claim in the context behaves as the real store's: a completed key replays, a new one is recorded on success.
+	claim, claimed := domain.IdempotencyFrom(ctx)
+	if claimed {
+		if rec, ok := s.commands[claim.Key]; ok {
+			return &domain.IdempotentReplay{Status: rec.Status, Body: rec.Body}
+		}
+	}
 	if s.transitionErr != nil {
 		return s.transitionErr
+	}
+	if claimed {
+		if s.commands == nil {
+			s.commands = map[string]*domain.CommandRecord{}
+		}
+		s.commands[claim.Key] = &domain.CommandRecord{RequestHash: claim.RequestHash, Status: 200, Body: []byte("{}")}
 	}
 	l, ok := s.lines[statementLineID]
 	if !ok || (l.Status != domain.StatementLineStatusUnmatched && l.Status != domain.StatementLineStatusException) {
@@ -321,13 +390,27 @@ func (s *stubStore) GetRun(_ context.Context, _, _ string) (*domain.Reconciliati
 	if s.getRunErr != nil {
 		return nil, s.getRunErr
 	}
-	return &domain.ReconciliationRun{RunID: "run-1", Status: domain.RunStatusDraft, LegalEntityID: "e1", StatementDate: "2024-08-15", PopulationID: s.runPopulationID}, nil
+	return &domain.ReconciliationRun{RunID: "run-1", Status: domain.RunStatusDraft, LegalEntityID: "e1", StatementDate: "2024-08-15", PopulationID: s.runPopulationID,
+		BankAccountID: s.runBankAccount, GLCashAccountCode: s.runCashAccount}, nil
 }
-func (s *stubStore) FreezePopulation(_ context.Context, _, _, _, _ string) (*domain.ReconciliationPopulation, bool, error) {
+func (s *stubStore) FreezePopulation(_ context.Context, _, _, _, _ string, book *domain.BookPopulation, bank *domain.BankPopulation) (*domain.ReconciliationPopulation, bool, error) {
+	s.freezeCalls++
+	s.frozenBook = book
+	s.frozenBank = bank
 	if s.freezeErr != nil {
 		return nil, false, s.freezeErr
 	}
 	return &domain.ReconciliationPopulation{PopulationID: "pop-1"}, true, nil
+}
+func (s *stubStore) ResolveRunCashAccount(_ context.Context, _, _ string) (string, error) {
+	s.resolveCalls++
+	if s.resolveErr != nil {
+		return "", s.resolveErr
+	}
+	if s.cashAccount == "" {
+		return "1000", nil
+	}
+	return s.cashAccount, nil
 }
 func (s *stubStore) GetPopulation(_ context.Context, _, _ string) (*domain.ReconciliationPopulation, error) {
 	if s.getPopulationErr != nil {
@@ -344,7 +427,21 @@ func (s *stubStore) BindPolicy(_ context.Context, _, _, _ string) (*domain.Recon
 	}
 	return &domain.ReconciliationRun{RunID: "run-1", Status: domain.RunStatusDraft, LegalEntityID: "e1"}, nil
 }
-func (s *stubStore) CertifyRun(_ context.Context, _, _, _, _ string) (*domain.ReconciliationCertificate, bool, error) {
+func (s *stubStore) PreviewCertification(_ context.Context, _, runID, _ string) (*domain.CertificationPreview, error) {
+	if s.previewErr != nil {
+		return nil, s.previewErr
+	}
+	if s.preview != nil {
+		return s.preview, nil
+	}
+	return &domain.CertificationPreview{RunID: runID, RunVersion: 3, Eligible: true, ProtectedFingerprint: strings.Repeat("a", 64), FingerprintVersion: 1}, nil
+}
+
+func (s *stubStore) CertifyRun(ctx context.Context, _, _, _, _ string) (*domain.ReconciliationCertificate, bool, error) {
+	s.certifyCalls++
+	s.certifyFingerprint, s.certifyFingerprintSent = domain.ProtectedFingerprint(ctx)
+	s.certifyDecision, s.certifyDecisionSent = domain.AuthorityDecisionFrom(ctx)
+	s.certifyPeriodAuth, s.certifyPeriodAuthSent = domain.PeriodAuthorizationFrom(ctx)
 	if s.certifyRunErr != nil {
 		return nil, false, s.certifyRunErr
 	}
@@ -508,7 +605,9 @@ func newRouterWithClose(s *stubStore, _ *stubPublisher, a *stubAuthZ, l *stubLed
 	r := chi.NewRouter()
 	r.Use(svcmiddleware.TenantContext())
 	// Pass nil for banking client — existing tests all use journal_id path.
-	h := handler.New(s, a, l, nil, closeClient, zap.NewNop())
+	// BR-02a: every freeze reads a BOOK side; the default test router serves an
+	// empty one so tests about other behaviour keep testing just that.
+	h := handler.New(s, a, l, nil, closeClient, zap.NewNop()).WithBookSource(&stubBook{}).WithAccountRegistry(&stubRegistry{})
 	handler.RegisterRoutes(r, h)
 	return r
 }
@@ -520,15 +619,15 @@ func newRouterWithClose(s *stubStore, _ *stubPublisher, a *stubAuthZ, l *stubLed
 //
 // The contra line is deliberately posted to a different account, so a journal
 // really does have a direction rather than netting to nothing on one account.
-func finalizedJournal(legalEntityID string, amount float64) *ledger.Journal {
+func finalizedJournal(legalEntityID string, amount exact.Decimal) *ledger.Journal {
 	cash := ledger.JournalLine{AccountCode: "1000"}
 	contra := ledger.JournalLine{AccountCode: "4000"}
-	if amount >= 0 {
+	if amount.Sign() >= 0 {
 		cash.DebitAmount = amount
 		contra.CreditAmount = amount
 	} else {
-		cash.CreditAmount = -amount
-		contra.DebitAmount = -amount
+		cash.CreditAmount = amount.Neg()
+		contra.DebitAmount = amount.Neg()
 	}
 	return &ledger.Journal{
 		JournalID:     "j1",
@@ -553,6 +652,7 @@ func doRequestAs(r chi.Router, method, path string, body any, principalID, tenan
 	}
 	req := httptest.NewRequest(method, path, &buf)
 	req.Header.Set("Content-Type", "application/json")
+	addIfMatch(req)
 	if principalID != "" {
 		req.Header.Set("X-Principal-Id", principalID)
 	}
@@ -564,11 +664,31 @@ func doRequestAs(r chi.Router, method, path string, body any, principalID, tenan
 	return rec
 }
 
+// ifMatchCommands are the commands on an existing aggregate (BR-13): they require If-Match; idempotentCommands are
+// every replay-capable command: they require an Idempotency-Key. The stub stores do not track versions or keys, so
+// the shared helpers send well-formed ones; the tests of the preconditions themselves (if_match_*_test.go,
+// idempotency_test.go) build their own requests.
+var ifMatchCommands = regexp.MustCompile(`^/v1/(reconciliation-runs/[^/]+/(freeze|certify|reperform|bind-policy|supersession-requests/[^/]+/(decision|cancel))|match-groups/[^/]+/(confirm|reject|reverse)|reconciling-items/[^/]+/(approve|reject)|statement-lines/[^/]+/(match|exception|unmatch|propose-match|confirm-match|reject-match))$`)
+var idempotentCommands = regexp.MustCompile(`^/v1/(idempotency-admin/(legal-holds|legal-holds/[^/]+/release)|reconciliation-runs/?|match-groups/?|reconciliation-runs/[^/]+/(freeze|certify|reperform|bind-policy|reconciling-items|auto-match|run-matching|freeze-candidate-window|freeze-identity-snapshot|supersession-requests|supersession-requests/[^/]+/(decision|cancel|execute)|review-requirements/[^/]+/resolve)|match-groups/[^/]+/(confirm|reject|reverse)|reconciling-items/[^/]+/(approve|reject)|statement-lines/?|reconciliation-policies/?|evidence-conflicts/?|evidence-conflicts/[^/]+/resolve|matching-rule-sets/?|matching-rule-sets/[^/]+/versions|matching-rule-sets/[^/]+/versions/[^/]+/approve|statement-lines/[^/]+/(match|exception|unmatch|propose-match|confirm-match|reject-match))$`)
+
+func addIfMatch(req *http.Request) {
+	if req.Method != http.MethodPost {
+		return
+	}
+	if ifMatchCommands.MatchString(req.URL.Path) {
+		req.Header.Set("If-Match", `"1"`)
+	}
+	if idempotentCommands.MatchString(req.URL.Path) && req.Header.Get("Idempotency-Key") == "" {
+		req.Header.Set("Idempotency-Key", "test-key-"+req.URL.Path)
+	}
+}
+
 // doRawRequest sends a body verbatim, so a test can send JSON that the Go
 // request type cannot express — an unrecognised field, for instance.
 func doRawRequest(r chi.Router, method, path, body, principalID, tenantID string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	addIfMatch(req)
 	if principalID != "" {
 		req.Header.Set("X-Principal-Id", principalID)
 	}
@@ -597,7 +717,7 @@ func validCreateReq() domain.CreateStatementLineRequest {
 		LegalEntityID:     "e1",
 		BankAccountID:     "b1",
 		StatementDate:     time.Now(),
-		Amount:            1000,
+		Amount:            exact.Must("1000"),
 		CurrencyCode:      "USD",
 		BankReference:     "ACH-1234",
 		GLCashAccountCode: "1000",
@@ -676,7 +796,7 @@ func TestCreateStatementLine_AuthorizationServiceUnavailable_FailsClosed(t *test
 func TestCreateStatementLine_ZeroAmount_Rejected(t *testing.T) {
 	r := newRouter(newStubStore(), &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
 	req := validCreateReq()
-	req.Amount = 0
+	req.Amount = exact.Must("0")
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/", req, "principal-1")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for a zero-amount line, got %d", rec.Code)
@@ -687,10 +807,10 @@ func TestCreateStatementLine_ZeroAmount_Rejected(t *testing.T) {
 
 func TestMatchStatementLine_LedgerVerifiedMatch_Succeeds(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
 	pub := &stubPublisher{}
-	r := newRouter(s, pub, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", 1000)})
+	r := newRouter(s, pub, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", exact.Must("1000"))})
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "j1"}, "principal-1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
@@ -704,7 +824,7 @@ func TestMatchStatementLine_LedgerVerifiedMatch_Succeeds(t *testing.T) {
 
 func TestMatchStatementLine_JournalNotFound_Returns400(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{err: ledger.ErrJournalNotFound})
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "bogus"}, "principal-1")
@@ -718,9 +838,9 @@ func TestMatchStatementLine_JournalNotFound_Returns400(t *testing.T) {
 
 func TestMatchStatementLine_JournalNotFinalized_Returns400(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
-	pending := finalizedJournal("e1", 1000)
+	pending := finalizedJournal("e1", exact.Must("1000"))
 	pending.Status = "PENDING"
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: pending})
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "j1"}, "principal-1")
@@ -731,9 +851,9 @@ func TestMatchStatementLine_JournalNotFinalized_Returns400(t *testing.T) {
 
 func TestMatchStatementLine_WrongLegalEntity_Returns400(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
-	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("some-other-entity", 1000)})
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("some-other-entity", exact.Must("1000"))})
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "j1"}, "principal-1")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for a journal belonging to a different legal entity, got %d: %s", rec.Code, rec.Body.String())
@@ -742,9 +862,9 @@ func TestMatchStatementLine_WrongLegalEntity_Returns400(t *testing.T) {
 
 func TestMatchStatementLine_AmountMismatch_Returns400(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
-	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", 500)})
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", exact.Must("500"))})
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "j1"}, "principal-1")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for an amount mismatch, got %d: %s", rec.Code, rec.Body.String())
@@ -753,7 +873,7 @@ func TestMatchStatementLine_AmountMismatch_Returns400(t *testing.T) {
 
 func TestMatchStatementLine_LedgerUnavailable_FailsClosed(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{err: ledger.ErrUnavailable})
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "j1"}, "principal-1")
@@ -766,9 +886,9 @@ func TestMatchStatementLine_ResolvesException_Succeeds(t *testing.T) {
 	// EXCEPTION -> MATCHED is legal, unlike purchase-request-svc's pure fork.
 	s := newStubStore()
 	reason := "unrecognized fee"
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusException, ExceptionReason: &reason, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusException, ExceptionReason: &reason, GLCashAccountCode: cashAcct()}
 
-	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", 1000)})
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", exact.Must("1000"))})
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "j1"}, "principal-1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 resolving an EXCEPTION via match, got %d: %s", rec.Code, rec.Body.String())
@@ -780,9 +900,9 @@ func TestMatchStatementLine_ResolvesException_Succeeds(t *testing.T) {
 
 func TestMatchStatementLine_AlreadyMatched_Rejected(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusMatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusMatched, GLCashAccountCode: cashAcct()}
 
-	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", 1000)})
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", exact.Must("1000"))})
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "j1"}, "principal-1")
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 matching an already-MATCHED line, got %d", rec.Code)
@@ -874,6 +994,23 @@ func TestUnmatchWithReason_UnmatchedLine_Rejected(t *testing.T) {
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/unmatch", domain.FlagExceptionRequest{Reason: "no match to undo"}, "principal-1")
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 unmatching an UNMATCHED line, got %d", rec.Code)
+	}
+}
+
+// BR-17a: the database refuses a write to certified evidence (migration 000026). The caller gets a
+// 409 with a stable code, never a 503 that invites a retry that can't succeed.
+func TestUnmatchWithReason_CertifiedEvidence_Returns409(t *testing.T) {
+	s := newStubStore()
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Status: domain.StatementLineStatusMatched, GLCashAccountCode: cashAcct()}
+	s.transitionErr = domain.ErrCertifiedEvidenceImmutable
+
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/unmatch", domain.FlagExceptionRequest{Reason: "wrong journal"}, "principal-1")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for a write to certified evidence, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "certified_evidence_immutable") {
+		t.Fatalf("expected the stable error code certified_evidence_immutable, got %s", rec.Body.String())
 	}
 }
 
@@ -1163,6 +1300,26 @@ func TestReperformRun_AlreadySuperseded_Returns409(t *testing.T) {
 	}
 }
 
+// BR-17b: a FAILED run has nothing to supersede, and a lost race for the day's live run is a conflict, not an
+// outage that invites a retry.
+func TestReperformRun_BR17bConflicts_Return409(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{domain.ErrRunInvalidTransition, "run_invalid_transition"},
+		{domain.ErrRunAlreadyExists, "run_already_exists"},
+	} {
+		s := newStubStore()
+		s.reperformErr = tc.err
+		r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+		rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/reperform", nil, "principal-1")
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), tc.code) {
+			t.Fatalf("%v: expected 409 %s, got %d: %s", tc.err, tc.code, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 // TestRunAutomaticMatching_VerifiedCandidate_Matches proves the real
 // batch-matching path: a candidate whose statement line is genuinely
 // UNMATCHED in the run's frozen population and whose journal
@@ -1170,14 +1327,14 @@ func TestReperformRun_AlreadySuperseded_Returns409(t *testing.T) {
 // path) is matched directly, with no separate propose/confirm step.
 func TestRunAutomaticMatching_VerifiedCandidate_Matches(t *testing.T) {
 	s := newStubStore()
-	line := domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	line := domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 	s.lines["l1"] = &line
 	s.unmatchedInPopulation = []domain.StatementLine{line}
 	popID := "pop-1"
 	s.runPopulationID = &popID
 
 	pub := &stubPublisher{}
-	r := newRouter(s, pub, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", 1000)})
+	r := newRouter(s, pub, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", exact.Must("1000"))})
 	req := domain.RunAutomaticMatchingRequest{Candidates: []domain.AutoMatchCandidate{{StatementLineID: "l1", JournalID: "j1"}}}
 	rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/auto-match", req, "principal-1")
 	if rec.Code != http.StatusOK {
@@ -1203,13 +1360,13 @@ func TestRunAutomaticMatching_VerifiedCandidate_Matches(t *testing.T) {
 // reason, and the batch still returns 200 rather than aborting.
 func TestRunAutomaticMatching_UnverifiedCandidate_IsSkippedNotMatched(t *testing.T) {
 	s := newStubStore()
-	line := domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	line := domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 	s.lines["l1"] = &line
 	s.unmatchedInPopulation = []domain.StatementLine{line}
 	popID := "pop-1"
 	s.runPopulationID = &popID
 
-	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", 500)}) // amount mismatch
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", exact.Must("500"))}) // amount mismatch
 	req := domain.RunAutomaticMatchingRequest{Candidates: []domain.AutoMatchCandidate{{StatementLineID: "l1", JournalID: "j1"}}}
 	rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/auto-match", req, "principal-1")
 	if rec.Code != http.StatusOK {
@@ -1235,12 +1392,12 @@ func TestRunAutomaticMatching_UnverifiedCandidate_IsSkippedNotMatched(t *testing
 // run's frozen population (even if UNMATCHED elsewhere) is never matched.
 func TestRunAutomaticMatching_CandidateOutsidePopulation_IsSkipped(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 	s.unmatchedInPopulation = nil // l1 is NOT part of the frozen population's unmatched set
 	popID := "pop-1"
 	s.runPopulationID = &popID
 
-	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", 1000)})
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{journal: finalizedJournal("e1", exact.Must("1000"))})
 	req := domain.RunAutomaticMatchingRequest{Candidates: []domain.AutoMatchCandidate{{StatementLineID: "l1", JournalID: "j1"}}}
 	rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/auto-match", req, "principal-1")
 	if rec.Code != http.StatusOK {
@@ -1275,6 +1432,71 @@ func TestBindPolicy_MissingPolicyID_Returns400(t *testing.T) {
 	rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/bind-policy", map[string]string{}, "principal-1")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 with no policy_id, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// BR-17g: the single-line confirm reaches an automatic proposal too, and answers the same stable 409.
+func TestConfirmMatch_StaleProposal_Returns409(t *testing.T) {
+	s := newStubStore()
+	maker, j1 := "maker-1", "j1"
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("600"),
+		Status: domain.StatementLineStatusPendingConfirmation, GLCashAccountCode: cashAcct(),
+		ProposedJournalID: &j1, ProposedByPrincipalID: &maker}
+	s.transitionErr = domain.ErrStaleProposal
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, twoJournals())
+	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/confirm-match", nil, "checker-1")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "stale_proposal") {
+		t.Fatalf("expected 409 stale_proposal, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// BR-17c: a store refusal because another transaction holds the account lock is retryable, not a conflict and not
+// an outage: 503 with Retry-After, from every kind of write.
+func TestAccountBusy_Returns503WithRetryAfter(t *testing.T) {
+	check := func(name string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "reconciliation_busy") {
+			t.Fatalf("%s: expected 503 reconciliation_busy, got %d: %s", name, rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s: no Retry-After header", name)
+		}
+	}
+	{ // an unmatch (transition errors)
+		s := newStubStore()
+		s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Status: domain.StatementLineStatusMatched, GLCashAccountCode: cashAcct()}
+		s.transitionErr = domain.ErrReconciliationBusy
+		r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+		check("unmatch", doRequest(r, http.MethodPost, "/v1/statement-lines/l1/unmatch", domain.FlagExceptionRequest{Reason: "wrong journal"}, "principal-1"))
+	}
+	{ // a run-level command (generic store errors)
+		s := newStubStore()
+		s.bindPolicyErr = domain.ErrReconciliationBusy
+		r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+		check("bind-policy", doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/bind-policy", map[string]string{"policy_id": "pol-1"}, "principal-1"))
+	}
+	{ // the single-line confirm
+		s := newStubStore()
+		maker, j1 := "maker-1", "j1"
+		s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("600"),
+			Status: domain.StatementLineStatusPendingConfirmation, GLCashAccountCode: cashAcct(),
+			ProposedJournalID: &j1, ProposedByPrincipalID: &maker}
+		s.transitionErr = domain.ErrReconciliationBusy
+		r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, twoJournals())
+		check("confirm-match", doRequest(r, http.MethodPost, "/v1/statement-lines/l1/confirm-match", nil, "checker-1"))
+	}
+}
+
+// BR-17g: a policy frozen by the database answers like the service's own DRAFT-only refusal.
+func TestBindPolicy_FrozenRun_Returns409(t *testing.T) {
+	for _, err := range []error{domain.ErrRunInvalidTransition, domain.ErrRunPolicyFrozen} {
+		s := newStubStore()
+		s.bindPolicyErr = err
+		r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+		rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/bind-policy", map[string]string{"policy_id": "pol-1"}, "principal-1")
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "run_invalid_transition") {
+			t.Fatalf("%v: expected 409 run_invalid_transition, got %d: %s", err, rec.Code, rec.Body.String())
+		}
 	}
 }
 

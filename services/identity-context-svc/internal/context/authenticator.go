@@ -130,11 +130,15 @@ type AuthEventPublisher interface {
 type LockoutPolicy struct {
 	// MaxFailedAttempts is the count at which the lock engages.
 	MaxFailedAttempts int
-	// LockDuration is how long the lock holds. It expires on its own — a
-	// permanent lock needs an administrator to unlock it, which turns every
-	// mistyped password into a support ticket and, at scale, trains operators
-	// to unlock accounts without checking who asked.
+	// LockDuration is how long a timed lock holds (UntilUnlocked false).
 	LockDuration time.Duration
+	// UntilUnlocked makes a lock hold until an administrator unlocks it
+	// (POST /v1/principals/{id}/password/unlock); the person is told to
+	// contact their administrator. The user chose this on 11 Dec 2026 over
+	// the timed lock, knowing its cost: anyone who knows an email can lock
+	// that person out with MaxFailedAttempts wrong passwords, and each such
+	// lock is a support ticket.
+	UntilUnlocked bool
 }
 
 // Authenticator verifies a human's password and mints the bearer token that
@@ -363,7 +367,7 @@ func (a *Authenticator) VerifyPassword(ctx context.Context, tenantID, email, pas
 			zap.Time("locked_until", *cred.LockedUntil),
 			zap.String("correlation_id", req.CorrelationID),
 		)
-		return nil, ErrInvalidCredentials
+		return nil, &domain.PasswordRefusal{Locked: true, Cause: ErrInvalidCredentials}
 	}
 
 	needsRehash, verifyErr := a.hasher.Verify(req.Password, cred.SecretHash)
@@ -384,14 +388,21 @@ func (a *Authenticator) VerifyPassword(ctx context.Context, tenantID, email, pas
 		return nil, fmt.Errorf("%w: %v", ErrAuthUnavailable, verifyErr)
 
 	case verifyErr != nil:
+		// A zero duration asks the store for a lock with no end: only an
+		// administrator lifts it.
+		lockFor := a.lockout.LockDuration
+		if a.lockout.UntilUnlocked {
+			lockFor = 0
+		}
 		locked, attempts, recErr := a.credentials.RecordAuthFailure(
 			ctx, cred.CredentialID, principal.PrincipalID, req.TenantID, req.CorrelationID,
-			a.lockout.MaxFailedAttempts, a.lockout.LockDuration,
+			a.lockout.MaxFailedAttempts, lockFor,
 		)
 		if recErr != nil {
 			// The password was wrong either way, so the answer to the caller
 			// does not change. Log loudly: a lockout counter that is not
-			// incrementing means online guessing is unbounded.
+			// incrementing means online guessing is unbounded. With no count
+			// there is nothing true to warn with, so the refusal is plain.
 			a.log.Error("failed to record authentication failure — lockout not advanced",
 				zap.String("principal_id", principal.PrincipalID),
 				zap.Error(recErr),
@@ -409,7 +420,17 @@ func (a *Authenticator) VerifyPassword(ctx context.Context, tenantID, email, pas
 			zap.Bool("locked", locked),
 			zap.String("correlation_id", req.CorrelationID),
 		)
-		return nil, ErrInvalidCredentials
+		if recErr != nil {
+			return nil, ErrInvalidCredentials
+		}
+		if locked {
+			return nil, &domain.PasswordRefusal{Locked: true, Cause: ErrInvalidCredentials}
+		}
+		left := a.lockout.MaxFailedAttempts - attempts
+		if left < 1 {
+			left = 1
+		}
+		return nil, &domain.PasswordRefusal{AttemptsLeft: left, Cause: ErrInvalidCredentials}
 	}
 
 	// ── Verified ────────────────────────────────────────────────────────────

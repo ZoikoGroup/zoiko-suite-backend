@@ -24,14 +24,18 @@ import (
 // SOFT_CLOSE. Ordinary posting stops; close journals continue.
 // PERIOD_CLOSE_INITIATE.
 func (h *Handler) StartSoftClose(w http.ResponseWriter, r *http.Request) {
-	h.simpleTransition(w, r, domain.PeriodOpen, "soft-closed", "period.soft_closed", h.store.StartSoftCloseTransition)
+	if h.periodAuthority() {
+		h.simpleTransition(w, r, domain.PeriodOpen, "soft-closed", "period.soft_closed", h.store.StartSoftCloseTransition, h.authoritySoftClose, nil)
+		return
+	}
+	h.simpleTransition(w, r, domain.PeriodOpen, "soft-closed", "period.soft_closed", h.store.StartSoftCloseTransition, nil, h.mirrorSoftClose)
 }
 
 // EnterCloseReview — POST /v1/close/periods/{id}/close-review: SOFT_CLOSE →
 // CLOSE_REVIEW. Only designated close journals from here; next is hard
 // close. PERIOD_CLOSE_INITIATE.
 func (h *Handler) EnterCloseReview(w http.ResponseWriter, r *http.Request) {
-	h.simpleTransition(w, r, domain.PeriodSoftClose, "close-review-started", "period.close_review_started", h.store.EnterCloseReviewTransition)
+	h.simpleTransition(w, r, domain.PeriodSoftClose, "close-review-started", "period.close_review_started", h.store.EnterCloseReviewTransition, nil, nil)
 }
 
 // simpleTransition claims the caller's Idempotency-Key (SPEC_DEVIATIONS
@@ -40,7 +44,9 @@ func (h *Handler) EnterCloseReview(w http.ResponseWriter, r *http.Request) {
 // already moved. apply is one of the two claimed store transitions above —
 // each already knows its own target state and allowed-from set.
 func (h *Handler) simpleTransition(w http.ResponseWriter, r *http.Request, from, fact, legacyType string,
-	apply func(ctx context.Context, id string, u domain.PeriodUpdate, fact, legacyType, correlationID, actorID, idempotencyKey, requestHash string) (*domain.FiscalPeriod, bool, error)) {
+	apply func(ctx context.Context, id string, u domain.PeriodUpdate, fact, legacyType, correlationID, actorID, idempotencyKey, requestHash string) (*domain.FiscalPeriod, bool, error),
+	pre func(ctx context.Context, tenantID, correlationID, principalID string, fp *domain.FiscalPeriod) error,
+	after func(ctx context.Context, tenantID, correlationID, principalID string, fp *domain.FiscalPeriod)) {
 	id := chi.URLParam(r, "id")
 	idempotencyKey, ok := requireIdempotencyKey(w, r)
 	if !ok {
@@ -54,7 +60,8 @@ func (h *Handler) simpleTransition(w http.ResponseWriter, r *http.Request, from,
 	if !ok {
 		return
 	}
-	if _, ok := h.requireTenant(w, r); !ok {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
 		return
 	}
 	fp, err := h.store.GetFiscalPeriod(r.Context(), id)
@@ -67,6 +74,14 @@ func (h *Handler) simpleTransition(w http.ResponseWriter, r *http.Request, from,
 		return
 	}
 	correlationID := correlationIDOf(r)
+	// Only a transition that can happen asks the authority first; anything else falls through to
+	// apply, which refuses it (or replays it) without touching REF-05.
+	if pre != nil && fp.CloseStatus == from {
+		if err := pre(r.Context(), tenantID, correlationID, principalID, fp); err != nil {
+			writeAuthorityErr(w, err)
+			return
+		}
+	}
 	requestHash := requestFingerprint(struct {
 		PeriodID string
 		Req      domain.PeriodTransitionRequest
@@ -77,6 +92,9 @@ func (h *Handler) simpleTransition(w http.ResponseWriter, r *http.Request, from,
 	if err != nil {
 		h.writeTransitionErr(w, err, updated, from)
 		return
+	}
+	if after != nil {
+		after(r.Context(), tenantID, correlationID, principalID, updated)
 	}
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -93,11 +111,6 @@ func (h *Handler) RequestReopen(w http.ResponseWriter, r *http.Request) {
 	req.Reason = strings.TrimSpace(req.Reason)
 	if req.Reason == "" {
 		writeError(w, http.StatusBadRequest, "missing_fields", string(domain.ErrReopenReasonRequired))
-		return
-	}
-	now := time.Now().UTC()
-	if !req.ReopenUntil.After(now) || req.ReopenUntil.Sub(now) > domain.MaxReopenWindow {
-		writeError(w, http.StatusBadRequest, "invalid_reopen_window", string(domain.ErrReopenWindowInvalid))
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -117,13 +130,46 @@ func (h *Handler) RequestReopen(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// Tracker ID-01 (A11): the key is checked after authorization (a replay is still the caller's to see) and BEFORE the window is
+	// judged against now, so a late retry of an accepted request returns it instead of failing validation or answering 409 pending.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(struct {
+		PeriodID string                       `json:"fiscal_period_id"`
+		Body     domain.RequestReopenRequest `json:"body"`
+	}{id, req})
+	if prior, err := h.store.ReplayReopenRequest(r.Context(), idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			h.writeStoreErr(w, err, "period_not_found")
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
+		return
+	}
+	now := time.Now().UTC()
+	if !req.ReopenUntil.After(now) || req.ReopenUntil.Sub(now) > domain.MaxReopenWindow {
+		writeError(w, http.StatusBadRequest, "invalid_reopen_window", string(domain.ErrReopenWindowInvalid))
+		return
+	}
+	// While accounting-period-svc is the period authority it must also grant the reopen, and it will not
+	// grant one past its own maximum window. Refusing here beats an approval that can never succeed.
+	if limit := h.authorityReopenLimit(); limit > 0 && req.ReopenUntil.Sub(now) > limit {
+		writeError(w, http.StatusBadRequest, "invalid_reopen_window",
+			fmt.Sprintf("reopen_until must be no more than %s away while accounting-period-svc is the period authority", limit))
+		return
+	}
 	rr := &domain.ReopenRequest{
 		RequestID: uuid.NewString(), TenantID: tenantID, FiscalPeriodID: id, RequestedByPrincipalID: principalID,
 		Reason: req.Reason, ReopenUntil: req.ReopenUntil.UTC(), Status: domain.ReopenPending, CreatedAt: now,
 	}
 	correlationID := correlationIDOf(r)
-	if err := h.store.CreateReopenRequest(r.Context(), rr, correlationID, principalID); err != nil {
+	replay, err := h.store.CreateReopenRequestClaimed(r.Context(), rr, correlationID, principalID, idemKey, idemFP)
+	if err != nil {
 		switch {
+		case writeClaimErr(w, err):
 		case errors.Is(err, domain.ErrReopenRequestPending):
 			writeError(w, http.StatusConflict, "reopen_request_pending", string(domain.ErrReopenRequestPending))
 		case errors.Is(err, domain.ErrInvalidPeriodTransition):
@@ -134,7 +180,7 @@ func (h *Handler) RequestReopen(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusCreated, rr)
+	writeCreateResult(w, replay, rr)
 }
 
 // ApproveReopen — POST /v1/close/reopen-requests/{request_id}/approve: a
@@ -207,6 +253,18 @@ func (h *Handler) decideReopen(w http.ResponseWriter, r *http.Request, approve b
 		writeJSON(w, http.StatusOK, decided)
 		return
 	}
+	// REF-05 phase 3: the period authority authorizes the reopen before anything changes here or in the kernel.
+	if h.periodAuthority() {
+		why := req.Reason
+		if why == "" {
+			why = rr.Reason
+		}
+		if err := h.authorityReopen(r.Context(), tenantID, correlationID, principalID, periodBeforeReopen, why, rr.ReopenUntil); err != nil {
+			h.log.Warn("period authority did not accept the reopen", zap.String("request_id", requestID), zap.Error(err))
+			writeAuthorityErr(w, err)
+			return
+		}
+	}
 	// The kernel's seal is lifted first, under this request's own authority. If it cannot be, the approval does not happen: a period
 	// that is reopened here but still sealed there would refuse every posting it was reopened for. If the approval then fails, the
 	// seal stays lifted, which is safe: this service's own gate still refuses postings while the period is locked.
@@ -215,7 +273,7 @@ func (h *Handler) decideReopen(w http.ResponseWriter, r *http.Request, approve b
 		if why == "" {
 			why = rr.Reason
 		}
-		if _, err := h.kernel.ApplyKernelPeriodSeal(r.Context(), tenantID, principalID, fp.LegalEntityID, fp.PeriodName, "REOPEN", "reopen-request:"+requestID, why); err != nil {
+		if _, err := h.kernel.ApplyKernelPeriodSeal(r.Context(), tenantID, principalID, fp.LegalEntityID, fp.PeriodName, "REOPEN", "reopen-request:"+requestID, why, "reopen-request:"+requestID); err != nil {
 			h.log.Error("failed to lift the period seal in the accounting kernel", zap.String("request_id", requestID), zap.Error(err))
 			writeError(w, http.StatusServiceUnavailable, "kernel_unavailable", "the period seal in the accounting kernel could not be lifted: "+err.Error())
 			return
@@ -232,7 +290,7 @@ func (h *Handler) decideReopen(w http.ResponseWriter, r *http.Request, approve b
 	//
 	// REF-05 phase 1: best-effort mirror (AUTHORIZE_REOPEN); off unless PERIOD_SERVICE_MIRROR=on.
 	// It can never fail the approval. See period_mirror.go.
-	h.mirrorReopen(r.Context(), tenantID, correlationIDOf(r), principalID, periodBeforeReopen, derefString(fp.EvidenceDocumentID), decided.Reason)
+	h.mirrorReopen(r.Context(), tenantID, correlationIDOf(r), principalID, periodBeforeReopen, derefString(fp.EvidenceDocumentID), decided.Reason, rr.ReopenUntil)
 	writeJSON(w, http.StatusOK, map[string]any{"reopen_request": decided, "period": reopened})
 }
 

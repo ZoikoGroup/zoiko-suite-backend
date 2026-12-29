@@ -42,6 +42,14 @@ func (g ClosePeriodGate) CheckPostable(ctx context.Context, tenant, legalEntityI
 		return nil
 	case errors.Is(err, domain.ErrPeriodHardClosed), errors.Is(err, domain.ErrPeriodLocked):
 		return kernelExc(kernel.FamPeriod, "PERIOD_CLOSED", "period %s is closed for %s", fiscalPeriod, postingDate.Format("2006-01-02"))
+	case errors.Is(err, domain.ErrCloseJournalsOnly):
+		// A kernel posting is not a designated close journal: in close review the period is closed to it.
+		// This used to fall through to PERIOD_SERVICE_UNAVAILABLE, telling the caller to retry a definite refusal.
+		return kernelExc(kernel.FamPeriod, "PERIOD_CLOSED", "period %s is in close review; only designated close journals may post", fiscalPeriod)
+	case errors.Is(err, domain.ErrPeriodNotRegistered):
+		return kernelExc(kernel.FamPeriod, "PERIOD_NOT_REGISTERED", "no accounting period is registered for %s on %s", legalEntityID, postingDate.Format("2006-01-02"))
+	case errors.Is(err, domain.ErrPeriodAmbiguous):
+		return kernelExc(kernel.FamPeriod, "PERIOD_AMBIGUOUS", "more than one accounting period covers %s with different outcomes", postingDate.Format("2006-01-02"))
 	default:
 		return kernelExc(kernel.FamExt, "PERIOD_SERVICE_UNAVAILABLE", "the period state could not be confirmed: %v", err)
 	}

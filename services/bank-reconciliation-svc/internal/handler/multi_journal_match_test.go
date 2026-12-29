@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 	"zoiko.io/bank-reconciliation-svc/internal/ledger"
 )
 
@@ -17,26 +18,26 @@ import (
 // net cash movement on account "1000" (positive: debit/money in; negative:
 // credit/money out) — finalizedJournal fixed at "j1", which multi-journal
 // tests can't use since every journal here needs its own distinct id.
-func journalOn(id, legalEntityID string, amount float64) *ledger.Journal {
+func journalOn(id, legalEntityID string, amount exact.Decimal) *ledger.Journal {
 	cash := ledger.JournalLine{AccountCode: "1000"}
 	contra := ledger.JournalLine{AccountCode: "4000"}
-	if amount >= 0 {
+	if amount.Sign() >= 0 {
 		cash.DebitAmount = amount
 		contra.CreditAmount = amount
 	} else {
-		cash.CreditAmount = -amount
-		contra.DebitAmount = -amount
+		cash.CreditAmount = amount.Neg()
+		contra.DebitAmount = amount.Neg()
 	}
 	return &ledger.Journal{JournalID: id, LegalEntityID: legalEntityID, Status: "FINALIZED", Lines: []ledger.JournalLine{cash, contra}}
 }
 
 func TestProposeMatch_MultiJournal_Succeeds(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
 	led := &stubLedger{byID: map[string]stubLedgerEntry{
-		"j1": {journal: journalOn("j1", "e1", 400)},
-		"j2": {journal: journalOn("j2", "e1", 600)},
+		"j1": {journal: journalOn("j1", "e1", exact.Must("400"))},
+		"j2": {journal: journalOn("j2", "e1", exact.Must("600"))},
 	}}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, led)
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/propose-match",
@@ -58,11 +59,11 @@ func TestProposeMatch_MultiJournal_Succeeds(t *testing.T) {
 
 func TestProposeMatch_MultiJournal_CombinedAmountMismatch_Returns400(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
 	led := &stubLedger{byID: map[string]stubLedgerEntry{
-		"j1": {journal: journalOn("j1", "e1", 400)},
-		"j2": {journal: journalOn("j2", "e1", 500)}, // 400+500 = 900, not 1000
+		"j1": {journal: journalOn("j1", "e1", exact.Must("400"))},
+		"j2": {journal: journalOn("j2", "e1", exact.Must("500"))}, // 400+500 = 900, not 1000
 	}}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, led)
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/propose-match",
@@ -77,11 +78,11 @@ func TestProposeMatch_MultiJournal_CombinedAmountMismatch_Returns400(t *testing.
 
 func TestProposeMatch_MultiJournal_OneJournalWrongEntity_Returns400(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
 	led := &stubLedger{byID: map[string]stubLedgerEntry{
-		"j1": {journal: journalOn("j1", "e1", 400)},
-		"j2": {journal: journalOn("j2", "other-entity", 600)},
+		"j1": {journal: journalOn("j1", "e1", exact.Must("400"))},
+		"j2": {journal: journalOn("j2", "other-entity", exact.Must("600"))},
 	}}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, led)
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/propose-match",
@@ -93,9 +94,9 @@ func TestProposeMatch_MultiJournal_OneJournalWrongEntity_Returns400(t *testing.T
 
 func TestProposeMatch_MultiJournal_DuplicateID_Returns400(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
-	led := &stubLedger{byID: map[string]stubLedgerEntry{"j1": {journal: journalOn("j1", "e1", 1000)}}}
+	led := &stubLedger{byID: map[string]stubLedgerEntry{"j1": {journal: journalOn("j1", "e1", exact.Must("1000"))}}}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, led)
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/propose-match",
 		domain.MatchStatementLineRequest{JournalIDs: []string{"j1", "j1"}}, "maker-1")
@@ -106,14 +107,14 @@ func TestProposeMatch_MultiJournal_DuplicateID_Returns400(t *testing.T) {
 
 func TestProposeMatch_MultiJournal_TooFewOrTooMany_Returns400(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 
 	tooMany := make([]string, domain.MaxMatchJournals+1)
 	byID := map[string]stubLedgerEntry{}
 	for i := range tooMany {
 		id := "j" + string(rune('a'+i))
 		tooMany[i] = id
-		byID[id] = stubLedgerEntry{journal: journalOn(id, "e1", 1)}
+		byID[id] = stubLedgerEntry{journal: journalOn(id, "e1", exact.Must("1"))}
 	}
 	for name, ids := range map[string][]string{"one id": {"j1"}, "too many": tooMany} {
 		t.Run(name, func(t *testing.T) {
@@ -129,7 +130,7 @@ func TestProposeMatch_MultiJournal_TooFewOrTooMany_Returns400(t *testing.T) {
 
 func TestProposeMatch_JournalIDsMutuallyExclusiveWithOthers_Returns400(t *testing.T) {
 	s := newStubStore()
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct()}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/propose-match",
 		domain.MatchStatementLineRequest{JournalID: "j1", JournalIDs: []string{"j1", "j2"}}, "maker-1")
@@ -141,13 +142,13 @@ func TestProposeMatch_JournalIDsMutuallyExclusiveWithOthers_Returns400(t *testin
 func TestConfirmMatch_MultiJournal_DifferentPrincipal_Succeeds(t *testing.T) {
 	s := newStubStore()
 	maker := "maker-1"
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000,
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"),
 		Status: domain.StatementLineStatusPendingConfirmation, GLCashAccountCode: cashAcct(),
 		ProposedJournalIDs: []string{"j1", "j2"}, ProposedByPrincipalID: &maker}
 
 	led := &stubLedger{byID: map[string]stubLedgerEntry{
-		"j1": {journal: journalOn("j1", "e1", 400)},
-		"j2": {journal: journalOn("j2", "e1", 600)},
+		"j1": {journal: journalOn("j1", "e1", exact.Must("400"))},
+		"j2": {journal: journalOn("j2", "e1", exact.Must("600"))},
 	}}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, led)
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/confirm-match", nil, "checker-1")
@@ -169,7 +170,7 @@ func TestConfirmMatch_MultiJournal_DifferentPrincipal_Succeeds(t *testing.T) {
 func TestConfirmMatch_MultiJournal_SelfConfirmation_Forbidden(t *testing.T) {
 	s := newStubStore()
 	maker := "maker-1"
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000,
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"),
 		Status: domain.StatementLineStatusPendingConfirmation, GLCashAccountCode: cashAcct(),
 		ProposedJournalIDs: []string{"j1", "j2"}, ProposedByPrincipalID: &maker}
 
@@ -178,8 +179,8 @@ func TestConfirmMatch_MultiJournal_SelfConfirmation_Forbidden(t *testing.T) {
 	// as the maker would have seen — so this proves the self-confirmation
 	// rule itself, not a verification failure that happens to also be 4xx.
 	led := &stubLedger{byID: map[string]stubLedgerEntry{
-		"j1": {journal: journalOn("j1", "e1", 400)},
-		"j2": {journal: journalOn("j2", "e1", 600)},
+		"j1": {journal: journalOn("j1", "e1", exact.Must("400"))},
+		"j2": {journal: journalOn("j2", "e1", exact.Must("600"))},
 	}}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, led)
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/confirm-match", nil, "maker-1")
@@ -194,14 +195,14 @@ func TestConfirmMatch_MultiJournal_SelfConfirmation_Forbidden(t *testing.T) {
 func TestConfirmMatch_MultiJournal_ReVerificationFails_Returns400(t *testing.T) {
 	s := newStubStore()
 	maker := "maker-1"
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000,
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"),
 		Status: domain.StatementLineStatusPendingConfirmation, GLCashAccountCode: cashAcct(),
 		ProposedJournalIDs: []string{"j1", "j2"}, ProposedByPrincipalID: &maker}
 
-	reversed := journalOn("j2", "e1", 600)
+	reversed := journalOn("j2", "e1", exact.Must("600"))
 	reversed.Status = "REVERSED"
 	led := &stubLedger{byID: map[string]stubLedgerEntry{
-		"j1": {journal: journalOn("j1", "e1", 400)},
+		"j1": {journal: journalOn("j1", "e1", exact.Must("400"))},
 		"j2": {journal: reversed},
 	}}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, led)
@@ -217,7 +218,7 @@ func TestConfirmMatch_MultiJournal_ReVerificationFails_Returns400(t *testing.T) 
 func TestRejectProposedMatch_MultiJournal_ClearsProposal(t *testing.T) {
 	s := newStubStore()
 	maker := "maker-1"
-	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: 1000,
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("1000"),
 		Status: domain.StatementLineStatusPendingConfirmation, GLCashAccountCode: cashAcct(),
 		ProposedJournalIDs: []string{"j1", "j2"}, ProposedByPrincipalID: &maker}
 

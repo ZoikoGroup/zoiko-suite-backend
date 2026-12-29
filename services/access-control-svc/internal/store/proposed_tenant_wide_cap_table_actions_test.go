@@ -10,15 +10,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migrations 000096 (tenant-wide containment) and 000097 (cap-table certification) register PROPOSED actions, deny-by-default, granted to
+// Migrations 000110 (tenant-wide containment) and 000111 (cap-table certification) register PROPOSED actions, deny-by-default, granted to
 // nothing. The tiers are suggestions that IAM has not reviewed.
 
-func TestMigration000096And97_ProposedActionsDenyByDefault(t *testing.T) {
+func TestMigration000110And97_ProposedActionsDenyByDefault(t *testing.T) {
 	ctx := context.Background()
 	want := map[string]string{
 		"CONTAINMENT_TENANT_WIDE_REQUEST": "CRITICAL", "CONTAINMENT_TENANT_WIDE_APPROVE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_REVIEW": "CRITICAL",
 		"CONTAINMENT_TENANT_WIDE_RESTORE_APPROVE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_RESTORE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_READ": "HIGH",
-		"CAP_TABLE_CERTIFICATION_APPROVE": "CRITICAL", "CAP_TABLE_CERTIFICATION_REVOKE": "CRITICAL", // final tiers after 000098 (directive E3)
+		"CAP_TABLE_CERTIFICATION_APPROVE": "CRITICAL", "CAP_TABLE_CERTIFICATION_REVOKE": "CRITICAL", // final tiers after 000112 (directive E3)
 	}
 	for action, tier := range want {
 		var risk string
@@ -48,7 +48,7 @@ func TestMigration000096And97_ProposedActionsDenyByDefault(t *testing.T) {
 	require.Equal(t, 0, n)
 	// no template holds two privileged duties
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM role_template_versions
-		WHERE published_by IN ('migration:000096','migration:000097')
+		WHERE published_by IN ('migration:000110','migration:000111')
 		  AND cardinality(ARRAY(SELECT a FROM unnest(permitted_actions) a WHERE a NOT IN ('CONTAINMENT_TENANT_WIDE_READ'))) > 1`).Scan(&n))
 	require.Equal(t, 0, n)
 	// containment templates are TENANT scope, cap-table templates LEGAL_ENTITY scope
@@ -58,35 +58,35 @@ func TestMigration000096And97_ProposedActionsDenyByDefault(t *testing.T) {
 	require.Equal(t, 2, n)
 }
 
-func TestMigration000097Then96_DownsRemoveOnlyTheirOwnNewestFirst(t *testing.T) {
+func TestMigration000111Then96_DownsRemoveOnlyTheirOwnNewestFirst(t *testing.T) {
 	ctx := context.Background()
-	down97, err := os.ReadFile("../../deployments/migrations/000097_register_cap_table_certification_actions.down.sql")
+	down97, err := os.ReadFile("../../deployments/migrations/000111_register_cap_table_certification_actions.down.sql")
 	require.NoError(t, err)
-	down96, err := os.ReadFile("../../deployments/migrations/000096_register_tenant_wide_containment_actions.down.sql")
+	down96, err := os.ReadFile("../../deployments/migrations/000110_register_tenant_wide_containment_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(ctx) }()
 	var n int
-	_, err = tx.Exec(ctx, string(down97)) // newest first: 000097, then 000096
+	_, err = tx.Exec(ctx, string(down97)) // newest first: 000111, then 000110
 	require.NoError(t, err)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name IN ('CAP_TABLE_CERTIFICATION_APPROVE','CAP_TABLE_CERTIFICATION_REVOKE')`).Scan(&n))
 	require.Equal(t, 0, n)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name LIKE 'CONTAINMENT\_TENANT\_WIDE\_%'`).Scan(&n))
-	require.Equal(t, 6, n, "000096's actions are untouched by the 000097 down")
+	require.Equal(t, 6, n, "000110's actions are untouched by the 000111 down")
 	_, err = tx.Exec(ctx, string(down96))
 	require.NoError(t, err)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name LIKE 'CONTAINMENT\_TENANT\_WIDE\_%'`).Scan(&n))
 	require.Equal(t, 0, n)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name LIKE 'CONTAINMENT\_SWITCH\_%'`).Scan(&n))
-	require.Equal(t, 5, n, "000091's per-entity actions are untouched")
+	require.Equal(t, 5, n, "000105's per-entity actions are untouched")
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_templates WHERE template_code LIKE 'CONTAINMENT\_SWITCH\_%\_ROLE'`).Scan(&n))
 	require.Equal(t, 4, n)
 }
 
-func TestMigration000096_DownRefusedWhileABundleUsesAnAction(t *testing.T) {
+func TestMigration000110_DownRefusedWhileABundleUsesAnAction(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000096_register_tenant_wide_containment_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000110_register_tenant_wide_containment_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -100,11 +100,11 @@ func TestMigration000096_DownRefusedWhileABundleUsesAnAction(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tx.Exec(ctx, string(down))
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "000096 down refused")
+	require.Contains(t, err.Error(), "000110 down refused")
 }
 
-// up, down, up: 000097 and 000096 are reverted newest first and re-applied, ending with the same registered set and no grants.
-func TestMigration000096And97_UpDownUp(t *testing.T) {
+// up, down, up: 000111 and 000110 are reverted newest first and re-applied, ending with the same registered set and no grants.
+func TestMigration000110And97_UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	read := func(name string) string {
 		b, err := os.ReadFile("../../deployments/migrations/" + name)
@@ -114,15 +114,15 @@ func TestMigration000096And97_UpDownUp(t *testing.T) {
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(ctx) }()
-	for _, f := range []string{"000097_register_cap_table_certification_actions.down.sql", "000096_register_tenant_wide_containment_actions.down.sql",
-		"000096_register_tenant_wide_containment_actions.up.sql", "000097_register_cap_table_certification_actions.up.sql"} {
+	for _, f := range []string{"000111_register_cap_table_certification_actions.down.sql", "000110_register_tenant_wide_containment_actions.down.sql",
+		"000110_register_tenant_wide_containment_actions.up.sql", "000111_register_cap_table_certification_actions.up.sql"} {
 		_, err = tx.Exec(ctx, read(f))
 		require.NoError(t, err, f)
 	}
 	var n int
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name LIKE 'CONTAINMENT\_TENANT\_WIDE\_%' OR action_name IN ('CAP_TABLE_CERTIFICATION_APPROVE','CAP_TABLE_CERTIFICATION_REVOKE')`).Scan(&n))
 	require.Equal(t, 8, n)
-	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by IN ('migration:000096','migration:000097')`).Scan(&n))
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by IN ('migration:000110','migration:000111')`).Scan(&n))
 	require.Equal(t, 7, n)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_bundle_defs WHERE permitted_actions && ARRAY['CONTAINMENT_TENANT_WIDE_REQUEST','CAP_TABLE_CERTIFICATION_APPROVE']`).Scan(&n))
 	require.Equal(t, 0, n)

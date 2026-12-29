@@ -17,7 +17,7 @@ func seedCashPositionAccount(t *testing.T, ctx context.Context, tenantID, legalE
 	t.Helper()
 	s := testStore
 	acct := newTestAccount(tenantID, legalEntityID)
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 	if err := s.CreateCashBalance(ctx, &domain.CashBalance{
@@ -26,6 +26,7 @@ func seedCashPositionAccount(t *testing.T, ctx context.Context, tenantID, legalE
 	}); err != nil {
 		t.Fatalf("create cash balance: %v", err)
 	}
+	attestAccount(t, tenantID, acct.BankAccountID) // TR-09: restrictions known (none)
 }
 
 // TestPgStore_CashPositionSnapshot_CalculateThenPublish is the real
@@ -38,10 +39,11 @@ func TestPgStore_CashPositionSnapshot_CalculateThenPublish(t *testing.T) {
 	tenantID := uuid.New().String()
 	legalEntityID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
+	seedGovernedRestriction(t, ctx, tenantID, legalEntityID, "1000") // TR-09: restricted cash is governed
 
 	snap, err := s.CreateCashPositionSnapshot(ctx, domain.CalculateCashPositionParams{
 		TenantID: tenantID, LegalEntityID: legalEntityID, ReportingCurrency: "USD",
-		RestrictedAmount: "1000", ActorPrincipalID: "analyst-1", CorrelationID: "corr-calc-1",
+		ActorPrincipalID: "analyst-1", CorrelationID: "corr-calc-1",
 	}, domain.CashPositionCalculation{
 		BankBalance: "10000", PendingAPCommitments: "2000", PayrollObligations: "500", TaxLiabilities: "300",
 		AvailableCash: "6200", AsOfTimestamp: time.Now().UTC(),

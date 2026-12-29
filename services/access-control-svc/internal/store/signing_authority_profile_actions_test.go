@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000087 registers the three signing-authority-profile actions enforced by contract-lifecycle-svc. They are
+// Migration 000101 registers the three signing-authority-profile actions enforced by contract-lifecycle-svc. They are
 // deny-by-default and split into an author template and an approver template.
 
-func TestMigration000087_SigningAuthorityActionsDenyByDefaultAndSplit(t *testing.T) {
+func TestMigration000101_SigningAuthorityActionsDenyByDefaultAndSplit(t *testing.T) {
 	ctx := context.Background()
 	var n int
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM permission_definitions
@@ -28,9 +28,9 @@ func TestMigration000087_SigningAuthorityActionsDenyByDefaultAndSplit(t *testing
 	require.Equal(t, 0, n, "no template holds author together with approve or retire")
 }
 
-func TestMigration000087_DownRemovesOnlyItsOwn(t *testing.T) {
+func TestMigration000101_DownRemovesOnlyItsOwn(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000087_register_signing_authority_profile_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000101_register_signing_authority_profile_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)

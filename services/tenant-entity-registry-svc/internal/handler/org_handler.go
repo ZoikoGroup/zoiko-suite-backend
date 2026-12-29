@@ -107,12 +107,12 @@ func registerORGRoutes(r chi.Router, h *Handler) {
 		r.Post("/entities/{entityID}/activation", h.ActivateLegalEntity)
 		r.Post("/entities/{entityID}/merge", h.MergeDuplicateCandidate)
 		r.Post("/entities/{entityID}/unmerge", h.UnmergeEntity)
-		r.Get("/entities/{entityID}/merge-records", h.ListEntityMergeRecords)
+		r.With(h.entityReadGate).Get("/entities/{entityID}/merge-records", h.ListEntityMergeRecords)
 
 		// ── ORG-03: as-of and version reads ─────────────────────────────────
-		r.Get("/entities/{entityID}/versions", h.ListEntityVersions)
-		r.Get("/entities/{entityID}/as-of", h.GetLegalEntityAsOf)
-		r.Get("/entities/by-registry-number", h.FindByRegistryNumber)
+		r.With(h.entityReadGate).Get("/entities/{entityID}/versions", h.ListEntityVersions)
+		r.With(h.entityReadGate).Get("/entities/{entityID}/as-of", h.GetLegalEntityAsOf)
+		r.With(h.entityReadGate).Get("/entities/by-registry-number", h.FindByRegistryNumber)
 
 		// ── ORG-03: registry conflict quarantine ────────────────────────────
 		r.Get("/registry-conflicts", h.ListRegistryConflicts)
@@ -187,6 +187,9 @@ func (h *Handler) ChangeDefaultLocale(w http.ResponseWriter, r *http.Request) {
 
 // ListTenantLifecycleHistory is the ORG-02 read surface of the same name.
 func (h *Handler) ListTenantLifecycleHistory(w http.ResponseWriter, r *http.Request) {
+	if !h.tenantRead(w, r) {
+		return
+	}
 	limit, cursor := parseLimitCursor(r)
 	out, next, err := h.svc.ListTenantLifecycleHistory(r.Context(), chi.URLParam(r, "tenantID"), limit, cursor)
 	if err != nil {
@@ -198,6 +201,9 @@ func (h *Handler) ListTenantLifecycleHistory(w http.ResponseWriter, r *http.Requ
 
 // GetTenantDefaults is the ORG-02 read surface of the same name.
 func (h *Handler) GetTenantDefaults(w http.ResponseWriter, r *http.Request) {
+	if !h.tenantRead(w, r) {
+		return
+	}
 	d, err := h.svc.GetTenantDefaults(r.Context(), chi.URLParam(r, "tenantID"))
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -225,6 +231,9 @@ func (h *Handler) BindTenantHost(w http.ResponseWriter, r *http.Request) {
 
 // ListTenantHostBindings returns a tenant's hostnames.
 func (h *Handler) ListTenantHostBindings(w http.ResponseWriter, r *http.Request) {
+	if !h.tenantRead(w, r) {
+		return
+	}
 	limit, cursor := parseLimitCursor(r)
 	out, next, err := h.svc.ListTenantHostBindings(r.Context(), chi.URLParam(r, "tenantID"), limit, cursor)
 	if err != nil {

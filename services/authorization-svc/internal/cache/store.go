@@ -1186,6 +1186,49 @@ func (s *Store) CreateSupportSession(ctx context.Context, params domain.CreateSu
 	return s.inner.CreateSupportSession(ctx, params)
 }
 
+// supportGranter is the optional inner capability behind support sessions made
+// from identity support grants (000049); optional for the same reason as
+// subjectMerger.
+type supportGranter interface {
+	CreateSupportSessionFromGrant(ctx context.Context, p domain.GrantSupportSessionParams) (*domain.SupportSession, bool, error)
+	RevokeSupportSessionByContext(ctx context.Context, tenantID, supportContextID, revokedBy string) (bool, error)
+	FindSupportSessionByContextID(ctx context.Context, supportContextID, tenantID string) (*domain.SupportSession, error)
+}
+
+func (s *Store) granter() (supportGranter, error) {
+	g, ok := s.inner.(supportGranter)
+	if !ok {
+		return nil, fmt.Errorf("%w: the inner store cannot hold support sessions made from grants", domain.ErrStoreUnavailable)
+	}
+	return g, nil
+}
+
+// CreateSupportSessionFromGrant: see PgStore. Not cached: a session lookup is
+// read per decision, so a revocation applies at once.
+func (s *Store) CreateSupportSessionFromGrant(ctx context.Context, p domain.GrantSupportSessionParams) (*domain.SupportSession, bool, error) {
+	g, err := s.granter()
+	if err != nil {
+		return nil, false, err
+	}
+	return g.CreateSupportSessionFromGrant(ctx, p)
+}
+
+func (s *Store) RevokeSupportSessionByContext(ctx context.Context, tenantID, supportContextID, revokedBy string) (bool, error) {
+	g, err := s.granter()
+	if err != nil {
+		return false, err
+	}
+	return g.RevokeSupportSessionByContext(ctx, tenantID, supportContextID, revokedBy)
+}
+
+func (s *Store) FindSupportSessionByContextID(ctx context.Context, supportContextID, tenantID string) (*domain.SupportSession, error) {
+	g, err := s.granter()
+	if err != nil {
+		return nil, err
+	}
+	return g.FindSupportSessionByContextID(ctx, supportContextID, tenantID)
+}
+
 func (s *Store) FindSupportSessionByID(ctx context.Context, sessionID, tenantID string) (*domain.SupportSession, error) {
 	return s.inner.FindSupportSessionByID(ctx, sessionID, tenantID)
 }

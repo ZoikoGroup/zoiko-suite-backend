@@ -9,6 +9,7 @@ package store_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/google/uuid"
@@ -21,7 +22,7 @@ import (
 
 // cashJournalOn finalizes a journal debiting cash account 1000 by amount on
 // the given transaction date.
-func cashJournalOn(t *testing.T, ctx context.Context, s *store.PgStore, tenantID, legalEntityID string, txnDate domain.Date, amount float64) *domain.JournalHeader {
+func cashJournalOn(t *testing.T, ctx context.Context, s *store.PgStore, tenantID, legalEntityID string, txnDate domain.Date, amount domain.Amount) *domain.JournalHeader {
 	t.Helper()
 	h := &domain.JournalHeader{
 		JournalID: uuid.New().String(), TenantID: tenantID, LegalEntityID: legalEntityID,
@@ -61,11 +62,11 @@ func TestPgStore_QueryLedger_TransactionDateWindowAndJournalStatus_RealDB(t *tes
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	entity := uuid.New().String()
 
-	before := cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 9), 100)
-	onFrom := cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 10), 100)
-	onTo := cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 20), 100)
-	after := cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 21), 100)
-	reversed := cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 15), 100)
+	before := cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 9), domain.MustAmount("100"))
+	onFrom := cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 10), domain.MustAmount("100"))
+	onTo := cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 20), domain.MustAmount("100"))
+	after := cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 21), domain.MustAmount("100"))
+	reversed := cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 15), domain.MustAmount("100"))
 
 	reversal := &domain.JournalHeader{
 		JournalID: uuid.New().String(), TenantID: tenantID, LegalEntityID: entity, FiscalPeriod: "2026-07",
@@ -75,7 +76,7 @@ func TestPgStore_QueryLedger_TransactionDateWindowAndJournalStatus_RealDB(t *tes
 		ReversalOfJournalID: &reversed.JournalID,
 	}
 	if _, _, err := s.ReverseJournal(ctx, tenantID, reversed.JournalID, reversal,
-		[]domain.JournalLine{{AccountCode: "1000", CreditAmount: 100}, {AccountCode: "4000", DebitAmount: 100}}, "reverser-1"); err != nil {
+		[]domain.JournalLine{{AccountCode: "1000", CreditAmount: domain.MustAmount("100")}, {AccountCode: "4000", DebitAmount: domain.MustAmount("100")}}, "reverser-1"); err != nil {
 		t.Fatalf("ReverseJournal: %v", err)
 	}
 
@@ -136,7 +137,7 @@ func TestPgStore_QueryLedger_CursorPagesThroughEveryEntryExactlyOnce(t *testing.
 
 	const journalCount = 5 // 10 ledger entries (2 lines each)
 	for i := 0; i < journalCount; i++ {
-		cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 10), float64(100+i))
+		cashJournalOn(t, ctx, s, tenantID, entity, domain.NewDate(2026, 7, 10), domain.MustAmount(fmt.Sprint(100+i)))
 	}
 	filter := domain.QueryLedgerFilter{LegalEntityID: entity}
 

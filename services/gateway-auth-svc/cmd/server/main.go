@@ -58,6 +58,12 @@ func main() {
 	}
 
 	metrics := telemetry.NewMetrics("gateway-auth-svc")
+	// One zero series per configured audience, so an exchange-failure alert has
+	// a series to watch before the first failure. None until GATEWAY_AUDIENCE_ROUTES
+	// is set (S5-B2 rollout).
+	for _, aud := range cfg.GatewayAudienceRoutes {
+		metrics.ExchangeFailuresTotal.WithLabelValues(aud)
+	}
 
 	// mTLS for upstream calls to identity-context-svc (JWKS) and
 	// tenant-entity-registry-svc. Off unless the peer's *_MTLS_ENABLED is
@@ -100,7 +106,8 @@ func main() {
 	// Create handler first to get the exchanger (which depends on config)
 	h := handler.New(cfg, jwksClient, nil, siem.New(cfg.SIEMServiceURL, "gateway-auth-svc", log), tenantctx.NewWithHTTPClient(cfg.TenantRegistryURL, cfg.TenantContextTTL, cfg.TenantContextStaleGrace, tenantRegistryHTTPClient), log).UseMetrics(metrics)
 	// Now create carta client with the exchanger from handler
-	cartaClient := carta.NewWithExchanger(cfg.CartaServiceURL, log, h.Exchanger())
+	cartaClient := carta.NewWithExchanger(cfg.CartaServiceURL, log, h.Exchanger()).
+		WithBreaker(cfg.DependencyBreakerFailures, cfg.DependencyBreakerCooldown)
 	// Update handler with the carta client
 	h = handler.New(cfg, jwksClient, cartaClient, siem.New(cfg.SIEMServiceURL, "gateway-auth-svc", log), tenantctx.NewWithHTTPClient(cfg.TenantRegistryURL, cfg.TenantContextTTL, cfg.TenantContextStaleGrace, tenantRegistryHTTPClient), log).UseMetrics(metrics)
 

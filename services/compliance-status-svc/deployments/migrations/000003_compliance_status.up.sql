@@ -62,7 +62,7 @@ BEGIN
             created_at, created_by_principal_id, updated_at, version
         )
         SELECT
-            'cstat-' || md5(status_id || tenant_id)::uuid,
+            md5(status_id::text || tenant_id::text)::uuid,
             tenant_id::uuid,
             legal_entity_id::uuid,
             CASE domain_name

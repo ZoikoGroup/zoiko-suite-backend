@@ -34,6 +34,7 @@ import (
 // thing that separates them, so a test that checks only the code cannot tell
 // whether the separation works.
 type recordingMetrics struct {
+	breaker []string
 	mu           sync.Mutex
 	outcomes     []string
 	jwksOps      []string
@@ -70,6 +71,13 @@ func (m *recordingMetrics) ExchangeFailure(audience string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.exchangeFail = append(m.exchangeFail, audience)
+}
+
+// BreakerState records breaker transitions (carta-svc, commercial-account-svc).
+func (m *recordingMetrics) BreakerState(dependency, state string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.breaker = append(m.breaker, dependency+"="+state)
 }
 
 func (m *recordingMetrics) snapshot() ([]string, []string, []string, []string, []string) {

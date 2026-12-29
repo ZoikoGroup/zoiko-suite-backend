@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,9 +24,21 @@ import (
 
 // ── stub authz ───────────────────────────────────────────────────────────────
 
-type stubAuthz struct{ deny bool }
+type stubAuthz struct {
+	deny bool
+	err  error // an outage of authorization-svc (tracker PY-03 failure tests)
 
-func (a *stubAuthz) CheckAllowed(_ context.Context, _, _, _ string) error {
+	mu      sync.Mutex
+	checked []string // the actions checked, in order (tracker PY-03: which permission each route requires)
+}
+
+func (a *stubAuthz) CheckAllowed(_ context.Context, _, _, action string) error {
+	a.mu.Lock()
+	a.checked = append(a.checked, action)
+	a.mu.Unlock()
+	if a.err != nil {
+		return a.err
+	}
 	if a.deny {
 		return authzpkg.ErrAuthorizationDenied
 	}
@@ -58,35 +72,66 @@ func (c *stubCurrency) MinorUnits(_ context.Context, _ string, _ time.Time) (int
 	return c.units, nil
 }
 
+// testSubject is what every stub upstream authorizes by default: exactly newPrepareReq's payment
+// (tracker PY-01 binds the attempt to it). Tests that vary the amount or currency pass their own.
+func testSubject() *domain.AuthorizedSubject {
+	return &domain.AuthorizedSubject{
+		LegalEntityID: testLegalEntity, PayerAccountRef: "payer-acct-1", PayeeRef: "payee-1", Amount: "500", Currency: "USD",
+	}
+}
+
 type stubTreasury struct {
 	err            error
 	fingerprintErr error
+	subject        *domain.AuthorizedSubject
 }
 
-func (t *stubTreasury) VerifyPayerAccount(_ context.Context, _, _, _, _ string) error {
+func (t *stubTreasury) VerifyPayerAccount(_ context.Context, _, _, _, _, _ string) error {
 	return t.err
 }
 
-// VerifyTransferFingerprint (Wave 11b) uses its own independent
-// fingerprintErr field rather than reusing err — existing tests only set
-// err (for VerifyPayerAccount) and expect the treasury fingerprint check
-// to keep passing unchanged.
-func (t *stubTreasury) VerifyTransferFingerprint(_ context.Context, _, _, _ string) error {
-	return t.fingerprintErr
+// AuthorizedTransferSubject (Wave 11b, PY-01) uses its own fingerprintErr field rather than
+// reusing err, so the payer-account tests and the transfer tests stay independent.
+func (t *stubTreasury) AuthorizedTransferSubject(_ context.Context, _, _, _ string) (*domain.AuthorizedSubject, error) {
+	if t.fingerprintErr != nil {
+		return nil, t.fingerprintErr
+	}
+	if t.subject != nil {
+		return t.subject, nil
+	}
+	return testSubject(), nil
 }
 
 // ── stub authorization client ────────────────────────────────────────────────
 //
-// Defaults to "matches" so every pre-existing test (none of which sets
-// AuthorizationSource to AuthorizationSourcePaymentAuthorization) keeps
-// working unchanged — the verification call is skipped entirely for
-// those. Tests that specifically exercise Wave 11a's real verification
-// set err.
+// Defaults to "authorizes exactly newPrepareReq's payment". Tests that exercise the real
+// verification set err or subject.
 
-type stubAuthorization struct{ err error }
+type stubAuthorization struct {
+	err     error
+	subject *domain.AuthorizedSubject
+	byID    map[string]*domain.AuthorizedSubject // per authorization id, when a test needs several
+}
 
-func (a *stubAuthorization) VerifyFingerprint(_ context.Context, _, _, _ string) error {
-	return a.err
+func (a *stubAuthorization) AuthorizedSubject(_ context.Context, _, _, authorizationID, _, _ string) (*domain.AuthorizedSubject, error) {
+	if a.err != nil {
+		return nil, a.err
+	}
+	if s, ok := a.byID[authorizationID]; ok {
+		return s, nil
+	}
+	if a.subject != nil {
+		return a.subject, nil
+	}
+	return testSubject(), nil
+}
+
+// authorizing returns a stub AP-10 that authorizes newPrepareReq's payment with this amount and
+// currency instead.
+func authorizing(amount, currency string) *stubAuthorization {
+	s := testSubject()
+	s.Amount, s.Currency = domain.Decimal(amount), currency
+	return &stubAuthorization{subject: s}
 }
 
 // ── test harness ─────────────────────────────────────────────────────────────
@@ -109,7 +154,7 @@ func newTestRouterWithTreasury(st *stubStore, az *stubAuthz, provider *providera
 
 func newTestRouterFull(st *stubStore, az *stubAuthz, provider *provideradapter.StubProviderAdapter, treasury *stubTreasury, authorization *stubAuthorization) chi.Router {
 	logger := zap.NewNop()
-	h := handler.New(st, az, provider, treasury, authorization, logger).WithCurrency(&stubCurrency{})
+	h := handler.New(st, az, provider, treasury, authorization, logger).WithStubProviderAllowed(true).WithCurrency(&stubCurrency{})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContext())
 	handler.RegisterRoutes(r, h)
@@ -136,9 +181,11 @@ func doRequest(r http.Handler, method, path string, body interface{}, tenantID s
 	return doRequestAs(r, method, path, body, tenantID, "principal-initiator")
 }
 
+// newPrepareReq is an AP-10-sourced attempt the default stubAuthorization authorizes exactly.
 func newPrepareReq(idempotencyKey, paymentRef string) domain.PrepareAttemptRequest {
 	return domain.PrepareAttemptRequest{
 		LegalEntityID: testLegalEntity, SourceReference: "run-instruction-1", AuthorizationFingerprint: "fp-abc",
+		AuthorizationID: "auth-1", AuthorizationSource: domain.AuthorizationSourcePaymentAuthorization,
 		PayerAccountRef: "payer-acct-1", PayeeRef: "payee-1", Amount: "500", Currency: "USD",
 		ExecutionDate: time.Now().UTC().Add(24 * time.Hour), PaymentReference: paymentRef,
 		PayerAccountVerified: true, IdempotencyKey: idempotencyKey,
@@ -286,22 +333,19 @@ func TestPrepareAttempt_AuthorizationFingerprintVerified_Succeeds(t *testing.T) 
 	}
 }
 
-// TestPrepareAttempt_EmptySource_SkipsFingerprintCheck proves the one
-// remaining carve-out: an attempt with no AuthorizationSource at all is
-// exempted from fingerprint verification (backward compatibility with any
-// caller that predates this field), not rejected. As of Wave 11b, both of
-// this service's actual integrated callers (payment-run-svc for AP-10,
-// treasury-svc for BNK-09) now declare a real source, so this path is no
-// longer treasury-svc's shape — see the AuthorizationSourceTreasury tests
-// below for that.
-func TestPrepareAttempt_EmptySource_SkipsFingerprintCheck(t *testing.T) {
-	r := newTestRouterFull(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter(),
-		&stubTreasury{}, &stubAuthorization{err: domain.ErrAuthorizationFingerprintMismatch})
+// TestPrepareAttempt_EmptySource_Refused: the old carve-out (no AuthorizationSource, no check at
+// all) is closed (tracker PY-01). Omitting the source can no longer skip verification.
+func TestPrepareAttempt_EmptySource_Refused(t *testing.T) {
+	st := newStubStore()
+	r := newTestRouterFull(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, &stubAuthorization{})
 	req := newPrepareReq("idem-auth-6", "invoice-payment")
-	req.AuthorizationFingerprint = ""
-	a := prepareAttempt(t, r, req)
-	if a.Status != domain.StatusPrepared {
-		t.Fatalf("expected PREPARED (fingerprint check skipped for an empty source), got %s", a.Status)
+	req.AuthorizationSource, req.AuthorizationID, req.AuthorizationFingerprint = "", "", ""
+	w := doRequest(r, http.MethodPost, "/bnk06/attempts/", req, testTenant)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "authorization_source is required") {
+		t.Fatalf("expected 400 for an attempt naming no authorization source, got %d: %s", w.Code, w.Body.String())
+	}
+	if len(st.attempts) != 0 {
+		t.Fatal("an attempt was stored without an authorization source")
 	}
 }
 
@@ -461,14 +505,17 @@ func TestRetrySameAttempt_ReusesSameAttemptID(t *testing.T) {
 	a := prepareAttempt(t, r, newPrepareReq("idem-7", "SIMULATE_TIMEOUT-invoice-payment"))
 	doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/submit", nil, testTenant)
 
+	// ZS-FIN-CTO-003 P0 containment: the legacy path cannot ask the provider, so an unknown outcome is never resent;
+	// it is resolved from provider evidence by two people (PY-03). The attempt is left as it was.
 	w := doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/retry", nil, testTenant)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 retrying, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"unknown_outcome_requires_resolution"`) {
+		t.Fatalf("expected 409 unknown_outcome_requires_resolution, got %d: %s", w.Code, w.Body.String())
 	}
-	var retried domain.PaymentInitiationAttempt
-	_ = json.Unmarshal(w.Body.Bytes(), &retried)
-	if retried.AttemptID != a.AttemptID {
-		t.Fatalf("expected retry to reuse the SAME attempt ID, got a different one")
+	g := doRequest(r, http.MethodGet, "/bnk06/attempts/"+a.AttemptID, nil, testTenant)
+	var still domain.PaymentInitiationAttempt
+	_ = json.Unmarshal(g.Body.Bytes(), &still)
+	if still.AttemptID != a.AttemptID || still.Status != domain.StatusPendingUnknown {
+		t.Fatalf("attempt after a refused retry: %+v", still)
 	}
 }
 
@@ -498,10 +545,20 @@ func TestResolveAmbiguousSubmission(t *testing.T) {
 	a := prepareAttempt(t, r, newPrepareReq("idem-10", "SIMULATE_TIMEOUT-invoice-payment"))
 	doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/submit", nil, testTenant)
 
-	w := doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/resolve-ambiguous",
-		domain.ResolveAmbiguousRequest{ResolvedStatus: domain.StatusSubmitted, Note: "confirmed via bank statement"}, testTenant)
+	// PY-03: with its evidence and provider reference, proposed by someone other than the payment's creator and
+	// confirmed by a second person (P1).
+	w := doRequestAs(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/resolve-ambiguous",
+		domain.ResolveAmbiguousRequest{ResolvedStatus: domain.StatusSubmitted, Note: "confirmed via bank statement",
+			EvidenceRef: "statement-line:2026-12-18:17", ProviderRef: "PRV-1"}, testTenant, "principal-ops-resolver")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 proposing, got %d: %s", w.Code, w.Body.String())
+	}
+	var proposal domain.ResolutionProposal
+	_ = json.Unmarshal(w.Body.Bytes(), &proposal)
+	w = doRequestAs(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/resolution-proposals/"+proposal.ProposalID+"/confirm",
+		nil, testTenant, "principal-ops-reviewer")
 	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 resolving, got %d: %s", w.Code, w.Body.String())
+		t.Fatalf("expected 200 confirming, got %d: %s", w.Code, w.Body.String())
 	}
 	var resolved domain.PaymentInitiationAttempt
 	_ = json.Unmarshal(w.Body.Bytes(), &resolved)
@@ -562,11 +619,15 @@ func TestListPaymentAttempts_RequiresLegalEntityAndReadPermission(t *testing.T) 
 // correctness proof: an attempt in a different legal entity never appears,
 // and an explicit status filter excludes everything else.
 func TestListPaymentAttempts_ScopesByLegalEntityAndFiltersByStatus(t *testing.T) {
-	r := newTestRouter(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter())
+	other := testSubject()
+	other.LegalEntityID = "le-bnk06-other"
+	r := newTestRouterFull(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{},
+		&stubAuthorization{byID: map[string]*domain.AuthorizedSubject{"auth-other": other}})
 	inScope := prepareAttempt(t, r, newPrepareReq("idem-list-1", "invoice-payment"))
 	prepareAttempt(t, r, newPrepareReq("idem-list-2", "invoice-payment"))
 	otherEntityReq := newPrepareReq("idem-list-other-entity", "invoice-payment")
 	otherEntityReq.LegalEntityID = "le-bnk06-other"
+	otherEntityReq.AuthorizationID = "auth-other"
 	prepareAttempt(t, r, otherEntityReq)
 
 	w := doRequest(r, http.MethodGet, "/bnk06/attempts/?legal_entity_id="+testLegalEntity, nil, testTenant)
@@ -660,5 +721,22 @@ func TestPrepareAttempt_AuthorizationDenied(t *testing.T) {
 	w := doRequest(r, http.MethodPost, "/bnk06/attempts/", newPrepareReq("idem-12", "invoice-payment"), testTenant)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("expected 403, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// Tracker PY-02: when another caller has put the attempt in flight between this request's read and its claim, the handler answers
+// 409 and the provider is never called; the attempt is left as the winner made it.
+func TestSubmitAttempt_LostInFlightClaimSendsNothing(t *testing.T) {
+	st := newStubStore()
+	r := newTestRouter(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter())
+	a := prepareAttempt(t, r, newPrepareReq("idem-py02", "invoice-payment"))
+	st.beginErr = domain.ErrInvalidTransition
+
+	w := doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/submit", nil, testTenant)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := st.attempts[a.AttemptID]; got.Status != domain.StatusPrepared || got.ProviderRequestID != "" {
+		t.Fatalf("nothing may be sent or recorded by the loser: %+v", got)
 	}
 }

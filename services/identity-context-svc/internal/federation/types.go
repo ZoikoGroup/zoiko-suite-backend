@@ -64,6 +64,10 @@ type Connection struct {
 	StatusReason  string    `json:"status_reason,omitempty"`
 	ActiveVersion *int      `json:"active_version"`
 	LatestVersion int       `json:"latest_version"`
+	// LatestVersionStatus is the latest version's own status (PENDING_APPROVAL, APPROVED, REJECTED,
+	// SUPERSEDED), set by the list: it tells a rejected proposal and a change awaiting approval apart from
+	// a connection's status (14 Dec 2026).
+	LatestVersionStatus string `json:"latest_version_status,omitempty"`
 	CreatedBy     string    `json:"created_by"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`

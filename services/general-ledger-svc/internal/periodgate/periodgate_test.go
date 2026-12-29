@@ -165,6 +165,19 @@ func TestClassifyLegacy(t *testing.T) {
 	}
 }
 
+// The close client's current refusals must read as locked, or a hard-closed period that REF-05
+// also blocks is counted as a disagreement and the shadow agreement can never reach 100%.
+func TestClassifyLegacy_CurrentCloseRefusalsAreLocked(t *testing.T) {
+	for _, err := range []error{domain.ErrPeriodHardClosed, domain.ErrCloseJournalsOnly, domain.ErrSoftCloseOverrideRequired} {
+		if got := periodgate.ClassifyLegacy(err); got != periodgate.LegacyLocked {
+			t.Errorf("ClassifyLegacy(%v) = %s, want locked", err, got)
+		}
+		if got := periodgate.Compare(periodgate.ClassifyLegacy(err), periodgate.GateBlocked); got != periodgate.AgreeYes {
+			t.Errorf("legacy %v vs gate blocked = %s, want agreement", err, got)
+		}
+	}
+}
+
 // ── gate client ──────────────────────────────────────────────────────────────
 
 func TestClient_ClassifiesResponses_AndSendsContract(t *testing.T) {

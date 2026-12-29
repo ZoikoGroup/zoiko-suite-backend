@@ -57,25 +57,35 @@ type BalanceSnapshot struct {
 	KeyID           string         `json:"key_id"`
 	SignedBy        string         `json:"signed_by"`
 	CreatedAt       time.Time      `json:"created_at"`
+	// Existing is set on a replay: the snapshot an earlier request with the same Idempotency-Key created (tracker ID-09).
+	Existing bool `json:"-"`
+	// IdempotencyKey and RequestHash are claimed in command_idempotency with the snapshot, in one transaction; empty for a
+	// snapshot taken without a key (consolidation's own snapshots).
+	IdempotencyKey string `json:"-"`
+	RequestHash    string `json:"-"`
 }
 
-// Signer signs and verifies snapshot hashes. A kernel without one cannot produce a signed snapshot, and says so.
+// Signer signs and verifies snapshot hashes. A kernel without one cannot produce a signed snapshot, and says so. Sign
+// can fail (a KMS that does not answer): the snapshot is then refused, never stored unsigned. Verify knows every key
+// id it ever signed with, so rotating the signing key leaves earlier snapshots verifiable. The production
+// implementation is internal/signing.Ring (ECDSA P-256 under a PEM or Cloud KMS key).
 type Signer interface {
-	Sign(hash string) (signature, keyID string)
+	Sign(ctx context.Context, hash string) (signature, keyID string, err error)
 	Verify(hash, signature, keyID string) (valid, keyKnown bool)
 }
 
-// HMACSigner signs with HMAC-SHA256 under a key held in the service's configuration.
+// HMACSigner signs with HMAC-SHA256 under one key. Tests use it; the service signs through internal/signing.Ring,
+// where an HMAC key signs only with ENV=local.
 type HMACSigner struct {
 	Key   []byte
 	KeyID string
 }
 
 // Sign implements Signer.
-func (s HMACSigner) Sign(hash string) (string, string) {
+func (s HMACSigner) Sign(_ context.Context, hash string) (string, string, error) {
 	m := hmac.New(sha256.New, s.Key)
 	m.Write([]byte(hash))
-	return hex.EncodeToString(m.Sum(nil)), s.KeyID
+	return hex.EncodeToString(m.Sum(nil)), s.KeyID, nil
 }
 
 // Verify implements Signer.
@@ -83,7 +93,7 @@ func (s HMACSigner) Verify(hash, signature, keyID string) (bool, bool) {
 	if keyID != s.KeyID {
 		return false, false
 	}
-	want, _ := s.Sign(hash)
+	want, _, _ := s.Sign(context.Background(), hash)
 	return hmac.Equal([]byte(want), []byte(signature)), true
 }
 
@@ -104,6 +114,8 @@ type SnapshotService struct {
 	Seals  SealRepo
 	Signer Signer
 	Clock  func() time.Time
+	// Claims resolves an Idempotency-Key; a request with a key is refused when it is nil.
+	Claims KeyClaims
 }
 
 func (s *SnapshotService) now() time.Time {
@@ -119,6 +131,9 @@ type SnapshotRequest struct {
 	FiscalPeriod string `json:"fiscal_period"`
 	AsOf         string `json:"as_of,omitempty"`
 	Purpose      string `json:"purpose,omitempty"`
+	// IdempotencyKey is the caller's Idempotency-Key header (tracker ID-09), never read from the body. Internal callers leave it
+	// empty and are not deduplicated by it.
+	IdempotencyKey string `json:"-"`
 }
 
 func periodBounds(period string) (start, end time.Time, ok bool) {
@@ -151,6 +166,14 @@ func totals(lines []SnapshotLine) (dr, cr *big.Rat) {
 // Create takes, signs and retains a snapshot. A close or re-close snapshot is taken at the watermark the period was sealed at and
 // needs the period to be sealed.
 func (s *SnapshotService) Create(ctx context.Context, tenant string, a Actor, req SnapshotRequest) (*BalanceSnapshot, error) {
+	// A retry with the same Idempotency-Key returns the snapshot it already made, before anything is read or signed again.
+	var hash string
+	if req.IdempotencyKey != "" {
+		hash = RequestHash(req)
+		if snap, ok, err := s.replay(ctx, tenant, req.IdempotencyKey, hash); ok || err != nil {
+			return snap, err
+		}
+	}
 	bad := func(f, why string) error { return exc(FamData, "SNAPSHOT_INVALID", "%s: %s", f, why).with("field", f) }
 	if s.Signer == nil {
 		return nil, exc(FamExt, "SIGNING_NOT_CONFIGURED", "no snapshot signing key is configured: a snapshot cannot be signed")
@@ -197,18 +220,43 @@ func (s *SnapshotService) Create(ctx context.Context, tenant string, a Actor, re
 	}
 	dr, cr := totals(lines)
 	if dr.Cmp(cr) != 0 {
-		return nil, exc(FamBal, "LEDGER_UNBALANCED", "the ledger of book %s does not balance at watermark %d: debits %s, credits %s", bk.BookCode, wm, dr.FloatString(2), cr.FloatString(2))
+		return nil, exc(FamBal, "LEDGER_UNBALANCED", "the ledger of book %s does not balance at watermark %d: debits %s, credits %s", bk.BookCode, wm, money(dr), money(cr))
 	}
 	snap := &BalanceSnapshot{SnapshotID: uuid.NewString(), TenantID: tenant, LegalEntityID: bk.LegalEntityID, BookID: bk.BookID, FiscalPeriod: req.FiscalPeriod, AsOf: asOf.Format("2006-01-02"),
-		Purpose: purpose, LedgerWatermark: wm, Lines: lines, AccountCount: len(lines), TotalDebit: dr.FloatString(2), TotalCredit: cr.FloatString(2), SignedBy: a.PrincipalID, CreatedAt: s.now()}
+		Purpose: purpose, LedgerWatermark: wm, Lines: lines, AccountCount: len(lines), TotalDebit: money(dr), TotalCredit: money(cr), SignedBy: a.PrincipalID, CreatedAt: s.now()}
 	snap.ContentHash = contentHash(snap)
-	snap.Signature, snap.KeyID = s.Signer.Sign(snap.ContentHash)
+	sig, kid, err := s.Signer.Sign(ctx, snap.ContentHash)
+	if err != nil {
+		return nil, exc(FamExt, "SIGNING_UNAVAILABLE", "the snapshot could not be signed and was not kept: %v", err)
+	}
+	snap.Signature, snap.KeyID = sig, kid
+	snap.IdempotencyKey, snap.RequestHash = req.IdempotencyKey, hash
 	if err := s.Repo.InsertSnapshot(ctx, snap, OutEvent{Fact: "balance-snapshot.signed", AggregateType: "balance-snapshot", AggregateID: snap.SnapshotID, Actor: a.PrincipalID, CorrelationID: a.CorrelationID,
 		LegalEntityID: snap.LegalEntityID, Data: map[string]any{"snapshot_id": snap.SnapshotID, "book_id": snap.BookID, "fiscal_period": snap.FiscalPeriod, "purpose": purpose, "ledger_watermark": wm,
 			"content_hash": snap.ContentHash, "key_id": snap.KeyID, "total_debit": snap.TotalDebit}}); err != nil {
+		if errors.Is(err, ErrKeyClaimed) {
+			// a concurrent request with the same key committed first: this one wrote nothing and returns that one's snapshot
+			if won, ok, rerr := s.replay(ctx, tenant, req.IdempotencyKey, hash); ok || rerr != nil {
+				return won, rerr
+			}
+		}
 		return nil, err
 	}
 	return snap, nil
+}
+
+// replay returns the snapshot an Idempotency-Key already created, if it did.
+func (s *SnapshotService) replay(ctx context.Context, tenant, key, hash string) (*BalanceSnapshot, bool, error) {
+	id, err := claimFor(ctx, s.Claims, tenant, key, CommandCreateBalanceSnapshot, hash)
+	if err != nil || id == "" {
+		return nil, false, err
+	}
+	snap, err := s.Repo.GetSnapshot(ctx, tenant, id)
+	if err != nil {
+		return nil, false, err
+	}
+	snap.Existing = true
+	return snap, true, nil
 }
 
 // Verify recomputes a snapshot from the ledger at its watermark and checks its signature.
@@ -237,6 +285,10 @@ func (s *SnapshotService) Verify(ctx context.Context, tenant, id string) (map[st
 	} else {
 		valid, known := s.Signer.Verify(snap.ContentHash, snap.Signature, snap.KeyID)
 		res["signature_valid"], res["key_known"], res["key_id"] = valid, known, snap.KeyID
+		// ACC-16 negative path "signing key revoked": a revoked key's signature is not trusted, and says why.
+		if rv, ok := s.Signer.(interface{ Revoked(string) bool }); ok && rv.Revoked(snap.KeyID) {
+			res["key_revoked"] = true
+		}
 	}
 	res["verified"] = reproducible && storedOK && res["signature_valid"] == true
 	return res, nil

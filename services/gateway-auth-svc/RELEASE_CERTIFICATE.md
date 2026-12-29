@@ -1,10 +1,43 @@
 # Release Certificate — gateway-auth-svc
 
-**Date:** 2026-11-06  
+**Date:** 2026-11-06, re-certified 2026-12-15  
 **Scope:** the service and the console surface that reads it, end to end.  
 **Result:** `scripts/audit.sh` — **66 checks, 0 failures**, against a running stack (pending live run).
 
 This certifies what was verified, against what, and what was deliberately not done.
+
+---
+
+## Re-certification — 2026-12-15 (gateway walkthrough)
+
+All 12 features were walked live on the local stack (console by hand, edge,
+throttles, admin surface and risk engine by script), and every fault found was
+fixed and re-proven the same day. Image `deployments-gateway-auth-svc:latest`
+rebuilt from host binaries (rollback `:pre-15dec`).
+
+| Check | Result |
+|---|---|
+| `go vet ./...`, `go build ./...` | clean |
+| `go test ./...` | **181 tests passing**, 0 failing, 11 packages (new: `internal/breaker`) |
+| GTRM compiler `go test ./...` | 32 passing, including the new drift test `TestCompiledArtefactMatchesTheMap` |
+| `scripts/audit.sh` (live) | **62 passed, 0 failed**; Prometheus sections and the console section skipped |
+| `deployments/scripts/e2e-gateway-auth-deps.py` (rewritten) | **36 passed, 0 failed, 1 skipped** (carta-svc down, Traefik + echo harness up); 30 / 0 / 2 with carta-svc up and no edge |
+| Console `tests/e2e/console/gateway.spec.ts` | **13 passed**, 1 skipped (gateway stop orchestration) |
+| `promtool check rules` | 97 rules, new `GatewayAuthDependencyBreakerOpen` |
+
+Fixed on 15 Dec 2026:
+
+1. **Edge header hole (high):** `X-Commercial-Plan`, `X-Org-Unit-Id` (and, from a stale artefact, `X-Identity-Envelope`) passed from the client through Traefik to configuration-feature-flag-svc and authorization-svc. GTRM compiler lists, recompiled artefact, compose labels; drift test and widened edge-contract test.
+2. **4 s per request with optional dependencies down:** circuit breaker for carta-svc and commercial-account-svc (03 §17.7), metric and alert; allowed requests went from 3.7–4.0 s to 4–5 ms.
+3. Version gate read only the first path segment (prefixed routes passed any version).
+4. Retry-After on every retryable 503; the exchange failure has its own outcome `token_exchange_unavailable`.
+5. carta-svc: forwarded method scored (writes were recorded as GET), tenant-timezone off-hours, tenant resolved first, `CARTA_RESOURCE_SENSITIVITY` validated against carta-svc's values.
+6. Failed-authentication throttle keyed without the source port, counted once, enabled in compose.
+7. Console: `/admin/gateway` operators only (`GATEWAY_DIAGNOSTICS_READ`, access-control 000078); 503 reads "not decided"; correct callout when the gateway is down; 10-row scrolling register.
+
+Not done, by decision or dependency: real device posture for carta-svc
+(SPEC_DEVIATIONS §15), audience-exchange rollout (S5-B2, §12), commercial plan
+live values (commercial-account-svc, §6), S5-D1 / AU-27 / M-01 (§1–5).
 
 ---
 

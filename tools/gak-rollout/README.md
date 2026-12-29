@@ -86,4 +86,6 @@ LEDGER_KERNEL_CURRENCY=GBP                 asset-management-svc, inventory-manag
 and what is still for people: test each instantiated rule set, approve it (someone other than its author), activate it (a third
 person), run this tool again until every readiness line is `OK`, and only then switch one domain at a time. The close gates
 (`KERNEL_CLOSE_GATE_MODE`, `KERNEL_PERIOD_SEAL_MODE`, `KERNEL_REQUIRED_RECONCILIATIONS` in financial-close-svc) are documented in
-`.env.example`; leave them `off` until the domains are posting.
+`.env.example`; leave `KERNEL_CLOSE_GATE_MODE` `off` until the domains are posting. `KERNEL_PERIOD_SEAL_MODE` is `enforce` by
+default and stays on: the seal fences every general-ledger posting path (journal API and kernel alike) against a hard close, so
+it does not wait for the domains.

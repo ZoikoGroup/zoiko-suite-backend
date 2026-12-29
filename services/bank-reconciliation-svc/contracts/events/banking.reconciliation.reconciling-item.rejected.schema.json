@@ -1,0 +1,64 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.reconciliation.reconciling-item.rejected (bank-reconciliation-svc, schema 1.0.0). A declared reconciling item was rejected (with a reason); its book item stays unresolved. DESIGNED contract (BR-02c, 2026-12-01), not inferred from samples.",
+  "properties": {
+    "reconciling_item_id": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "legal_entity_id": {
+      "type": "string"
+    },
+    "bank_account_id": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": "string",
+      "description": "The run whose frozen population holds the book item."
+    },
+    "journal_id": {
+      "type": "string",
+      "description": "general-ledger-svc journal of the book item; a later certified match of it clears the item."
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "DEPOSIT_IN_TRANSIT",
+        "OUTSTANDING_PAYMENT"
+      ]
+    },
+    "amount": {
+      "type": "number",
+      "description": "Signed book amount copied from the frozen book population (never caller-supplied), exact: a JSON number with every decimal place (up to 12). Positive = deposit in transit, negative = outstanding payment. Parse as a decimal, not a binary float."
+    },
+    "currency": {
+      "type": "string"
+    },
+    "expected_clearing_date": {
+      "type": "string",
+      "description": "YYYY-MM-DD"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "REJECTED"
+      ]
+    }
+  },
+  "required": [
+    "amount",
+    "bank_account_id",
+    "category",
+    "currency",
+    "expected_clearing_date",
+    "journal_id",
+    "legal_entity_id",
+    "reconciling_item_id",
+    "run_id",
+    "status",
+    "tenant_id"
+  ],
+  "additionalProperties": false,
+  "type": "object"
+}

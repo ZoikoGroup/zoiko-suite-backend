@@ -32,6 +32,7 @@ type PeriodSeal struct {
 	// EntriesSinceReopen is how many ledger entries were written between a reopen and the re-seal (the activity of the reopen window).
 	EntriesSinceReopen int64 `json:"entries_since_reopen,omitempty"`
 	Existing           bool  `json:"existing,omitempty"`
+	Replayed           bool  `json:"-"`
 }
 
 // SealEvent is one entry of a period's seal history.
@@ -47,7 +48,7 @@ type SealEvent struct {
 
 // SealRepo is the persistence boundary of period seals.
 type SealRepo interface {
-	ApplySeal(ctx context.Context, tenant, entity, period, action, actor, authorityRef, reason string, at time.Time) (*PeriodSeal, error)
+	ApplySeal(ctx context.Context, tenant, entity, period, action, actor, authorityRef, reason, idempotencyKey string, at time.Time) (*PeriodSeal, error)
 	GetSeal(ctx context.Context, tenant, entity, period string) (*PeriodSeal, []SealEvent, error)
 	ListSeals(ctx context.Context, tenant, entity string) ([]PeriodSeal, error)
 }

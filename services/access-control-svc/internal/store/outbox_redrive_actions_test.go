@@ -10,11 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000092 registers the three redrive actions the four Legal outbox services enforce. They are deny-by-default
+// Migration 000106 registers the three redrive actions the four Legal outbox services enforce. They are deny-by-default
 // and the requesting and approving duties are split into separate templates (maker-checker). The two actions of
-// migration 000080 are reused, not re-registered.
+// migration 000094 are reused, not re-registered.
 
-func TestMigration000092_OutboxRedriveActionsDenyByDefaultAndSplit(t *testing.T) {
+func TestMigration000106_OutboxRedriveActionsDenyByDefaultAndSplit(t *testing.T) {
 	ctx := context.Background()
 	for action, risk := range map[string]string{"OUTBOX_REDRIVE_REQUEST": "HIGH", "OUTBOX_REDRIVE_APPROVE": "CRITICAL", "OUTBOX_REDRIVE_READ": "STANDARD"} {
 		var gotRisk string
@@ -28,7 +28,7 @@ func TestMigration000092_OutboxRedriveActionsDenyByDefaultAndSplit(t *testing.T)
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM role_template_versions
 		WHERE permitted_actions && ARRAY['OUTBOX_REDRIVE_REQUEST']::text[] AND permitted_actions && ARRAY['OUTBOX_REDRIVE_APPROVE']::text[]`).Scan(&n))
 	require.Equal(t, 0, n, "no template holds request together with approve")
-	// neither new template reaches the single-row requeue or the list action, which stay with OUTBOX_OPERATOR (000080)
+	// neither new template reaches the single-row requeue or the list action, which stay with OUTBOX_OPERATOR (000094)
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM role_template_versions
 		WHERE template_code LIKE 'OUTBOX_REDRIVE_%_ROLE' AND permitted_actions && ARRAY['OUTBOX_EVENT_REQUEUE','OUTBOX_PARKED_READ']::text[]`).Scan(&n))
 	require.Equal(t, 0, n)
@@ -40,9 +40,9 @@ func TestMigration000092_OutboxRedriveActionsDenyByDefaultAndSplit(t *testing.T)
 	require.Equal(t, 2, n)
 }
 
-func TestMigration000092_DownRemovesOnlyItsOwn(t *testing.T) {
+func TestMigration000106_DownRemovesOnlyItsOwn(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000092_register_outbox_redrive_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000106_register_outbox_redrive_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -53,5 +53,5 @@ func TestMigration000092_DownRemovesOnlyItsOwn(t *testing.T) {
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name LIKE 'OUTBOX_REDRIVE_%'`).Scan(&n))
 	require.Equal(t, 0, n)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name IN ('OUTBOX_PARKED_READ','OUTBOX_EVENT_REQUEUE')`).Scan(&n))
-	require.Equal(t, 2, n, "000080's actions are untouched")
+	require.Equal(t, 2, n, "000094's actions are untouched")
 }

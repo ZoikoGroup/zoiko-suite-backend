@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -43,14 +44,19 @@ import (
 	"zoiko.io/general-ledger-svc/internal/certreliance"
 	"zoiko.io/general-ledger-svc/internal/certwatch"
 	"zoiko.io/general-ledger-svc/internal/evidencereq"
+	"zoiko.io/general-ledger-svc/internal/fxshadow"
 	"zoiko.io/general-ledger-svc/internal/handler"
 	"zoiko.io/general-ledger-svc/internal/health"
 	"zoiko.io/general-ledger-svc/internal/kernel"
 	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
 	"zoiko.io/general-ledger-svc/internal/mtls"
+	"zoiko.io/general-ledger-svc/internal/mtlslistener"
 	"zoiko.io/general-ledger-svc/internal/periodgate"
+	"zoiko.io/general-ledger-svc/internal/ref03"
+	"zoiko.io/general-ledger-svc/internal/signing"
 	"zoiko.io/general-ledger-svc/internal/store"
 	"zoiko.io/general-ledger-svc/internal/telemetry"
+	"zoiko.io/general-ledger-svc/internal/workload"
 )
 
 // platformScopeID is the legal_entity_id presented to mtls-management-svc
@@ -188,11 +194,18 @@ func main() {
 	registerOutboxMetrics(relay, log)
 
 	var authzClient *authz.HTTPClient
-	if cfg.AuthzMTLSEnabled {
-		mtlsHTTPClient, err := mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "general-ledger-svc", platformScopeID)
+	var mtlsHTTPClient *http.Client // GL's mTLS identity, when provisioned; reused for the REF-03 shadow
+	// GL's mTLS identity is provisioned when any peer is reached over mTLS: authorization-svc (AUTHZ_MTLS_ENABLED) or
+	// tenant-entity-registry-svc (TENANT_REGISTRY_MTLS_URL). Asked for and not obtained, the service does not start.
+	if cfg.AuthzMTLSEnabled || (cfg.TenantRegistryMTLSURL != "" && cfg.FXRateSourceMode != "off") {
+		var err error
+		mtlsHTTPClient, err = mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "general-ledger-svc", platformScopeID,
+			loadMTLSBootstrapToken(cfg.MTLSBootstrapTokenPath, log))
 		if err != nil {
 			log.Fatal("mtls: failed to provision client identity", zap.Error(err))
 		}
+	}
+	if cfg.AuthzMTLSEnabled {
 		log.Info("mTLS enabled for authorization-svc calls", zap.String("authz_mtls_url", cfg.AuthzMTLSURL))
 		authzClient = authz.NewClientWithHTTPClient(cfg.AuthzMTLSURL, log, mtlsHTTPClient)
 	} else {
@@ -200,14 +213,19 @@ func main() {
 	}
 
 	legacyClose := close.NewHTTPClient(cfg.CloseServiceURL, log)
-	// REF-05 shadow gate (phase 2): off => closeClient IS legacyClose (no gate
-	// client, no outbound request, no metrics); shadow => compare-only wrapper
-	// that always returns the legacy result. "enforce" never reaches here:
-	// config.Load rejects it.
+	// REF-05 period gate: off => closeClient IS legacyClose (no gate client, no
+	// outbound request, no metrics); shadow (phase 2) => compare-only wrapper that
+	// always returns the legacy result; enforce (phase 4) => accounting-period-svc's
+	// answer is binding and the stricter of the two answers wins.
 	closeClient := periodgate.Wrap(periodgate.Settings{
-		Mode: cfg.PeriodGateMode, URL: cfg.AccountingPeriodURL, Timeout: cfg.PeriodGateShadowTimeout,
+		Mode: cfg.PeriodGateMode, URL: cfg.AccountingPeriodURL,
+		Timeout: cfg.PeriodGateShadowTimeout, EnforceTimeout: cfg.PeriodGateEnforceTimeout,
 	}, legacyClose, prometheus.DefaultRegisterer, log)
-	log.Info("period gate configured", zap.String("mode", cfg.PeriodGateMode))
+	log.Info("period gate configured", zap.String("mode", cfg.PeriodGateMode), zap.String("accounting_period_url", cfg.AccountingPeriodURL))
+	if cfg.PeriodGateMode == "enforce" {
+		log.Warn("PERIOD_GATE_MODE=enforce: every posting needs accounting-period-svc to allow its date; a date with no materialized period is refused",
+			zap.Duration("timeout", cfg.PeriodGateEnforceTimeout))
+	}
 
 	// ── 5. Router + handler ───────────────────────────────────────────────────
 	r := chi.NewRouter()
@@ -235,6 +253,9 @@ func main() {
 	if err != nil {
 		log.Fatal("manual journal policy", zap.Error(err))
 	}
+
+	// REF-02 currency precision, shared by the journal API (amount precision per currency) and the kernel.
+	currencyUnits := currency.New(cfg.CurrencyRegistryURL)
 	// The certification watch (ZS-SVC-Z-001 RB-05): recording a journal's or posting's reliance also puts the certification on the
 	// watch list, and a sweep flags what rests on one that was revoked.
 	certClient := certreliance.NewClient(cfg.DataQualityServiceURL, cfg.ReconciliationServiceURL)
@@ -268,27 +289,61 @@ func main() {
 		log.Info("certification withdrawal consumer not started", zap.Bool("principal_configured", cfg.CertSweepPrincipalID != ""), zap.Bool("enabled", cfg.CertWithdrawalConsumer))
 	}
 	h := handler.New(pgStore, publisher, authzClient, closeClient, log).
+		WithRejectUnregisteredAccountsFrom(cfg.RejectUnregisteredAccountsFrom).
 		WithEvidenceGate(evidencereq.NewClient(cfg.EvidenceRequirementsURL).WithLogger(log)).
 		WithCertificationReliance(certRecorder).
 		WithCertificationWatch(certSweeper, certWatchRepo).
 		WithCertificationObserver(certMetrics).
-		WithJournalControls(pgStore, manualPolicy)
+		WithJournalControls(pgStore, manualPolicy).
+		WithCurrencyUnits(currencyUnits).
+		WithLegacyPostingObserver(telemetry.LegacyPostings("general-ledger-svc"))
 	handler.RegisterRoutes(r, h)
 
 	// Global Accounting Kernel (Wave 0): books, accounting events, posting rule sets, dry-run evaluation, dimensions.
 	kernelRepo := store.NewKernelRepo(pool, cfg.EventResidencyRegion)
 	kernelSvc := &kernel.Service{Repo: kernelRepo, Reliance: certRecorder}
-	kernelH := handler.NewKernel(kernelSvc, kernelRepo, kernelRepo, currency.New(cfg.CurrencyRegistryURL), nil, authzClient, log).
+	kernelH := handler.NewKernel(kernelSvc, kernelRepo, kernelRepo, currencyUnits, nil, authzClient, log).
 		WithPeriodGate(handler.ClosePeriodGate{Close: closeClient, Authz: authzClient}).
 		WithObserver(telemetry.NewKernelMetrics("general-ledger-svc"))
-	if cfg.SnapshotSigningKey != "" {
-		if len(cfg.SnapshotSigningKey) < 32 {
-			log.Fatal("SNAPSHOT_SIGNING_KEY must be at least 32 characters")
-		}
-		kernelH.WithSigner(kernel.HMACSigner{Key: []byte(cfg.SnapshotSigningKey), KeyID: cfg.SnapshotSigningKeyID})
+	if ring, err := loadSnapshotSigner(context.Background(), cfg); err != nil && !errors.Is(err, signing.ErrNoSigningKey) {
+		log.Fatal("snapshot signing keys", zap.Error(err))
 	} else {
-		log.Warn("SNAPSHOT_SIGNING_KEY is not set: balance snapshots cannot be signed until it is")
+		if errors.Is(err, signing.ErrNoSigningKey) {
+			log.Warn("no snapshot signing key: balance snapshots are refused until SNAPSHOT_SIGNING_KEYS is set (an HMAC SNAPSHOT_SIGNING_KEY signs only with ENV=local); existing snapshots still verify",
+				zap.Strings("verify_kids", ring.Kids()))
+			kernelH.WithSigner(verifyOnlySigner{ring})
+		} else {
+			log.Info("balance snapshots are signed", zap.String("active_kid", ring.ActiveKid()), zap.String("algorithm", ring.Algorithm()), zap.Strings("verify_kids", ring.Kids()))
+			kernelH.WithSigner(ring)
+		}
 	}
+	// REF-03 exchange rates. shadow (FX step 3a): compare every rate the kernel resolves with
+	// tenant-entity-registry-svc, never changing a conversion. registry (step 3d): REF-03 is the only rate source.
+	if cfg.FXRateSourceMode != "off" {
+		registryURL, registryHTTP := cfg.TenantRegistryURL, (*http.Client)(nil)
+		if cfg.TenantRegistryMTLSURL != "" && mtlsHTTPClient != nil {
+			registryURL, registryHTTP = cfg.TenantRegistryMTLSURL, mtlsHTTPClient
+		} else {
+			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set TENANT_REGISTRY_MTLS_URL and MTLS_BOOTSTRAP_TOKEN_PATH)",
+				zap.String("mode", cfg.FXRateSourceMode))
+		}
+		registryURL = strings.TrimRight(registryURL, "/")
+		switch cfg.FXRateSourceMode {
+		case "shadow":
+			kernelH.WithFXShadow(fxshadow.New(fxshadow.NewClient(registryURL, registryHTTP),
+				fxshadow.NewMetrics(prometheus.DefaultRegisterer), log, cfg.FXRateShadowTimeout))
+		case "registry":
+			hc := &http.Client{Timeout: cfg.FXRateRegistryTimeout}
+			if registryHTTP != nil {
+				clone := *registryHTTP
+				clone.Timeout = cfg.FXRateRegistryTimeout
+				hc = &clone
+			}
+			kernelH.WithFXRegistry(ref03.NewClient(registryURL, hc))
+			log.Warn("FX_RATE_SOURCE_MODE=registry: every conversion takes its rate from REF-03; a rate it does not hold refuses the conversion, and GL's own rate store takes no new rates")
+		}
+	}
+	log.Info("FX rate source configured", zap.String("mode", cfg.FXRateSourceMode))
 	handler.RegisterKernelRoutes(r, kernelH)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────
@@ -322,6 +377,27 @@ func main() {
 		}
 	}()
 
+	// The workload port (tracker TR-05d4b): the same router, over mutual TLS, to the services in WORKLOAD_CLIENTS
+	// presenting their own certificate-bound identity envelope, each limited to its handler.WorkloadRoutes. The gate
+	// fails closed: an envelope that cannot be verified, or whose session cannot be checked, is refused. The plaintext
+	// listener above is unaffected; the workload port only ever narrows what a caller can reach.
+	workloadCtx, cancelWorkload := context.WithCancel(context.Background())
+	defer cancelWorkload()
+	var workloadListener *mtlslistener.Listener
+	if cfg.WorkloadMTLSEnabled {
+		gate, err := workload.NewGate("general-ledger-svc", workload.SettingsFromEnv(), nil, log)
+		if err != nil {
+			log.Fatal("workload port: identity gate", zap.Error(err))
+		}
+		workloadListener = mtlslistener.Start(workloadCtx, mtlslistener.Options{
+			ServiceName:        "general-ledger-svc",
+			Port:               cfg.WorkloadMTLSPort,
+			ManagementURL:      cfg.MTLSManagementServiceURL,
+			BootstrapTokenPath: cfg.MTLSBootstrapTokenPath,
+			AllowedClients:     cfg.WorkloadClients,
+		}, workload.Handler(gate, handler.WorkloadRoutes(), r, log), log)
+	}
+
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	select {
@@ -336,6 +412,12 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("graceful shutdown failed", zap.Error(err))
 	}
+	if workloadListener != nil {
+		if err := workloadListener.Shutdown(shutdownCtx); err != nil {
+			log.Error("workload port: graceful shutdown failed", zap.Error(err))
+		}
+	}
+	cancelWorkload()
 	// Stop the relay after the server: requests finishing during Shutdown
 	// may still commit events. Anything not delivered stays in the outbox
 	// for the next process — stopping loses nothing.

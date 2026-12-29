@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000088 registers the three IP review pack constraint actions enforced by contract-lifecycle-svc. They are
+// Migration 000102 registers the three IP review pack constraint actions enforced by contract-lifecycle-svc. They are
 // deny-by-default and split into an author template and a certifier template.
 
-func TestMigration000088_IPReviewPackConstraintActionsDenyByDefaultAndSplit(t *testing.T) {
+func TestMigration000102_IPReviewPackConstraintActionsDenyByDefaultAndSplit(t *testing.T) {
 	ctx := context.Background()
 	var n int
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM permission_definitions
@@ -28,9 +28,9 @@ func TestMigration000088_IPReviewPackConstraintActionsDenyByDefaultAndSplit(t *t
 	require.Equal(t, 0, n, "no template holds author together with certify or retire")
 }
 
-func TestMigration000088_DownRemovesOnlyItsOwn(t *testing.T) {
+func TestMigration000102_DownRemovesOnlyItsOwn(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000088_register_ip_review_pack_constraint_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000102_register_ip_review_pack_constraint_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)

@@ -16,6 +16,7 @@ type stubStore struct {
 	items         map[string]*domain.ProposalItem
 	activePayable map[string]string // "source|payableID" -> itemID, only while active
 	events        map[string][]domain.ProposalEvent
+	claims        map[string][2]string // "tenant|key" -> {request hash, proposal id}; mirrors command_idempotency
 }
 
 func newStubStore() *stubStore {
@@ -24,6 +25,7 @@ func newStubStore() *stubStore {
 		items:         map[string]*domain.ProposalItem{},
 		activePayable: map[string]string{},
 		events:        map[string][]domain.ProposalEvent{},
+		claims:        map[string][2]string{},
 	}
 }
 
@@ -54,6 +56,29 @@ func (s *stubStore) CreateProposal(_ context.Context, tenantID string, req domai
 	s.proposals[p.ProposalID] = p
 	s.recordEvent(p, domain.EventProposalCreated, "", principalID)
 	return p, nil
+}
+
+// CreateProposalClaimed mirrors PgStore's ID-05 rule: a known key with the same hash replays the first proposal, with a
+// different hash it is a conflict, and an unknown key creates the proposal and records the claim.
+func (s *stubStore) CreateProposalClaimed(ctx context.Context, tenantID string, req domain.CreateProposalRequest, principalID, key, hash string) (*domain.PaymentProposal, bool, error) {
+	if key == "" {
+		return nil, false, domain.ErrIdempotencyKeyRequired
+	}
+	if tenantID == "" {
+		return nil, false, domain.ErrTenantRequired
+	}
+	if c, ok := s.claims[tenantID+"|"+key]; ok {
+		if c[0] != hash {
+			return nil, false, domain.ErrIdempotencyKeyConflict
+		}
+		return s.proposals[c[1]], true, nil
+	}
+	p, err := s.CreateProposal(ctx, tenantID, req, principalID)
+	if err != nil {
+		return nil, false, err
+	}
+	s.claims[tenantID+"|"+key] = [2]string{hash, p.ProposalID}
+	return p, false, nil
 }
 
 func (s *stubStore) FindProposal(_ context.Context, proposalID string) (*domain.PaymentProposal, error) {

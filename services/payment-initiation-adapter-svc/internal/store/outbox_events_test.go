@@ -4,6 +4,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -126,6 +127,15 @@ func TestPgStore_LegacyStub_OutcomeEventsWithCorrelation(t *testing.T) {
 			tenantID, a.AttemptID, "%"+suffix).Scan(&payload))
 		assert.True(t, strings.Contains(payload, correlationID),
 			"event %s must carry correlation id %s, payload: %s", suffix, correlationID, payload)
+		// Tracker PY-06: the payment's subject, which payment-status-svc checks a bank-statement line
+		// against. The amount is exact text, never a JSON number.
+		var env struct {
+			Data map[string]any `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(payload), &env))
+		assert.Equal(t, "15.0000", env.Data["amount"], suffix)
+		assert.Equal(t, "acct-src", env.Data["payer_account_ref"], suffix)
+		assert.Equal(t, a.IdempotencyKey, env.Data["end_to_end_id"], suffix)
 	}
 
 	submitted := prepare("legacy-submitted")

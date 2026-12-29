@@ -102,6 +102,7 @@ type fakeGateway struct {
 	subErr    error
 	getErr    error
 	payErr    error
+	lastIn    PrepareInput // the last instruction prepared (tracker PY-01: it must carry the approved hash)
 }
 
 func newFakeGateway() *fakeGateway {
@@ -112,6 +113,7 @@ func (f *fakeGateway) PrepareAttempt(_ context.Context, _ kit.Caller, in Prepare
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.prepares++
+	f.lastIn = in
 	if f.prepErr != nil {
 		return nil, f.prepErr
 	}

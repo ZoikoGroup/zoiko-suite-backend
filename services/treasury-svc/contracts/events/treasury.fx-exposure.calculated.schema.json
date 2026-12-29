@@ -1,10 +1,55 @@
 {
   "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.fx-exposure.calculated (treasury-svc, schema 1.0.0). OBSERVED contract inferred from 19 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
   "properties": {
+    "coverage": {
+      "description": "TR-17b1: every source class BNK-10 names (BANK_BALANCE, RECEIVABLE, PAYABLE, OBLIGATION, INTERCOMPANY, LOAN, FORECAST), COUNTED with its ACC-10 classification basis or NOT_INTEGRATED with a reason.",
+      "items": {
+        "properties": {
+          "classification": {
+            "type": "string"
+          },
+          "classification_basis": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "source_class": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "COUNTED",
+              "NOT_INTEGRATED"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_class",
+          "status"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "entity_functional_currency": {
+      "description": "TR-17b1: the legal entity's functional currency from REF-01 (tenant-entity-registry-svc). Absent on events emitted before TR-17b1; empty for a snapshot calculated before it.",
+      "type": "string"
+    },
+    "entity_functional_currency_source": {
+      "description": "TR-17b1: REF-01.",
+      "type": "string"
+    },
+    "entity_functional_currency_version": {
+      "description": "TR-17b1: the version of the legal entity record the functional currency was read from.",
+      "type": "integer"
+    },
     "exposure_currency": {
       "type": "string"
     },
     "functional_currency": {
+      "description": "The currency the figures are translated into: the reporting currency (TR-17b1 keeps the name; see reporting_currency).",
       "type": "string"
     },
     "has_stale_component": {
@@ -13,7 +58,28 @@
     "legal_entity_id": {
       "type": "string"
     },
+    "rate_basis": {
+      "description": "TR-17b1: what every bucket was translated at: REF03_SPOT, TREASURY_RECORDED (treasury's own untyped rate) or IDENTITY (exposure currency = reporting currency). None is a forward valuation.",
+      "enum": [
+        "REF03_SPOT",
+        "TREASURY_RECORDED",
+        "IDENTITY"
+      ],
+      "type": "string"
+    },
+    "reporting_currency": {
+      "description": "TR-17b1: the currency the figures are translated into, the one the caller asked for (same value as functional_currency). Absent on events emitted before TR-17b1.",
+      "type": "string"
+    },
     "snapshot_id": {
+      "type": "string"
+    },
+    "source_population_count": {
+      "description": "TR-17: number of items in the source population.",
+      "type": "integer"
+    },
+    "source_population_hash": {
+      "description": "TR-17: v1: sha256 of the source population (flows, bank balances, accounts without a balance). Absent on events emitted before TR-17.",
       "type": "string"
     },
     "status": {

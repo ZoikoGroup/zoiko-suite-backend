@@ -340,7 +340,7 @@ func (h *GovernanceHandler) RefreshStatus(w http.ResponseWriter, r *http.Request
 		writeProviderNotConfigured(w)
 		return
 	}
-	checker, can := adapter.(provider.StatusChecker)
+	checker, can := adapter.(provider.StateReporter)
 	if !can {
 		writeError(w, http.StatusNotImplemented, "the configured provider adapter cannot report envelope status")
 		return
@@ -350,7 +350,7 @@ func (h *GovernanceHandler) RefreshStatus(w http.ResponseWriter, r *http.Request
 		h.writeErr(w, err)
 		return
 	}
-	st, serr := checker.Status(r.Context(), provider.StatusRequest{
+	st, serr := checker.ReportState(r.Context(), provider.StatusRequest{
 		TenantID: middleware.GetTenantID(r.Context()), EnvelopeID: env.EnvelopeID, ExternalRef: env.ExternalRef,
 	})
 	status := strings.ToUpper(st.EnvelopeStatus)

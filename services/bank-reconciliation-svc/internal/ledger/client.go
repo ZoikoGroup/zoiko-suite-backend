@@ -17,10 +17,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
+	"math/big"
 	"net/http"
 	"net/url"
 	"time"
+
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
 
 var (
@@ -40,9 +42,11 @@ var (
 // all — without it every line looks alike and only magnitudes can be
 // compared.
 type JournalLine struct {
-	AccountCode  string  `json:"account_code"`
-	DebitAmount  float64 `json:"debit_amount"`
-	CreditAmount float64 `json:"credit_amount"`
+	AccountCode string `json:"account_code"`
+	// Exact (BR-01). general-ledger-svc writes its amounts as JSON numbers with
+	// every decimal place (up to 12); decoding them into float64 lost digits.
+	DebitAmount  exact.Decimal `json:"debit_amount"`
+	CreditAmount exact.Decimal `json:"credit_amount"`
 }
 
 // Journal mirrors the subset of general-ledger-svc's JournalWithLines fields
@@ -55,43 +59,37 @@ type Journal struct {
 	Lines         []JournalLine `json:"lines"`
 }
 
-// CashMovementCents returns the journal's SIGNED net movement on accountCode,
-// in cents: positive for money into the account (a net debit to it), negative
+// CashMovement returns the journal's SIGNED net movement on accountCode,
+// exactly: positive for money into the account (a net debit to it), negative
 // for money out (a net credit). The second return is false when the journal
 // does not touch that account at all, which is not the same as a movement of
 // zero — one means "this journal has nothing to do with this bank account",
 // the other means "it nets to nothing", and a caller must be able to tell
 // them apart.
 //
-// In cents, not float64, and compared exactly rather than within an epsilon.
-// The amounts are NUMERIC(18,2) at both ends; they are only ever float64 in
-// transit because that is what JSON gives us. 0.1+0.2 != 0.3 in binary
-// floating point, and this comparison decides whether money is declared
-// reconciled.
+// Exact, not cents (BR-01). The previous CashMovementCents rounded each side
+// to hundredths through float64, which dropped the third decimal of a
+// BHD/KWD/OMR amount and could not tell one cent apart near 1e14, so amounts
+// that differ were declared equal. This comparison decides whether money is
+// declared reconciled.
 //
-// This replaces NetAmount, which summed one side of the journal and so was
-// always positive — carrying no direction whatsoever. Comparing its magnitude
-// to a statement line's magnitude meant a 500.00 payment OUT reconciled
-// cleanly against a journal that moved 500.00 IN.
-func (j Journal) CashMovementCents(accountCode string) (int64, bool) {
-	var cents int64
+// This replaces NetAmount (before CashMovementCents), which summed one side
+// of the journal and so was always positive — carrying no direction
+// whatsoever. Comparing its magnitude to a statement line's magnitude meant a
+// 500.00 payment OUT reconciled cleanly against a journal that moved 500.00 IN.
+func (j Journal) CashMovement(accountCode string) (*big.Rat, bool) {
+	moved := new(big.Rat)
 	var touched bool
 	for _, l := range j.Lines {
 		if l.AccountCode != accountCode {
 			continue
 		}
 		touched = true
-		cents += toCents(l.DebitAmount) - toCents(l.CreditAmount)
+		moved.Add(moved, l.DebitAmount.Rat())
+		moved.Sub(moved, l.CreditAmount.Rat())
 	}
-	return cents, touched
+	return moved, touched
 }
-
-// ToCents converts a JSON-decoded money amount to exact cents. Rounding is
-// required because a decimal like 12.34 has no exact float64 representation,
-// so 12.34*100 can land on 1233.9999999999998 and truncate to 1233.
-func ToCents(v float64) int64 { return toCents(v) }
-
-func toCents(v float64) int64 { return int64(math.Round(v * 100)) }
 
 // Client is the narrow interface the handler depends on.
 type Client interface {

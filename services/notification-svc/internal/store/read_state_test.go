@@ -229,6 +229,47 @@ func TestPgStore_CountUnread(t *testing.T) {
 	}
 }
 
+// 17 Dec 2026: an in-app notice refused before it reached the inbox (the recipient
+// muted in-app for routine messages) is recorded FAILED. It was never delivered, so it
+// cannot be "unread": counting it would light the bell for a notice the person asked
+// not to get, and nothing they can do would clear it except reading a notice they muted.
+func TestPgStore_RefusedInAppIsNotUnread(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.New(pool, store.WithEventRegion("local"))
+
+	ctx := tenantCtx("tenant-a")
+	delivered := newInApp("tenant-a", "employee-9", "corr-r1")
+	refused := newInApp("tenant-a", "employee-9", "corr-r2")
+	for _, n := range []*domain.Notification{delivered, refused} {
+		if _, err := s.CreateNotification(ctx, n); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+	}
+	at := time.Now().UTC()
+	if err := s.CompleteDelivery(ctx, delivered.NotificationID, "SENT", "", "in-app", &at, "corr-r1", domain.AttemptMeta{}); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	if err := s.CompleteDelivery(ctx, refused.NotificationID, "FAILED", "NCD-010 CHANNEL_SUPPRESSED: the recipient muted IN_APP for routine messages", "", &at, "corr-r2", domain.AttemptMeta{}); err != nil {
+		t.Fatalf("refuse: %v", err)
+	}
+
+	if count, err := s.CountUnread(ctx, "employee-9"); err != nil || count != 1 {
+		t.Fatalf("unread = %d (%v), want 1: the refused notice is not unread", count, err)
+	}
+	list, err := s.ListNotifications(ctx, domain.ListFilter{RecipientPrincipalID: "employee-9", UnreadOnly: true, Limit: 100})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list) != 1 || list[0].NotificationID != delivered.NotificationID {
+		t.Fatalf("unread_only returned %d rows, want just the delivered one", len(list))
+	}
+	// The record itself stays readable: refusing a notice is evidence, not deletion.
+	all, err := s.ListNotifications(ctx, domain.ListFilter{RecipientPrincipalID: "employee-9", Limit: 100})
+	if err != nil || len(all) != 2 {
+		t.Fatalf("full list = %d rows (%v), want both", len(all), err)
+	}
+}
+
 func TestPgStore_ListNotifications_UnreadOnly(t *testing.T) {
 	pool := openTestPool(t)
 	s := store.New(pool, store.WithEventRegion("local"))

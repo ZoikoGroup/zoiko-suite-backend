@@ -38,6 +38,27 @@ func buildProviderEngine(pc config.ProviderConfig, st *store.PgStore) (*provider
 }
 
 // runSweeper releases attempts stuck in SUBMITTING by a process that died mid-call. It never resends.
+// runLegacySweeper releases attempts stuck in SUBMITTING on the default send path (no provider engine) to PENDING_UNKNOWN, exactly as
+// the engine's sweep does. Nothing is resent: whether the request reached the provider is what is unknown.
+func runLegacySweeper(ctx context.Context, st interface {
+	SweepStale(ctx context.Context, staleBefore time.Time, actor string) (int, error)
+}, staleAfter, every time.Duration, log *zap.Logger) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if n, err := st.SweepStale(ctx, time.Now().Add(-staleAfter), "legacy-sweeper"); err != nil {
+				log.Error("in-flight sweep failed", zap.Error(err))
+			} else if n > 0 {
+				log.Warn("released stale in-flight attempts to PENDING_UNKNOWN", zap.Int("count", n))
+			}
+		}
+	}
+}
+
 func runSweeper(ctx context.Context, e *providers.Engine, every time.Duration, log *zap.Logger) {
 	t := time.NewTicker(every)
 	defer t.Stop()

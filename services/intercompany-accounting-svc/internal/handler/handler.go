@@ -118,6 +118,9 @@ type Handler struct {
 	ledger         LedgerClient
 	entityRegistry EntityRegistryClient
 	log            *zap.Logger
+
+	// corrections is TR-05d2's store (tr05d2_corrections.go).
+	corrections CorrectionStore
 }
 
 func New(store Store, authz AuthZClient, ledger LedgerClient, log *zap.Logger) *Handler {
@@ -155,6 +158,13 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/close", h.ClosePair)
 		r.Get("/{id}/transitions", h.ListTransitions)
 		r.Get("/{id}/explanation", h.ExplainMismatch)
+		r.Post("/{id}/corrections", h.OpenCorrection)
+		r.Get("/{id}/corrections", h.ListEntryCorrections)
+	})
+	r.Route("/v1/intercompany/corrections", func(r chi.Router) {
+		r.Get("/", h.ListCorrections)
+		r.Get("/{correction_id}", h.GetCorrection)
+		r.Post("/{correction_id}/legs", h.RecordCorrectionLeg)
 	})
 }
 
@@ -242,8 +252,7 @@ func (h *Handler) CreateEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.authz.CheckAllowed(r.Context(), principalID, req.SourceLegalEntityID, actionCreateEntry); err != nil {
-		h.writeAuthzErr(w, err)
+	if !h.authorizeEntryCreate(w, r, principalID, req) { // a workload: tracker TR-05b1
 		return
 	}
 
@@ -257,6 +266,11 @@ func (h *Handler) CreateEntry(w http.ResponseWriter, r *http.Request) {
 	// attempt against a pair that was already created.
 	existing, err := h.store.GetEntryBySourceJournal(r.Context(), req.SourceJournalID)
 	if err == nil {
+		if workloadEntryReplayRefused(r.Context(), existing, req, pair.amount) {
+			writeError(w, http.StatusConflict, "source_journal_conflict",
+				"another pair is recorded for this journal; a workload gets back only its transfer's own pair")
+			return
+		}
 		writeJSON(w, http.StatusOK, existing)
 		return
 	}
@@ -282,6 +296,10 @@ func (h *Handler) CreateEntry(w http.ResponseWriter, r *http.Request) {
 		MatchStatus:              domain.MatchStatusUnmatched,
 		CreatedAt:                now,
 		UpdatedAt:                now,
+		CreatedByWorkload:        workloadOf(r.Context()),
+	}
+	if !h.workloadJournalPairable(w, r, tenantID, req) {
+		return
 	}
 
 	// A5/B15: resolve the governed tolerance version effective for this

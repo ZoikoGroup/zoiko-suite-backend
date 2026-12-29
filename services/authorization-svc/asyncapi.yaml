@@ -120,6 +120,8 @@ channels:
           - $ref: "#/components/messages/IdentitySubjectDisabled"
           - $ref: "#/components/messages/IdentitySubjectEnabled"
           - $ref: "#/components/messages/IdentitySubjectMerged"
+          - $ref: "#/components/messages/IdentitySupportContextAttached"
+          - $ref: "#/components/messages/IdentitySupportContextRevoked"
 
   zoiko.access-control.events:
     description: Owned by access-control-svc. Grant-graph changes invalidate cached grants; employment exits project TERMINATED.
@@ -437,6 +439,18 @@ components:
       name: identity.subject.merged
       title: IdentitySubjectMerged
       summary: "Re-point the duplicate's assignments to the survivor (IC-3)."
+      payload:
+        $ref: "#/components/schemas/Envelope"
+    IdentitySupportContextAttached:
+      name: identity.support_context.attached
+      title: IdentitySupportContextAttached
+      summary: "An approved identity support grant becomes a read-only support session limited to its subject (11 Dec 2026, migration 000049)."
+      payload:
+        $ref: "#/components/schemas/Envelope"
+    IdentitySupportContextRevoked:
+      name: identity.support_context.revoked
+      title: IdentitySupportContextRevoked
+      summary: "Revoke the support session made from the grant."
       payload:
         $ref: "#/components/schemas/Envelope"
     RoleCreated:

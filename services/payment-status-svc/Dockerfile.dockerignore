@@ -2,6 +2,8 @@
 *
 !payment-status-svc
 !eventing
+!identity-envelope
+!_contract
 payment-status-svc/deployments
 **/*_test.go
 **/.git

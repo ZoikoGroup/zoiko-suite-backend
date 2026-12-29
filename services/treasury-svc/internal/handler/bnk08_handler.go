@@ -27,6 +27,11 @@ func (h *Handler) writeCashPositionErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "invalid_transition", err.Error())
 	case errors.Is(err, domain.ErrCashPositionStaleCannotPublish):
 		writeError(w, http.StatusConflict, "stale_cannot_publish", err.Error())
+	case errors.Is(err, domain.ErrCashPositionRestrictionsUnknown):
+		writeError(w, http.StatusConflict, "restrictions_unknown", err.Error())
+	case errors.Is(err, domain.ErrCashPositionTranslationPartial):
+		// TR-08: a position that excludes balances it could not translate is never published.
+		writeError(w, http.StatusConflict, "translation_partial", err.Error())
 	case errors.Is(err, domain.ErrCashPositionScopeMismatch):
 		writeError(w, http.StatusConflict, "snapshot_scope_mismatch", err.Error())
 	default:
@@ -83,26 +88,28 @@ func (h *Handler) writeComposeErr(w http.ResponseWriter, err error) {
 // (RecalculateAndPublishCashPosition) rather than duplicated — a plain
 // context.Context dependency so none of those three call sites need an
 // *http.Request.
+//
+// TR-08 (directive T11): every active account counts, other currencies
+// translated at REF-03's SPOT rate (tr08_translation.go), and the pending
+// flows of every counted currency with them.
 func (h *Handler) composeCashPositionCtx(ctx context.Context, tenantID, legalEntityID, currencyCode string) (*domain.CashPositionCalculation, error) {
-	breakdown, bankSum, bankBalanceStale, err := h.composeBankBalancesCtx(ctx, legalEntityID, currencyCode)
+	asOf := time.Now().UTC()
+	tr, breakdown, bankSum, bankBalanceStale, err := h.composeTranslatedBankBalances(ctx, tenantID, legalEntityID, currencyCode, asOf)
 	if err != nil {
 		return nil, err
 	}
-
-	apSum, err := h.clients.GetPendingAPCommitments(ctx, tenantID, legalEntityID, currencyCode)
+	apSum, payrollSum, taxSum, err := h.translatedFlows(ctx, tr, tenantID, legalEntityID, currencyCode)
 	if err != nil {
-		return nil, &composeErr{http.StatusServiceUnavailable, "upstream_dependency_unavailable",
-			fmt.Errorf("accounts-payable-svc is unreachable; cash position cannot be calculated reliably: %w", err)}
+		return nil, err
 	}
-	payrollSum, taxSum, err := h.clients.GetOutstandingObligations(ctx, tenantID, legalEntityID, currencyCode)
-	if err != nil {
-		return nil, &composeErr{http.StatusServiceUnavailable, "upstream_dependency_unavailable",
-			fmt.Errorf("obligations-svc is unreachable; cash position cannot be calculated reliably: %w", err)}
+	fxVersion := ""
+	if len(tr.Rates) > 0 || tr.Partial() {
+		fxVersion = tr.PolicyVersion
 	}
-
 	return &domain.CashPositionCalculation{
 		BankBalance: bankSum, PendingAPCommitments: apSum, PayrollObligations: payrollSum, TaxLiabilities: taxSum,
-		AccountBreakdown: breakdown, HasStaleComponent: bankBalanceStale, AsOfTimestamp: time.Now().UTC(),
+		AccountBreakdown: breakdown, HasStaleComponent: bankBalanceStale, AsOfTimestamp: asOf,
+		FXRateVersion: fxVersion, Translation: tr,
 	}, nil
 }
 
@@ -184,56 +191,40 @@ func (h *Handler) composeBankBalancesCtx(ctx context.Context, legalEntityID, cur
 // (the consumer) logs and moves on rather than failing the whole delivery
 // — the real, non-zero bank balance is already durably on file by the
 // time this runs, and an explicit CalculateCashPosition/RefreshCashPosition
-// call (or the next accepted statement) will catch the snapshot up. A
-// snapshot is never published with a stale component — PublishCashPosition
-// Snapshot already refuses that; here it is simply skipped.
+// call (or the next accepted statement) will catch the snapshot up.
+//
+// TR-19: the store records the new position in one transaction
+// (Store.RecalculateCashPosition): it supersedes the latest snapshot,
+// carries that snapshot's restricted amount forward (before, this path
+// wrote 0 and counted restricted cash as available), and publishes the new
+// one unless a component is stale or missing. A stale one is left
+// CALCULATED and is what GetCashPosition then returns, with
+// has_stale_component set, so a reader sees that the position is stale
+// rather than an older figure presented as current.
 func (h *Handler) RecalculateAndPublishCashPosition(ctx context.Context, tenantID, legalEntityID, currencyCode, correlationID, actorID string) (*domain.CashPositionSnapshot, error) {
 	calc, err := h.composeCashPositionCtx(ctx, tenantID, legalEntityID, currencyCode)
 	if err != nil {
 		return nil, fmt.Errorf("compose cash position: %w", err)
 	}
-	available, err := domain.NetDecimals(calc.BankBalance, "0", calc.PendingAPCommitments, calc.PayrollObligations, calc.TaxLiabilities)
-	if err != nil {
-		return nil, fmt.Errorf("net cash position: %w", err)
-	}
-	calc.AvailableCash = available
-
-	prior, err := h.store.GetLatestCashPosition(ctx, tenantID, legalEntityID, currencyCode)
-	if err != nil {
-		return nil, fmt.Errorf("load prior cash position: %w", err)
-	}
-	params := domain.CalculateCashPositionParams{
+	snap, err := h.store.RecalculateCashPosition(ctx, domain.CalculateCashPositionParams{
 		TenantID: tenantID, LegalEntityID: legalEntityID, ReportingCurrency: currencyCode,
-		RestrictedAmount: "0", CorrelationID: correlationID, ActorPrincipalID: actorID,
-	}
-	var snap *domain.CashPositionSnapshot
-	if prior != nil && domain.CanSupersedeCashPosition(prior.Status) {
-		snap, err = h.store.RefreshCashPositionSnapshot(ctx, domain.RefreshCashPositionParams{CalculateCashPositionParams: params, PriorSnapshotID: prior.SnapshotID}, *calc)
-	} else {
-		snap, err = h.store.CreateCashPositionSnapshot(ctx, params, *calc)
-	}
+		CorrelationID: correlationID, ActorPrincipalID: actorID,
+	}, *calc)
 	if err != nil {
-		return nil, fmt.Errorf("persist cash position snapshot: %w", err)
+		return nil, fmt.Errorf("record recalculated cash position: %w", err)
 	}
-	if calc.HasStaleComponent {
-		// The doc's own "never silently carry forward old bank balance as
-		// current" rule: a snapshot calculated from a stale/partial bank
-		// balance is left CALCULATED, not PUBLISHED — GetCashPosition still
-		// serves the prior PUBLISHED one (if any) rather than this one.
-		return snap, nil
-	}
-	published, err := h.store.PublishCashPositionSnapshot(ctx, domain.PublishCashPositionParams{TenantID: tenantID, SnapshotID: snap.SnapshotID, ActorPrincipalID: actorID})
-	if err != nil {
-		return nil, fmt.Errorf("publish cash position snapshot: %w", err)
-	}
-	return published, nil
+	return snap, nil
 }
 
 type calculateCashPositionRequest struct {
-	LegalEntityID     string         `json:"legal_entity_id"`
-	ReportingCurrency string         `json:"reporting_currency"`
-	RestrictedAmount  domain.Decimal `json:"restricted_amount"`
-	CorrelationID     string         `json:"correlation_id"`
+	LegalEntityID     string `json:"legal_entity_id"`
+	ReportingCurrency string `json:"reporting_currency"`
+	// RestrictedAmount is accepted for compatibility and recorded as
+	// declared_restricted_amount only (TR-09, directive T12: legacy values
+	// are "non-authoritative draft metadata"). The position deducts the
+	// governed restriction records, never this.
+	RestrictedAmount domain.Decimal `json:"restricted_amount"`
+	CorrelationID    string         `json:"correlation_id"`
 }
 
 // CalculateCashPosition handles POST /v1/treasury/cash-position/calculate
@@ -250,12 +241,11 @@ func (h *Handler) CalculateCashPosition(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "missing_fields", "legal_entity_id and reporting_currency are required")
 		return
 	}
-	if req.RestrictedAmount == "" {
-		req.RestrictedAmount = "0"
-	}
-	if _, err := domain.ValidateNonNegativeMoney(req.RestrictedAmount); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_amount", err.Error())
-		return
+	if req.RestrictedAmount != "" {
+		if _, err := domain.ValidateNonNegativeMoney(req.RestrictedAmount); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_amount", err.Error())
+			return
+		}
 	}
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
 	principalID, ok := h.requirePrincipal(w, r)
@@ -270,16 +260,10 @@ func (h *Handler) CalculateCashPosition(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	available, err := domain.NetDecimals(calc.BankBalance, req.RestrictedAmount, calc.PendingAPCommitments, calc.PayrollObligations, calc.TaxLiabilities)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "invalid_amount", err.Error())
-		return
-	}
-	calc.AvailableCash = available
 
 	snap, err := h.store.CreateCashPositionSnapshot(r.Context(), domain.CalculateCashPositionParams{
 		TenantID: tenantID, LegalEntityID: req.LegalEntityID, ReportingCurrency: req.ReportingCurrency,
-		RestrictedAmount: req.RestrictedAmount, CorrelationID: req.CorrelationID, ActorPrincipalID: principalID,
+		DeclaredRestrictedAmount: req.RestrictedAmount, CorrelationID: req.CorrelationID, ActorPrincipalID: principalID,
 	}, *calc)
 	if err != nil {
 		h.writeCashPositionErr(w, err)
@@ -309,12 +293,11 @@ func (h *Handler) RefreshCashPosition(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_fields", "legal_entity_id and reporting_currency are required")
 		return
 	}
-	if req.RestrictedAmount == "" {
-		req.RestrictedAmount = "0"
-	}
-	if _, err := domain.ValidateNonNegativeMoney(req.RestrictedAmount); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_amount", err.Error())
-		return
+	if req.RestrictedAmount != "" {
+		if _, err := domain.ValidateNonNegativeMoney(req.RestrictedAmount); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_amount", err.Error())
+			return
+		}
 	}
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
 	principalID, ok := h.requirePrincipal(w, r)
@@ -329,12 +312,6 @@ func (h *Handler) RefreshCashPosition(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	available, err := domain.NetDecimals(calc.BankBalance, req.RestrictedAmount, calc.PendingAPCommitments, calc.PayrollObligations, calc.TaxLiabilities)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "invalid_amount", err.Error())
-		return
-	}
-	calc.AvailableCash = available
 
 	// One transaction: the new snapshot exists only if the prior one (when
 	// given) was superseded by it, and the prior one must be for this same
@@ -342,7 +319,7 @@ func (h *Handler) RefreshCashPosition(w http.ResponseWriter, r *http.Request) {
 	snap, err := h.store.RefreshCashPositionSnapshot(r.Context(), domain.RefreshCashPositionParams{
 		CalculateCashPositionParams: domain.CalculateCashPositionParams{
 			TenantID: tenantID, LegalEntityID: req.LegalEntityID, ReportingCurrency: req.ReportingCurrency,
-			RestrictedAmount: req.RestrictedAmount, CorrelationID: req.CorrelationID, ActorPrincipalID: principalID,
+			DeclaredRestrictedAmount: req.RestrictedAmount, CorrelationID: req.CorrelationID, ActorPrincipalID: principalID,
 		},
 		PriorSnapshotID: req.PriorSnapshotID,
 	}, *calc)

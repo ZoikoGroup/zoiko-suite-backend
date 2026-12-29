@@ -20,6 +20,7 @@ type stubStore struct {
 	reconciledEvents  map[string]map[string]bool // instruction_id -> provider_event_ref -> applied
 	events            map[string][]domain.RunEvent
 	accounting        map[string][]*store.AccountingRequest // run_id -> posting requests
+	claims            map[string][2]string                  // "tenant|key" -> {request hash, run id}; mirrors command_idempotency
 
 	// control-population stub state
 	popTenant string
@@ -37,7 +38,40 @@ func newStubStore() *stubStore {
 		reconciledEvents:  map[string]map[string]bool{},
 		events:            map[string][]domain.RunEvent{},
 		accounting:        map[string][]*store.AccountingRequest{},
+		claims:            map[string][2]string{},
 	}
+}
+
+// ReplayCreateRun and CreateRunClaimed mirror PgStore's ID-06 rule: a known key with the same hash replays the run,
+// with another hash it is a conflict, and an unknown key creates the run and records the claim.
+func (s *stubStore) ReplayCreateRun(_ context.Context, tenantID, key, hash string) (*domain.PaymentRun, []domain.RunInstruction, bool, error) {
+	if tenantID == "" {
+		return nil, nil, false, domain.ErrTenantRequired
+	}
+	c, ok := s.claims[tenantID+"|"+key]
+	if !ok {
+		return nil, nil, false, nil
+	}
+	if c[0] != hash {
+		return nil, nil, false, domain.ErrIdempotencyKeyConflict
+	}
+	var out []domain.RunInstruction
+	for _, id := range s.instructionsByRun[c[1]] {
+		out = append(out, *s.instructions[id])
+	}
+	return s.runs[c[1]], out, true, nil
+}
+
+func (s *stubStore) CreateRunClaimed(ctx context.Context, tenantID string, req domain.CreateRunRequest, instructions []domain.RunInstruction, principalID, key, hash string) (*domain.PaymentRun, []domain.RunInstruction, bool, error) {
+	if run, out, found, err := s.ReplayCreateRun(ctx, tenantID, key, hash); err != nil || found {
+		return run, out, found, err
+	}
+	run, out, err := s.CreateRun(ctx, tenantID, req, instructions, principalID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	s.claims[tenantID+"|"+key] = [2]string{hash, run.RunID}
+	return run, out, false, nil
 }
 
 // QueryUnappliedSupplierPayments records the query it was given and returns the configured page.
@@ -85,7 +119,7 @@ func (s *stubStore) CreateRun(_ context.Context, tenantID string, req domain.Cre
 		created := domain.RunInstruction{
 			InstructionID: uuid.New().String(), TenantID: run.TenantID, RunID: run.RunID,
 			AuthorizationID: ins.AuthorizationID, AuthorizationFingerprint: ins.AuthorizationFingerprint,
-			PayeeRef: ins.PayeeRef, NetAmount: ins.NetAmount,
+			PayeeRef: ins.PayeeRef, NetAmount: ins.NetAmount, NetAmountText: ins.NetAmountText,
 			Currency: ins.Currency, Status: domain.InstructionPending, CreatedAt: now,
 		}
 		for _, p := range ins.Payables {

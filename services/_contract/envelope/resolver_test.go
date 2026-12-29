@@ -264,3 +264,43 @@ func TestResolveRefusesEmptyTenant(t *testing.T) {
 		t.Fatalf("err = %v, want ErrTenantNotResolvable before any network call", err)
 	}
 }
+
+// RG-3: a resolver built for a service names that service on every registry
+// read (X-Workload-Id), keeps the actor for attribution, and sends no workload
+// when none was named.
+func TestWithWorkloadNamesTheServiceOnEveryRead(t *testing.T) {
+	var workloads, actors []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		workloads = append(workloads, r.Header.Get(HeaderWorkloadID))
+		actors = append(actors, r.Header.Get(HeaderActorSubjectID))
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/tenants/tenant-01":
+			_, _ = w.Write([]byte(activeTenant))
+		case "/v1/entities/entity-01":
+			_, _ = w.Write([]byte(gbEntity))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	rs := NewResolverWithHTTPClient(srv.URL, srv.Client()).WithWorkload("general-ledger-svc")
+	if _, err := rs.Resolve(context.Background(), envFor("tenant-01", "entity-01")); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(workloads) != 2 || workloads[0] != "general-ledger-svc" || workloads[1] != "general-ledger-svc" {
+		t.Fatalf("X-Workload-Id on the tenant and entity reads = %q, want the service on both", workloads)
+	}
+	if actors[0] != "user-01" {
+		t.Fatalf("actor not kept for attribution: %q", actors[0])
+	}
+
+	workloads = nil
+	if _, err := NewResolver(srv.URL).Resolve(context.Background(), envFor("tenant-01", "")); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(workloads) != 1 || workloads[0] != "" {
+		t.Fatalf("a resolver with no workload sent X-Workload-Id %q", workloads)
+	}
+}

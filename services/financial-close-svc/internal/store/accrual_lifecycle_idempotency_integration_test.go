@@ -95,21 +95,26 @@ func TestPgStore_AmendAccrual_RetryUnderSameKeyReplays_RealDB(t *testing.T) {
 		t.Fatalf("approve: %v", err)
 	}
 
+	// Since tracker PC-06 an amend records a request; a retry under the same key returns that request, not a second one.
 	key := uuid.NewString()
-	if replay, err := s.AmendAccrualSchedule(ctx, sch, 2400, 12, key, testRequestHash); err != nil || replay {
+	first := pc06NewAmendment(domain.ScheduleKindAccrual, sch.ScheduleID, 2400, 12, "preparer-1")
+	if replay, err := s.RequestScheduleAmendment(domain.WithExpectedVersion(ctx, sch.Version), first, key, testRequestHash); err != nil || replay {
 		t.Fatalf("first amend: replay=%v err=%v", replay, err)
 	}
-	if sch.TotalAmount != 2400 || sch.PeriodCount != 12 {
-		t.Fatalf("amend did not land: %+v", sch)
+	if first.Status != domain.AmendmentStatusPendingApproval || first.TotalAmount != 2400 || first.PreviousTotalAmount != 900 {
+		t.Fatalf("amend did not record the request: %+v", first)
 	}
 
-	retrySch := &domain.AccrualSchedule{ScheduleID: sch.ScheduleID}
-	replay, err := s.AmendAccrualSchedule(ctx, retrySch, 2400, 12, key, testRequestHash)
+	retry := pc06NewAmendment(domain.ScheduleKindAccrual, sch.ScheduleID, 2400, 12, "preparer-1")
+	replay, err := s.RequestScheduleAmendment(domain.WithExpectedVersion(ctx, sch.Version+5), retry, key, testRequestHash)
 	if err != nil || !replay {
 		t.Fatalf("retried amend: want replay, got replay=%v err=%v", replay, err)
 	}
-	if retrySch.TotalAmount != 2400 || retrySch.PeriodCount != 12 {
-		t.Fatalf("replay did not return the amended shape: %+v", retrySch)
+	if retry.AmendmentID != first.AmendmentID || retry.TotalAmount != 2400 {
+		t.Fatalf("replay did not return the first request: %+v", retry)
+	}
+	if list, err := s.ListScheduleAmendments(ctx, domain.ScheduleKindAccrual, sch.ScheduleID); err != nil || len(list) != 1 {
+		t.Fatalf("one request recorded: %d %v", len(list), err)
 	}
 }
 
@@ -123,7 +128,7 @@ func TestPgStore_CancelAccrual_RetryUnderSameKeyReplays_RealDB(t *testing.T) {
 	}
 
 	key := uuid.NewString()
-	if replay, err := s.CancelAccrualSchedule(ctx, sch, "canceller-1", key, testRequestHash, now); err != nil || replay {
+	if replay, err := s.CancelAccrualSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, "canceller-1", key, testRequestHash, now); err != nil || replay {
 		t.Fatalf("first cancel: replay=%v err=%v", replay, err)
 	}
 	if sch.Status != domain.AccrualStatusCancelled {
@@ -134,7 +139,7 @@ func TestPgStore_CancelAccrual_RetryUnderSameKeyReplays_RealDB(t *testing.T) {
 	// CANCELLED (which a fresh attempt must refuse — see the "new key"
 	// case in TestPgStore_TransitionsWithSetClause_ApplyAgainstRealDB).
 	retrySch := &domain.AccrualSchedule{ScheduleID: sch.ScheduleID}
-	replay, err := s.CancelAccrualSchedule(ctx, retrySch, "canceller-1", key, testRequestHash, now)
+	replay, err := s.CancelAccrualSchedule(domain.WithExpectedVersion(ctx, retrySch.Version), retrySch, "canceller-1", key, testRequestHash, now)
 	if err != nil || !replay {
 		t.Fatalf("retried cancel: want replay, got replay=%v err=%v", replay, err)
 	}

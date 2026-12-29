@@ -235,6 +235,22 @@ func TestAU09_ActivationLinkSingleUse(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "link_invalid")
 }
 
+// A password the policy refuses is the person's to fix: 400 with the rule,
+// not the 500 it answered before ErrPolicy was mapped.
+func TestAU09_ActivationPolicyRefusalIs400(t *testing.T) {
+	st := &mockLifecycleStore{
+		consumeTok: &domain.CredentialToken{TenantID: "tenant-a", PrincipalID: "p-1"},
+		detail:     &store.PrincipalDetail{Principal: domain.Principal{PrincipalID: "p-1", Email: "p1@zoiko.io", DisplayName: "P One"}},
+	}
+	r := lifecycleRouter(newLifecycleService(st), &permittingAuthz{})
+
+	w := postLifecycle(t, r, "/v1/account/activate", "tenant-a", "", map[string]any{"token": "fresh-token", "password": "short"}) // gitleaks:allow -- test fixture password, not a secret
+
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "password_policy")
+	assert.Contains(t, w.Body.String(), "12")
+}
+
 func TestAU09_ResetRequesterCannotApprove(t *testing.T) {
 	fx := newMFAFixture(t)
 	st := &mockLifecycleStore{getResetReq: &domain.PasswordResetRequest{

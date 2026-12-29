@@ -26,10 +26,10 @@ durable `PrepareAttempt` followed by `SubmitAttempt` (B1), and
 five queries now exist (`ListPaymentAttempts` closed A1). The attempt row
 is committed before any provider call, is immutable in its protected fields,
 reuses one idempotency key for every retry, and a timeout becomes
-`PENDING_UNKNOWN`, never `REJECTED`. The material gaps are that the
-authorized subject is never bound to the request's payer/payee/amount/
-currency/date (A2), the default send path has no durable in-flight CAS (A3),
-and the stored evidence is far thinner than the contract (A4). Roughly 80% of
+`PENDING_UNKNOWN`, never `REJECTED`. The authorized subject is now bound to
+the request's payer/payee/amount/currency/date (A2 closed, B14). The
+remaining material gap is that the stored evidence is far thinner than the
+contract (A4). Roughly 80% of
 BNK-06.
 
 The INT-07 provider engine (`PROVIDER_ADAPTERS_ENABLED=true`) is materially
@@ -87,7 +87,13 @@ A later pass closed A6.
   tenant's row, which is now enforced twice instead of once. Covered by
   `TestPgStore_FindAttempt_FindByIdempotencyKey_ListEvents_ScopeByTenant`.
 - **A2. The authorized subject is not bound to the attempt's protected
-  fields.** This is the largest gap. `PrepareAttempt` re-fetches the upstream
+  fields. — Closed (tracker PY-01, B14).** Every attempt must now name its
+  authorization source; each source's live record returns the approved
+  subject, and any difference from the request is refused 422 before the
+  row is inserted. One live attempt per authorized subject is enforced by a
+  unique index. The original finding is kept below for the record.
+
+  *Original finding:* this was the largest gap. `PrepareAttempt` re-fetches the upstream
   authorization and compares only the opaque `ProposalFingerprint` string
   (`clients/authorization.go`, `clients/treasury.go`). It never recomputes a
   fingerprint over the request, and it never compares the request's
@@ -117,7 +123,7 @@ A later pass closed A6.
   local patch. Until then, `PrepareAttempt` should not be treated as proof
   that the stored subject is the approved one.
 - **A3. The legacy (default) send path has no durable in-flight state and no
-  reconcile-before-resend.** `SubmitAttempt`/`RetrySameAttempt` read the
+  reconcile-before-resend. — Durable in-flight state closed 2026-12-11 (B12); reconcile-before-resend still needs a provider query (PY-04/PY-05).** `SubmitAttempt`/`RetrySameAttempt` read the
   attempt, check `PREPARED`/`PENDING_UNKNOWN`, and call
   `provideradapter.Client.Submit`; only after the call returns does
   `MarkSubmitted`/`MarkPendingUnknown`/`MarkRejected` write the outcome. Two
@@ -183,6 +189,13 @@ A later pass closed A6.
   command's request contract and downstream event flow; it needs a policy
   decision (and, for a manual finality assertion, the BNK-07 exceptional
   workflow).
+  *Update 2026-12-18 (tracker PY-03, B16):* the evidence reference, the
+  recorded resolver, the creator/resolver separation and the outcome event are
+  now built. Still open: a second approver (a two-step resolution), which is a
+  policy decision, and a check of the evidence against the provider itself.
+  *Update 2026-12-19 (CTO directive ZS-FIN-CTO-002 P1, B17):* the second
+  approver is built: one person proposes, a second confirms or declines.
+  Still open: checking the evidence against the provider (PY-04/PY-05).
 - **A6. Money is `float64` in the API and the legacy path can persist a
   rounded amount.** — Closed (B11). `PrepareAttemptRequest.Amount` and
   `PaymentInitiationAttempt.Amount` were `float64`; the column is
@@ -318,7 +331,8 @@ A later pass closed A6.
   because the spec's BNK-06 event list has no `PaymentCancelled` or
   ambiguity-resolved event; A5 argues that resolution should nevertheless
   produce `PaymentSubmitted`/`PaymentSubmissionRejected`, which is a
-  downstream contract decision.
+  downstream contract decision. *Update 2026-12-18 (B16):* resolution now
+  does produce them; `CancelBeforeSubmission` is unchanged.
 - **B7. Read authorization requires `X-Principal-Id` and fails closed.**
   The service already required a principal for every write. Reads now do the
   same: missing header is 401, authorization-service denial is 403, and an
@@ -333,9 +347,9 @@ A later pass closed A6.
   When it is true, `PrepareAttempt` re-fetches the account from treasury-svc
   and requires `account_status == ACTIVE` and
   `is_ownership_verified == true` in the same tenant; a non-200, transport
-  error or decode failure is 503, never "assume good". The account's
-  legal-entity ownership is not compared with `legal_entity_id`; that is
-  part of A2.
+  error or decode failure is 503, never "assume good". Since PY-01 the
+  account must also be owned by the request's `legal_entity_id` (422
+  otherwise).
 - **B9. The INT-07 engine is an optional, stronger path.** With
   `PROVIDER_ADAPTERS_ENABLED=true`, `PrepareAttempt` can bind a provider
   key, rail and connector; the engine refuses uncertified/mismatched
@@ -393,3 +407,226 @@ A later pass closed A6.
   either event type in this repository, and no existing test asserted the
   payloads' exact key set, so this was a safe, self-contained fix — not a
   producer redesign.
+- **B12. The default send path puts an attempt in flight by compare-and-set before the provider is called (tracker PY-02, closes
+  A3's durable-in-flight part; no migration: `SUBMITTING` and `in_flight_since` exist since INT-07's 000006).** `SubmitAttempt` and
+  `RetrySameAttempt` without the provider engine now call `BeginLegacySend` first: one UPDATE moves the attempt from the status the
+  caller read (only PREPARED, or PENDING_UNKNOWN for a retry) to SUBMITTING with `in_flight_since`, and records
+  `PROVIDER_SEND_STARTED`. Only its winner calls the provider; a loser answers 409 and sends nothing (eight concurrent claims on one
+  attempt: one winner). The outcome marks now accept SUBMITTING and clear `in_flight_since`. A process that dies between the claim
+  and the outcome leaves a durable SUBMITTING row, never PREPARED, so nothing sends it again; the sweeper (now also run when the engine
+  is off, `PROVIDER_STALE_AFTER`/`PROVIDER_SWEEP_INTERVAL`) releases it to PENDING_UNKNOWN, after which exactly one retry can claim it.
+  Still open: the retry from PENDING_UNKNOWN resends without asking the provider first, because the default adapter interface has
+  only `Submit` (no status query); it carries the attempt's own idempotency key every time, so a provider that dedupes on it does not
+  execute it twice. Real reconcile-before-resend needs a provider query (PY-04/PY-05). Tests: `internal/store/legacy_send_test.go`
+  (real Postgres as the unprivileged role: one sender of eight, outcome recorded from SUBMITTING, no send from SUBMITTED, a crashed send
+  is not resendable, swept to PENDING_UNKNOWN, one retry claims it) and `TestSubmitAttempt_LostInFlightClaimSendsNothing` (handler), with
+  mutations of the claim and of the allowed start statuses caught.
+- **B13. The outcome events carry the payment's subject (tracker PY-06).** PAYMENT_SUBMITTED, PAYMENT_SUBMISSION_AMBIGUOUS,
+  PAYMENT_SUBMISSION_REJECTED and the quarantined event now also carry `amount` (the exact column text as a JSON string, never a
+  number), `payer_account_ref` (the treasury-svc bank account id) and `end_to_end_id` (the idempotency key, which the provider engine
+  sends as the end-to-end identification). payment-status-svc keeps these so a bank-statement transaction can be checked against the
+  payment it claims to settle. Choices a reviewer may reverse: (1) the fields are additive and the schemas under `contracts/events`
+  list them as required, since every emitter now writes them; (2) `end_to_end_id` is the value a bank is expected to echo on the
+  statement. No real bank has confirmed that (PY-05), so the matching side treats it as an assumption. Also fixed: the in-flight
+  sweeper's PAYMENT_SUBMISSION_AMBIGUOUS carried only `{attempt_id, reason}`, without `source_reference`, so payment-status-svc
+  refused it as malformed and a swept attempt never reached PENDING_UNKNOWN there; it now carries the same payload as every other
+  ambiguous event. Tests: `TestPgStore_LegacyStub_OutcomeEventsWithCorrelation` checks the three fields on all four events, and the
+  suite's event contract check validates every emitted event against the updated schemas (71 events, 0 problems).
+- **B14. Each attempt is bound to the subject its authorization approved (tracker PY-01, closes A2).** `PrepareAttempt` now:
+  (1) refuses an empty `AuthorizationSource` (400). The old "empty source skips the check" path is gone; every caller names one of
+  `PAYMENT_AUTHORIZATION_SVC`, `TREASURY_SVC`, `PAYROLL_RUN_SVC` or the new `ACCOUNTS_RECEIVABLE_SVC`. (2) re-reads the source's live
+  record and gets back the approved subject: legal entity, paying account, payee, amount, currency and (where the source has one)
+  execution date. AP: the AP-10 authorization (APPROVED/CONSUMED, fingerprint equal) and then its AP-09 proposal from
+  payment-proposal-svc (FROZEN, live fingerprint equal to the authorization's, same legal entity); the amount is the exact sum of the
+  payee's active items in the proposal, and a payee that is not in the proposal is a mismatch. Treasury: the transfer fingerprint
+  endpoint now also returns source/target account, amount and currency, and (treasury TR-15, 2026-12-17) `value_date`: when
+  present it is the approved execution date and is bound like payroll's; it is empty only for a transfer created before
+  treasury bound one, and a value that is not a date is 503. Payroll: the instruction fingerprint endpoint returns a
+  `subject` only while the instruction still re-derives its approved fingerprint. AR: the new query
+  `getRefundPaymentSubject` returns the subject only while the refund still re-derives its approved binding hash, and only
+  SUBMITTED or UNKNOWN refunds are accepted (AR moves the refund to SUBMITTED under its row lock before it prepares; UNKNOWN is its
+  crash-recovery re-prepare). (3) compares field by field (`domain.SubjectDifferences`): amounts exactly as decimals, currency
+  case-insensitively, the date as a UTC day; any difference is 422 and lists the fields. A missing or unreadable subject is 503,
+  never "assume good". (4) the paying account must belong to the request's legal entity (B8). (5) migration 000010 adds
+  `uq_payment_initiation_attempts_live_authorized_subject`: at most one PREPARED / SUBMITTING / PENDING_UNKNOWN / SUBMITTED attempt
+  per (tenant, source, authorization id, payee). A second prepare with a different idempotency key is 409; the same key is the
+  normal idempotent replay. REJECTED, QUARANTINED and CANCELLED free the subject so a corrected attempt can be prepared. The
+  migration refuses to apply if live duplicates already exist (it names the count) rather than guessing which one to keep.
+  Choices a reviewer may reverse: (a) for AP, one authorization pays each payee once, as the sum of that payee's items; a proposal
+  that should pay one payee in several separate payments would need a per-item subject. (b) Legacy rows with an empty source are
+  outside the index (they predate the rule). **Rollout order:** the upstream services (payment-authorization-svc needs no change;
+  payment-proposal-svc, treasury-svc, payroll-run-svc, accounts-receivable-svc) must be deployed before or with this adapter. An old
+  upstream returns no subject, and the adapter then refuses with 503 (fail closed), so deploying the adapter first stops payments
+  rather than letting an unbound one through. New config: `PAYMENT_PROPOSAL_SERVICE_URL`, `ACCOUNTS_RECEIVABLE_SERVICE_URL`. Tests:
+  `domain/subject_test.go`, `clients/subject_clients_test.go`, `handler/authorized_subject_test.go` (each field, each source),
+  `store/live_subject_test.go` (integration: one payment per approval, a refusal frees it, 8 concurrent prepares give 1 winner,
+  legacy rows unaffected, the migration's duplicate guard).
+- **B15. A treasury transfer is accepted from the status treasury sends it from (tracker XC-16, 2026-12-18).** Treasury sends a
+  same-entity transfer from APPROVED and a cross-entity transfer only once AUTHORIZED (its second control; treasury refuses to
+  execute a cross-entity transfer that is only APPROVED). `AuthorizedTransferSubject` accepted APPROVED only, so every
+  cross-entity treasury payment was refused here with a fingerprint mismatch (422): the fingerprint is computed over the
+  status, and treasury's own tests stub this service, so nothing failed. It also meant a direct call naming a cross-entity
+  transfer that was only APPROVED would have been accepted, skipping the authorization. The treasury fingerprint answer now
+  carries `is_cross_entity` (treasury B35), and the accepted status is exactly AUTHORIZED when it is true and APPROVED when it
+  is false; any other status is 422. A missing, null or non-boolean `is_cross_entity` is 503 (fail closed, never a guess).
+  **Rollout order:** treasury-svc before or with this adapter, as for B14: an older treasury sends no flag and every treasury
+  payment is then refused with 503 until it is deployed. Tests: `clients/xc16_cross_entity_test.go` (both classifications
+  against every status, the flag missing, null or not a boolean, a mismatched fingerprint), existing treasury fixtures now
+  carry the flag; treasury's `handler/xc16_bnk06_callback_test.go` makes the real callback in process with this rule.
+  Mutation checks: 6 of 6 caught across both services (including the original APPROVED-only rule).
+- **B16. Resolving an ambiguous attempt needs evidence, a different person, and tells downstream (tracker PY-03, 2026-12-18; closes
+  most of A5).** `ResolveAmbiguousSubmission` asserts what the provider did with an attempt left PENDING_UNKNOWN. Before, it took
+  an outcome and a free-text note, could be called by the payment's own creator, and published nothing, so payment-status-svc
+  never learned the outcome. Now:
+  (1) **Request** (PascalCase keys, as every request here): `ResolvedStatus` (`SUBMITTED` or `REJECTED_BEFORE_SUBMISSION`),
+  `Note` (why), `EvidenceRef` (what it rests on: a provider status query result, a statement line, a provider ticket) and, for
+  `SUBMITTED`, `ProviderRef` (the provider's payment id). All trimmed; any missing one is 400; `Note` is capped at 2000
+  characters and the references at 255.
+  (2) **Separation of duties:** the principal who created the payment cannot resolve it (403), applying BNK-07's rule "same
+  actor should not create payment and manually assert final settlement". Checked in the handler, mapped from the store, and
+  enforced by the database (`payment_attempts_resolver_not_creator`).
+  (3) **Recorded:** `resolution_evidence_ref` and `resolved_by_principal_id` are stored with the attempt (migration 000011) and
+  returned on reads. A resolution with no evidence or no resolver is refused by the database too
+  (`payment_attempts_resolution_has_evidence`). Both checks are `NOT VALID`: attempts resolved before this change keep their
+  missing evidence (they are terminal and cannot be rewritten anyway); every new resolution is checked. `SUBMITTED` also sets
+  `provider_request_id` and `submitted_at`; `REJECTED_BEFORE_SUBMISSION` sets `rejection_reason` to the note.
+  (4) **Published:** in the same transaction, the spec's own outcome event: `...attempt.submitted` / `PAYMENT_SUBMITTED` (with
+  `provider_ref`) or `...attempt.rejected` / `PAYMENT_SUBMISSION_REJECTED` (with `reason`), each marked `"resolution": "MANUAL"`
+  with `evidence_ref`, so a consumer can tell an asserted outcome from a provider-reported one. Both schemas list the two new
+  optional fields. payment-status-svc already moves PENDING_UNKNOWN to SUBMITTED on `PAYMENT_SUBMITTED`; on a rejection it
+  keeps the subject and changes no status (its existing B13 rule), see tracker PY-03b.
+  (5) **Retries:** the same resolution repeated by the same principal (same outcome, evidence and provider reference) returns
+  200 with the attempt; any other request on a resolved attempt is 409. Concurrent resolutions have one winner and one event.
+  **Not built (policy):** *(superseded 2026-12-19 by B17: the second approver is built)* a second approver (one person proposes, another confirms) for the BNK-07 "exceptional controlled
+  workflow", and checking the evidence against the provider (the default adapter has no status query, PY-04/PY-05). Both are
+  asked in `docs/architecture/cto-decision-request-round-2.md`. **Contract change:** a caller sending only `ResolvedStatus`
+  and `Note` now gets 400; no service in this repo calls the endpoint (it is an operator action). Tests:
+  `handler/py03_resolution_test.go` (every missing or oversized field, creator refused, stored values trimmed, both outcomes,
+  replay and its conflicts, permission), `store/py03_resolution_test.go` (as the unprivileged role: outcome events and their
+  payloads, terminal after resolution, creator refused with nothing published, raw UPDATEs refused by both checks, 8 concurrent
+  resolutions, another tenant, migration down and up over a legacy resolution). Mutation checks: 16 of 17 caught; the survivor
+  removes the handler's own creator check, which the store and database still enforce (same 403).
+  Added the same day (test types the first pass missed): failure (store or authorization-svc down: 503, nothing changes;
+  no principal: 401), recovery (a failed outbox write rolls the whole resolution back; the retry then publishes once;
+  `store/py03_resolution_test.go`), and integration with payment-status-svc: the exact envelopes this service's outbox
+  recorded for both manual outcomes are fixtures in `payment-status-svc/internal/paymentinit/testdata/` and go through
+  that service's real consumer (`py03_manual_resolution_test.go`). Load, measured once and not kept as a test: 400
+  resolutions by 20 workers on embedded Postgres 16 took 0.24 s (p50 6.5 ms, p99 122 ms), 0 errors, 400 events.
+- **B17. Resolving an ambiguous attempt is two people's: one proposes, a second confirms or declines (tracker PY-03, CTO
+  directive ZS-FIN-CTO-002 P1, 2026-12-19; supersedes B16's single resolver).** The directive chose option 2 for every
+  PENDING_UNKNOWN resolution, whatever the amount: "Independent resolver proposes ... second authorized reviewer must differ
+  from maker and proposer ... If inconclusive retain unknown and escalate ... Only after confirmation publish status once via
+  outbox; stable idempotency and payload digest." Now:
+  (1) **Propose.** `POST /bnk06/attempts/{id}/resolve-ambiguous` (same route and body as B16) no longer changes the attempt.
+  It records a proposal (`ambiguous_resolution_proposals`, migration 000012) with the outcome, note, evidence, provider
+  reference, the attempt's `send_count` and a SHA-256 `payload_digest` of exactly what was proposed, and answers **202** with
+  the proposal (`ProposalID`, `Status` `PENDING_REVIEW`, ...). The same proposer repeating the same proposal gets it back with
+  200; any other proposal while one is under review is 409. The payment's creator cannot propose (403). One proposal can be
+  under review per attempt, and one can be confirmed (unique indexes).
+  (2) **Review.** `POST .../resolution-proposals/{proposalID}/confirm` (no body) and `.../decline` (`{"Reason": "..."}`,
+  required, at most 2000 characters). The reviewer must be neither the payment's creator nor the proposer (403). Confirming
+  applies the outcome exactly as B16 did (status, evidence, provider reference, submission time or rejection reason), with
+  `resolved_by_principal_id` = the proposer and the new `resolution_confirmed_by_principal_id` = the reviewer, and publishes
+  the outcome event once, in the same transaction; its payload adds `resolution_proposal_id`, `resolution_digest`,
+  `proposed_by_principal_id` and `confirmed_by_principal_id`, and its actor is the reviewer. Declining ("inconclusive")
+  leaves the attempt PENDING_UNKNOWN, publishes nothing, and a new proposal can then be made. A decided proposal never
+  changes: a second confirm or decline by another reviewer is 409, a repeat by the same reviewer returns the decision (200).
+  `GET .../resolution-proposals` lists an attempt's proposals (PAYMENT_ATTEMPT_READ).
+  (3) **Stale evidence.** A proposal judges the send that preceded it. If the attempt was sent again after the proposal
+  (`send_count` moved), or is no longer PENDING_UNKNOWN, confirming is 409 and the proposal can only be declined.
+  (4) **Database.** The rules hold for any writer: proposer not creator (`sod_resolution_proposer_not_creator`), reviewer not
+  proposer (`sod_resolution_reviewer_not_proposer`) and not creator (`sod_resolution_reviewer_not_creator`), evidence present
+  (`resolution_proposal_has_evidence`), review fields consistent and a decline carrying its reason, proposal tenant equal to
+  the attempt's, no delete, no change after a decision and no change to what was proposed; and an attempt resolved from now
+  on must name its confirmed proposal and a confirmer who is neither its resolver nor its creator
+  (`payment_attempts_resolution_reviewed`, `NOT VALID` so attempts resolved by one person under B16 keep their history). The
+  000012 down migration is refused once any proposal exists.
+  (5) **Permission.** Proposing and reviewing are both `PAYMENT_ATTEMPT_RESOLVE`, the spec's single BNK-06 permission;
+  separation comes from the subjects, not from two actions. *A reviewer may want this reversed:* a separate review action
+  would let a role hold one without the other. Found while building this: `PAYMENT_ATTEMPT_READ`, `PAYMENT_ATTEMPT_RESOLVE`
+  and `PAYMENT_CANCEL_PRESUBMIT` were never registered in access-control-svc, so every check of them was denied outside
+  tests; access-control migration 000075 registers them (RESOLVE is HIGH). They still have to be granted to roles.
+  **Frontend impact:** resolve now answers 202 with a proposal, not the resolved attempt; the attempt view needs the
+  proposals list, and a second user's confirm or decline (with reason) actions; 403 for the creator or proposer as reviewer,
+  409 for stale or decided proposals.
+  **Not built:** checking the evidence against the provider ("authenticated bank/provider evidence"; the default adapter has
+  no status query, PY-04/PY-05), the escalation queue and ageing alerts for attempts left unknown (directive: "prioritize
+  provider inquiry automation, escalation queues and aging alerts"), and quarantining a conflicting replay (a conflicting
+  proposal or review is refused with 409 and nothing changes). Tests: `handler/py03_resolution_test.go` (propose changes
+  nothing until a second person confirms; rejection path; decline; idempotent proposal; permission on all four routes and
+  which action each checks; store outage at confirmation and recovery), `store/py03_resolution_test.go` (as the unprivileged role: confirmed outcome and its
+  payload once, creator/proposer refused, decline and re-propose, stale after a new send, every database rule by raw SQL
+  with valid controls, 6 concurrent proposers give one proposal and 8 concurrent reviewers one decision and at most one
+  event, another tenant, 000012 down refused and down/up over a one-person resolution, failed outbox write rolls the
+  confirmation back). payment-status-svc's PY-03 fixtures were re-captured from this outbox and pass its real consumer.
+  Mutation checks: 26 of 33 caught. Each of the 7 survivors removes one of two layers (a service check whose database rule,
+  unique index or guarded UPDATE still refuses the same thing with the same error); every such pair removed together is
+  caught.
+- **B18. P0 containment: the stub adapter never sends outside development, and an unknown outcome is never resent from
+  the legacy path (CTO directive ZS-FIN-CTO-003 P0: "Disable ... stub-to-production paths, blind retry of unknown
+  outcomes"; Q17: "Never resend UNKNOWN merely because a request timed out").**
+  1. **Stub.** With no live provider for an attempt, `submit` is refused with 503 `no_payment_provider` and nothing
+     changes (the attempt stays PREPARED, the stub is not called), unless `PAYMENT_STUB_PROVIDER_ALLOWED=true`, which
+     only local development (docker-compose, with a warning at start) and tests set.
+  2. **Retry.** `retry` of a PENDING_UNKNOWN attempt on the legacy path is refused with 409
+     `unknown_outcome_requires_resolution`, stub allowed or not: that path cannot ask the provider what it has. The
+     attempt is resolved from provider evidence by two people (`resolve-ambiguous`, B17). The provider-engine path is
+     unchanged: it asks the provider before any resend.
+  Errors carry `code` beside `error`. **Deploy:** never set `PAYMENT_STUB_PROVIDER_ALLOWED` in a real environment.
+  Tests: `internal/handler/r3_containment_test.go`; existing handler tests run as development (stub allowed); the retry
+  test now expects the refusal and an unchanged attempt.
+- **B19. Every refusal is an RFC 9457 problem document; a changed payment subject, an unknown outcome and an unverified
+  payer account carry their Banking §4 types (tracker TR-18b2c; ZS-API-001 §12, §33; ZS-SVC-E-001 §4).** Before: handlers
+  answered `{"error": <sentence>}` as `application/json`, and the two B18 refusals `{"error": <sentence>, "code": <code>}`;
+  unknown routes were chi's plain text. Now every refusal is `application/problem+json` with §12's members (`type`,
+  `title`, `status`, `detail`, `instance`, `code`, `request_id`, `correlation_id`, `retryable`) through the shared
+  `identity-envelope/apicontract`, in `internal/problem` (as treasury B52, bank-reconciliation B68, banking-connector B18).
+  (1) **Codes.** About 95 call sites name a stable code (`writeErrorCode`), among them `attempt_not_found`,
+  `invalid_transition`, `attempt_in_flight`, `submission_conflict`, `store_unavailable`, `invalid_amount`,
+  `idempotency_key_required`/`idempotency_key_conflict`, the authorization-source codes (`authorization_source_required`,
+  `authorization_source_unrecognized`, `authorization_fingerprint_required`, `authorization_source_unavailable`),
+  `segregation_of_duties` (creator, proposer or author acting on their own payment, resolution or profile), the resolution
+  review codes (`resolution_pending_review`, `resolution_proposal_decided`, `resolution_proposal_stale`,
+  `resolution_proposal_not_found`, `invalid_resolution`, `decline_reason_required`) and the provider-engine codes
+  (`provider_not_before`, `provider_circuit_open`, `connector_refused`, `provider_profile_unusable`, `credential_refused`,
+  `dependency_unavailable`, `profile_conflict`, `invalid_profile`, ...). The rest (field validation) keep `writeError`: a
+  lower_snake msg stays the code and a sentence becomes `detail` under the status's own code (`invalid_request`, ...).
+  `error` is kept and equals `code` (B18's two refusals had the sentence there; their codes `no_payment_provider` and
+  `unknown_outcome_requires_resolution` are unchanged).
+  (2) **§4 types (interim, reversible: a later mapping changes only `type`).** PAYMENT_SUBJECT_CHANGED:
+  `authorization_fingerprint_mismatch` (the fingerprint is not the live authorization record's, any source),
+  `authorized_subject_mismatch` (payer, payee, amount, currency or approved date differ; the differences stay in `detail`)
+  and `payload_changed` (the provider engine found the payload differs from the one first sent; it was one refusal with
+  "in flight" before and is now its own). PAYMENT_OUTCOME_UNKNOWN: `payment_outcome_unknown` when submit, cancel or
+  quarantine-precheck meets a PENDING_UNKNOWN attempt, and the legacy retry's `unknown_outcome_requires_resolution`. An
+  attempt still SUBMITTING is `attempt_in_flight`; any other refused step is `invalid_transition`. BANK_ACCOUNT_UNVERIFIED:
+  `payer_account_unverified` when treasury-svc says the payer account is not ACTIVE, ownership-verified and owned by the
+  legal entity (the caller's own `payer_account_verified=false` flag is `payer_account_unattested`, no type: it is not
+  treasury's verdict). `authorized_payment_in_flight` (another live attempt pays the same authorization) has no type: the
+  other attempt may be merely prepared, not of unknown outcome.
+  (3) **Plumbing.** `apicontract.RequestID` before chi's RequestID (one request id in the problem and the
+  `X-Request-Id`/`Zoiko-Request-Id` headers); `apicontract.CaptureRequest` inside the tenant group; unknown routes and wrong
+  methods answer `route_not_found`/`method_not_allowed`. The 202 "unresolved" answer of a provider send is not a refusal
+  and is unchanged.
+  (4) **Callers.** treasury-svc's `readAnswer` (tracker TR-18b2c, same change) now takes the code from `code`, then `error`,
+  and the sentence from `detail`, then `message`, reading members one by one; general-ledger-svc's `{"error","detail"}`
+  now also yields its detail. payment-run-svc and accounts-receivable-svc read only the status. No frontend caller.
+  **Found, not fixed (needs the service owner):** `middleware.TenantContext` does not refuse a request without
+  `X-Tenant-Id`, so a prepare without it stores an attempt with a NULL tenant, which the NULL-tenant legacy carve-out (A11,
+  migration 000003) then shows to every tenant. Behind the gateway the header is always set; a direct call is not.
+  Refusing it (401 `missing_tenant_scope`, as banking-connector does) needs the callers checked first.
+  **Deploy:** nothing to migrate. **Rollback:** revert. **Docker:** the Dockerfile copies `identity-envelope/` and
+  `_contract/` and the dockerignore admits them; pgx 5.9.2 to 5.10.0 through identity-envelope.
+  Tests: `internal/problem/problem_test.go` (every member, §4 type and title, retryable outages, no request, unknown routes
+  and methods, `CodeAndDetail` edge cases, the exact mapping, every coded call site lower_snake),
+  `internal/handler/tr18b2c_problem_test.go` (fingerprint and subject mismatches with nothing stored, the payer-account
+  refusal, submit/cancel/retry on PENDING_UNKNOWN leaving it unchanged, nine SUBMITTING/SUBMITTED/PREPARED conflicts, two
+  lost races (cancel, quarantine) as invalid_transition, a sentence as detail, missing principal and tenant, request and
+  correlation ids end to end),
+  `internal/handler/tr18b2c_engine_internal_test.go` (eleven engine errors, retryable on 429/503, the 202 left alone, writeError's
+  code-versus-sentence split);
+  treasury `internal/clients/tr18b2c_problem_answer_test.go` (eight body shapes). Mutation checks: 29 mutants over the §4 mapping, the problem writer, the
+  code split, the outcome-unknown / in-flight / invalid-transition choice and each call site using it, the engine's payload
+  split, the subject and payer-account sites and treasury's reader; 29 caught (four first-run survivors closed: a code
+  repeated as detail, a lost race answered on a generic code, and two orderings in treasury's reader; one anchor rewritten
+  after a build failure).

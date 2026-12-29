@@ -207,12 +207,42 @@ var registeredActionMigrations = []struct {
 		"GL_CERTIFICATION_FLAG_VIEW":        "STANDARD",
 		"GL_CERTIFICATION_FLAG_ACKNOWLEDGE": "HIGH",
 	}},
+	{"000072_register_read_actions", "access-control-svc", map[string]string{
+		"iam.role.read":          "STANDARD",
+		"iam.access_review.read": "STANDARD",
+	}},
+	{"000073_register_tenant_read_action", "tenant-entity-registry-svc", map[string]string{
+		"TENANT_READ": "STANDARD",
+	}},
+	{"000075_register_entity_and_master_data_read", "tenant-entity-registry-svc", map[string]string{
+		"ENTITY_READ":      "STANDARD",
+		"MASTER_DATA_READ": "STANDARD",
+	}},
+	// 000067 to 000070 were taken in parallel by the bank-reconciliation work (this branch) and by contract-lifecycle,
+	// e-signature and retention (main, PR #275). The runners order and track migrations by full file name, so both sets apply;
+	// a version number shared by two files is not a conflict here.
+	{"000067_register_bankrec_supersession_actions", "bank-reconciliation-svc", map[string]string{
+		"BANKREC_RUN_SUPERSEDE_REQUEST": "HIGH",
+		"BANKREC_RUN_SUPERSEDE_APPROVE": "HIGH",
+	}},
+	{"000069_register_banking_inbound_settlement_actions", "banking-connector-svc", map[string]string{
+		"BANKING_INBOUND_SETTLEMENT_CONFIRM": "HIGH",
+		"BANKING_INBOUND_SETTLEMENT_REVERSE": "HIGH",
+		"BANKING_INBOUND_SETTLEMENT_READ":    "STANDARD",
+	}},
+	{"000070_register_bankrec_idempotency_admin_action", "bank-reconciliation-svc", map[string]string{
+		"BANKREC_IDEMPOTENCY_ADMIN": "HIGH",
+	}},
+	{"000068_register_close_reperform_grant_actions", "financial-close-svc", map[string]string{
+		"PERIOD_REPERFORM_GRANT_ISSUE":   "HIGH",
+		"PERIOD_REPERFORM_GRANT_CONSUME": "HIGH",
+	}},
 	{"000067_register_contract_execution_gate_actions", "contract-lifecycle-svc", map[string]string{
 		"CONTRACT_SIGN":            "STANDARD",
 		"CONTRACT_DEVIATION_RAISE": "STANDARD",
 		"CONTRACT_DEVIATION_CLEAR": "STANDARD",
 	}},
-	{"000073_register_officer_register_actions", "corporate-actions-svc", map[string]string{
+	{"000087_register_officer_register_actions", "corporate-actions-svc", map[string]string{
 		"OFFICER_APPOINTMENT_PROPOSE": "STANDARD",
 		"OFFICER_APPOINTMENT_APPROVE": "STANDARD",
 		"OFFICER_APPOINTMENT_RECORD":  "STANDARD",
@@ -221,20 +251,20 @@ var registeredActionMigrations = []struct {
 		"OFFICER_FILING_RECORD":       "STANDARD",
 		"OFFICER_REGISTER_READ":       "STANDARD",
 	}},
-	{"000076_register_permit_actions", "filing-tracker-svc", map[string]string{
+	{"000090_register_permit_actions", "filing-tracker-svc", map[string]string{
 		"PERMIT_CREATE":        "STANDARD",
 		"PERMIT_UPDATE":        "STANDARD",
 		"PERMIT_STATUS_CHANGE": "STANDARD",
 		"PERMIT_TERMINATE":     "HIGH",
 		"PERMIT_READ":          "STANDARD",
 	}},
-	{"000075_register_ip_register_actions", "contract-lifecycle-svc", map[string]string{
+	{"000089_register_ip_register_actions", "contract-lifecycle-svc", map[string]string{
 		"IP_ASSET_CREATE":  "STANDARD",
 		"IP_ASSET_UPDATE":  "STANDARD",
 		"IP_ASSET_DISPOSE": "HIGH",
 		"IP_ASSET_READ":    "STANDARD",
 	}},
-	{"000074_register_legal_matter_actions", "contract-lifecycle-svc", map[string]string{
+	{"000088_register_legal_matter_actions", "contract-lifecycle-svc", map[string]string{
 		"LEGAL_MATTER_OPEN":         "STANDARD",
 		"LEGAL_MATTER_UPDATE":       "STANDARD",
 		"LEGAL_MATTER_CLASSIFY":     "HIGH",
@@ -243,7 +273,7 @@ var registeredActionMigrations = []struct {
 		"LEGAL_MATTER_REOPEN":       "HIGH",
 		"LEGAL_MATTER_READ":         "STANDARD",
 	}},
-	{"000072_register_share_register_actions", "corporate-actions-svc", map[string]string{
+	{"000086_register_share_register_actions", "corporate-actions-svc", map[string]string{
 		"SHARE_CLASS_CREATE":         "STANDARD",
 		"SHARE_TRANSACTION_PROPOSE":  "STANDARD",
 		"SHARE_TRANSACTION_APPROVE":  "STANDARD",
@@ -254,6 +284,58 @@ var registeredActionMigrations = []struct {
 	}},
 	{"000071_register_privacy_propagation_record", "privacy-consent-svc", map[string]string{
 		"PRIVACY_PROPAGATION_RECORD": "STANDARD",
+	}},
+	{"000072_register_treasury_fx_scenario_run", "treasury-svc", map[string]string{
+		"TREASURY_FX_SCENARIO_RUN": "STANDARD",
+	}},
+	{"000073_register_bank_account_sensitive_read", "treasury-svc", map[string]string{
+		"BANK_ACCOUNT_SENSITIVE_READ": "HIGH",
+	}},
+	{"000074_register_treasury_restricted_cash", "treasury-svc", map[string]string{
+		"TREASURY_RESTRICTED_CASH_READ": "HIGH",
+		"TREASURY_RESTRICTION_MANAGE":   "STANDARD",
+		"TREASURY_RESTRICTION_APPROVE":  "HIGH",
+	}},
+	{"000077_register_treasury_fee_policies", "treasury-svc", map[string]string{
+		"TREASURY_FEE_POLICY_MANAGE":  "STANDARD",
+		"TREASURY_FEE_POLICY_APPROVE": "HIGH",
+	}},
+	{"000078_register_close_gate_modes", "financial-close-svc", map[string]string{
+		"CLOSE_GATE_MODE_MANAGE":  "STANDARD",
+		"CLOSE_GATE_MODE_APPROVE": "HIGH",
+		"CLOSE_GATE_MODE_VIEW":    "STANDARD",
+	}},
+	{"000079_register_intercompany_entry_correct", "intercompany-accounting-svc", map[string]string{
+		"INTERCOMPANY_ENTRY_CORRECT": "HIGH",
+	}},
+	{"000080_register_treasury_return_correct", "treasury-svc", map[string]string{
+		"TREASURY_RETURN_CORRECT": "HIGH",
+	}},
+	{"000081_register_gl_treasury_return_correct", "general-ledger-svc", map[string]string{
+		"GL_TREASURY_RETURN_CORRECT": "HIGH",
+	}},
+	{"000082_register_intercompany_treasury_return_correct", "intercompany-accounting-svc", map[string]string{
+		"INTERCOMPANY_TREASURY_RETURN_CORRECT": "HIGH",
+	}},
+	{"000083_register_gl_treasury_transfer_post", "general-ledger-svc", map[string]string{
+		"GL_TREASURY_TRANSFER_POST": "HIGH",
+	}},
+	{"000084_register_intercompany_treasury_transfer_pair", "intercompany-accounting-svc", map[string]string{
+		"INTERCOMPANY_TREASURY_TRANSFER_PAIR": "HIGH",
+	}},
+	{"000085_register_banking_rail_calendar_actions", "banking-connector-svc", map[string]string{
+		"BANKING_RAIL_CALENDAR_MANAGE":  "STANDARD",
+		"BANKING_RAIL_CALENDAR_APPROVE": "HIGH",
+		"BANKING_RAIL_CALENDAR_READ":    "STANDARD",
+	}},
+	{"000076_register_treasury_transfer_types", "treasury-svc", map[string]string{
+		"TREASURY_TRANSFER_TYPE_MANAGE":  "STANDARD",
+		"TREASURY_TRANSFER_TYPE_APPROVE": "HIGH",
+	}},
+	{"000075_register_payment_attempt_actions", "payment-initiation-adapter-svc", map[string]string{
+		"PAYMENT_ATTEMPT_READ":     "STANDARD",
+		"PAYMENT_ATTEMPT_RESOLVE":  "HIGH",
+		"PAYMENT_CANCEL_PRESUBMIT": "STANDARD",
 	}},
 	{"000070_register_legal_hold_approve", "retention-registry-svc", map[string]string{
 		"LEGAL_HOLD_APPROVE": "STANDARD",
@@ -287,8 +369,10 @@ var registeredActionMigrations = []struct {
 // templatePublishers are the migrations, in this list, that publish role
 // templates carrying actions earlier migrations registered (rule R5).
 // 000062 publishes OBLIGATION_MANAGER v4, which inherits v3's actions
-// (000047's EVIDENCE_MANIFEST_READ among them).
-var templatePublishers = []string{"000083_register_dispute_roster_and_share_filing_actions", "000082_register_esignature_and_filing_reject_actions", "000081_register_leg04_to_leg08_actions", "000079_register_meeting_and_corporate_record_actions", "000078_register_beneficial_owner_actions", "000077_legal_register_role_templates", "000052_jurisdiction_rules_templates", "000062_register_obligation_clock_actions"}
+// (000047's EVIDENCE_MANIFEST_READ among them). 000074 publishes
+// VIEWER_AUDITOR_READ_ONLY v5, which carries 000072's iam.role.read and
+// iam.access_review.read; 000075 publishes v6, which keeps them.
+var templatePublishers = []string{"000097_register_dispute_roster_and_share_filing_actions", "000096_register_esignature_and_filing_reject_actions", "000095_register_leg04_to_leg08_actions", "000093_register_meeting_and_corporate_record_actions", "000092_register_beneficial_owner_actions", "000091_legal_register_role_templates", "000052_jurisdiction_rules_templates", "000062_register_obligation_clock_actions", "000074_auditor_reads_access_catalogue", "000075_register_entity_and_master_data_read"}
 
 // newPermCatalog is the permission catalogue used by alias tests. It is a
 // function, not a package-level var: a var would be initialised before

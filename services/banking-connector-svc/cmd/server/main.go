@@ -8,6 +8,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	// Rail calendar profiles name IANA time zones (TR-15b4a, B19); the alpine
+	// image has no zoneinfo, so the database is compiled in.
+	_ "time/tzdata"
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
@@ -17,6 +20,7 @@ import (
 	"zoiko.io/banking-connector-svc/internal/authz"
 	"zoiko.io/banking-connector-svc/internal/clients"
 	"zoiko.io/banking-connector-svc/internal/config"
+	"zoiko.io/banking-connector-svc/internal/currency"
 	"zoiko.io/banking-connector-svc/internal/documentvault"
 	svcenvelope "zoiko.io/banking-connector-svc/internal/envelope"
 	"zoiko.io/banking-connector-svc/internal/handler"
@@ -24,11 +28,13 @@ import (
 	"zoiko.io/banking-connector-svc/internal/idempotency"
 	"zoiko.io/banking-connector-svc/internal/middleware"
 	"zoiko.io/banking-connector-svc/internal/mtls"
+	"zoiko.io/banking-connector-svc/internal/problem"
 	"zoiko.io/banking-connector-svc/internal/store"
 	"zoiko.io/banking-connector-svc/internal/telemetry"
 	"zoiko.io/banking-connector-svc/internal/tokenization"
 	"zoiko.io/eventing/kafkaout"
 	"zoiko.io/eventing/outbox"
+	"zoiko.io/identity-envelope/apicontract"
 )
 
 // platformScopeID mirrors authorization-svc's own constant of the same
@@ -136,7 +142,13 @@ func main() {
 		authzClient = authz.NewClient(cfg.AuthzServiceURL)
 	}
 
-	h := handler.New(st, authzClient, logger).WithTokenizer(tokenizer)
+	h := handler.New(st, authzClient, logger).WithTokenizer(tokenizer).
+		// BR-01b: statement amounts must fit the account currency's ISO 4217
+		// minor units on the statement date (currency-registry-svc, REF-02).
+		WithCurrencyRegistry(currency.New(cfg.CurrencyRegistryURL)).
+		// TR-15b4a (B19): a rail calendar profile pins a published REF-10
+		// holiday calendar version, read from jurisdiction-rules-svc.
+		WithHolidayCalendars(clients.NewHolidayCalendarHTTPClient(cfg.JurisdictionRulesURL))
 
 	// BNK-02 dependencies — real HTTP clients to secret-vault-integration-svc
 	// (revoke only — see internal/clients/vault.go's own doc comment on why
@@ -147,10 +159,16 @@ func main() {
 	documentVaultClient := documentvault.NewHTTPClient(cfg.DocumentVaultServiceURL, logger)
 
 	r := chi.NewRouter()
+	// Zoiko-Request-Id / X-Request-Id: a caller's valid id is kept, otherwise one
+	// is minted; every problem document carries it as request_id (TR-18b2b, B18).
+	r.Use(apicontract.RequestID)
 	r.Use(chimiddleware.RequestID)
 	r.Use(chimiddleware.RealIP)
 	r.Use(chimiddleware.Logger)
 	r.Use(chimiddleware.Recoverer)
+	// Unknown routes and methods answer in problem+json too (B18).
+	r.NotFound(problem.NotFound)
+	r.MethodNotAllowed(problem.MethodNotAllowed)
 
 	// /healthz is registered OUTSIDE the tenant/envelope-gated group below.
 	// It used to sit on the same router after r.Use(middleware.TenantContext),
@@ -174,11 +192,17 @@ func main() {
 		// handler so no request reaches business logic without a resolved tenant,
 		// actor, correlation and — on material writes — an idempotency key.
 		// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
+		// The vendored envelope middleware writes its own body; this renders its
+		// refusal as a problem document without forking the vendored copy (B18).
+		r.Use(apicontract.EnvelopeRefusals)
 		r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
 
 		// Idempotency-Key replay for material writes (INV-08): a retried write
 		// with the same key is answered from its first response, not re-run.
 		r.Use(idempotency.Middleware(idempotency.NewPgStore(dbpool), logger))
+		// Innermost, so handlers' error writers find the request (request_id,
+		// correlation_id) whatever writer the middlewares above wrapped (B18).
+		r.Use(apicontract.CaptureRequest)
 
 		handler.RegisterAll(r, h, st, bankAcctClient, vaultClient)
 		handler.RegisterRoutes(r, h)

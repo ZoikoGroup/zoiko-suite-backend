@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000082 registers actions two services already enforced but no bundle could grant, and keeps signer
+// Migration 000096 registers actions two services already enforced but no bundle could grant, and keeps signer
 // authority validation out of the operator template.
 
 var esignActions = []string{
@@ -19,7 +19,7 @@ var esignActions = []string{
 	"SIGNATURE_PROFILE_CREATE", "SIGNATURE_PROFILE_ACTIVATE", "SIGNATURE_PROFILE_RETIRE", "SIGNATURE_PROFILE_READ", "FILING_REJECT",
 }
 
-func TestMigration000082_ActionsRegisteredAndSeparated(t *testing.T) {
+func TestMigration000096_ActionsRegisteredAndSeparated(t *testing.T) {
 	ctx := context.Background()
 	var n int
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name = ANY($1) AND active_flag`, esignActions).Scan(&n))
@@ -29,12 +29,12 @@ func TestMigration000082_ActionsRegisteredAndSeparated(t *testing.T) {
 	require.Equal(t, 0, n)
 }
 
-func TestMigration000082_DownRemovesOwnActionsAndVersions(t *testing.T) {
+func TestMigration000096_DownRemovesOwnActionsAndVersions(t *testing.T) {
 	ctx := context.Background()
-	// 000083 is rolled back first, as a real rollback would.
-	later, err := os.ReadFile("../../deployments/migrations/000083_register_dispute_roster_and_share_filing_actions.down.sql")
+	// 000097 is rolled back first, as a real rollback would.
+	later, err := os.ReadFile("../../deployments/migrations/000097_register_dispute_roster_and_share_filing_actions.down.sql")
 	require.NoError(t, err)
-	down, err := os.ReadFile("../../deployments/migrations/000082_register_esignature_and_filing_reject_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000096_register_esignature_and_filing_reject_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -47,5 +47,5 @@ func TestMigration000082_DownRemovesOwnActionsAndVersions(t *testing.T) {
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name = ANY($1)`, esignActions).Scan(&n))
 	require.Equal(t, 0, n)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE template_code = 'SIGNATURE_OPERATOR'`).Scan(&n))
-	require.Equal(t, 1, n, "version 1 from 000081 is untouched")
+	require.Equal(t, 1, n, "version 1 from 000095 is untouched")
 }

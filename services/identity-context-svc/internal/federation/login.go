@@ -31,7 +31,8 @@ type PrincipalReader interface {
 
 // TokenIssuer mints the first-party bearer token POST /v1/context/resolve accepts.
 type TokenIssuer interface {
-	Issue(subject, tenantID string, mfaDone bool) (string, error)
+	// IssueFederated names the method "fed" (+ "mfa" when the IdP asserted one), never "pwd" (14 Dec 2026).
+	IssueFederated(subject, tenantID string, mfaDone bool) (string, error)
 	TTLSeconds() int
 }
 
@@ -68,6 +69,7 @@ type Login struct {
 	issuer     TokenIssuer
 	alerts     Alerts
 	jit        Provisioner
+	requireMFA bool
 	log        *zap.Logger
 	now        func() time.Time
 }
@@ -79,6 +81,10 @@ func NewLogin(repo Repo, verifier *Verifier, principals PrincipalReader, issuer 
 	}
 	return &Login{repo: repo, verifier: verifier, principals: principals, issuer: issuer, alerts: alerts, log: log, now: time.Now}
 }
+
+// RequireMFA follows LOGIN_MFA=required: an assertion without an approved second factor is refused (as
+// evidence), so a federated login can never be a weaker way in than the password path.
+func (l *Login) RequireMFA(on bool) *Login { l.requireMFA = on; return l }
 
 // WithProvisioner enables just-in-time provisioning for connections that opt in.
 func (l *Login) WithProvisioner(p Provisioner) *Login { l.jit = p; return l }
@@ -147,9 +153,12 @@ func (l *Login) Authenticate(ctx context.Context, req LoginRequest) (*domain.Aut
 	if principal == nil || principal.Status != domain.PrincipalStatusActive {
 		return nil, l.deny(ctx, req, conn, ver, verified, link.PrincipalID, "principal_inactive")
 	}
+	if l.requireMFA && !verified.MFA {
+		return nil, l.deny(ctx, req, conn, ver, verified, principal.PrincipalID, "mfa_required")
+	}
 
 	// The token asserts the principal's IdP subject: VerifyBearer hands its sub to FindByIDPSubject.
-	token, err := l.issuer.Issue(principal.IdentityProviderSubject, principal.TenantID, verified.MFA)
+	token, err := l.issuer.IssueFederated(principal.IdentityProviderSubject, principal.TenantID, verified.MFA)
 	if err != nil {
 		return nil, fmt.Errorf("%w: token issuance: %v", ErrLoginUnavailable, err)
 	}

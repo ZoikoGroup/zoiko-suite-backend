@@ -327,6 +327,16 @@ closed in this pass. Roughly 70% of BNK-07.
   was not fixed here:* the trigger must distinguish conflict-metadata updates
   from status regressions, which is an immutability-policy change with its own
   security and state-machine tests.
+  *Partly closed by B14 (tracker PY-06, migration `000010`):* the trigger now
+  lets the conflict flag and reason change on a REJECTED, CANCELLED or
+  RETURNED payment while its status, finality source, mapping version and
+  provider key stay frozen, and `ResolveStatusConflict` can close such an
+  exception keeping the same status (the finality basis is kept, not
+  rewritten to MANUAL_OVERRIDE). Still open: resolving it to a *different*
+  final status (e.g. REJECTED to SETTLED when the bank shows the money left)
+  is refused as a regression, and a RETURNED payment's exception cannot be
+  closed at all because `ValidResolutionStatus` does not include RETURNED.
+  Both need a governed correction workflow, not a trigger change.
 - **A12. Read endpoints had no authorization — closed in this pass.**
   `GetPaymentStatus`, `GetStatusHistory`, `GetFinalityEvidence` and
   `GetProviderReference` previously returned any payment visible under RLS to
@@ -457,6 +467,10 @@ closed in this pass. Roughly 70% of BNK-07.
   negative path ("provider says settled but statement evidence conflicts and is
   ignored"), but it is not independent evidence. A10 records the related
   evidence gap for manual resolution.
+  B14 adds the independent path: banking-connector-svc's confirmed
+  statement transactions are matched to payments automatically, so
+  `LinkStatementConfirmation` is no longer the only way statement evidence
+  reaches this service.
 - **B10. Verification.** `go build ./...`, `go vet ./...` (including
   `go vet -tags=integration ./...`) and `go test ./...` pass. The full
   integration suite (`go test -tags=integration -count=1
@@ -514,3 +528,218 @@ closed in this pass. Roughly 70% of BNK-07.
   record/state in front of this command, not weakening the existing checks.
   The provider/bank references are recorded as evidence but are not
   independently verified against BNK-06/BNK-03 in this pass (A10).
+- **B13. Read-only settlement-alias lookup for BNK-05 (D4.1/D4.2).**
+  `POST /bnk07/settlement-aliases/lookup` (`{legal_entity_id, reference}`)
+  returns the SETTLED, conflict-free payments whose `CONFIRM_SETTLEMENT`
+  evidence carries the reference as its bank or provider reference, with the
+  payment's `source_reference` (the instruction reference), evidence id, hash
+  and mapping version. It is a POST because the reference is a body value that
+  should not sit in a URL or access log; it changes nothing. It authorizes
+  `PAYMENT_STATUS_READ` on the requested legal entity and filters by tenant
+  explicitly as well as by RLS. Rejection evidence, unsettled payments and
+  conflicted payments never resolve, and zero or several matches are both
+  valid answers (the caller, bank-reconciliation-svc, fails closed on anything
+  but exactly one). It is a lookup, not an authority: nothing here lets a
+  caller settle, link or change a payment.
+- **B14. Statement evidence settles, confirms or contradicts a payment
+  automatically (tracker PY-06).** BNK-07's purpose names "statement
+  evidence", §7 asks for "near-real-time plus eventual statement
+  confirmation", and "conflicting provider/statement evidence raises exception
+  rather than silent overwrite". Until now nothing called
+  `LinkStatementConfirmation` (B9). Three pieces, one per service:
+  1. *payment-initiation-adapter-svc* (its B13) puts the payment subject
+     (`attempt_id`, `amount` as exact text, `currency`, `payer_account_ref`,
+     `end_to_end_id`, plus `provider_ref` where known) on its submitted,
+     ambiguous, rejected and quarantined events. This service's BNK-06
+     consumer keeps it in `payment_attempt_subjects`, keyed by attempt, so the
+     order the event and `RecordPaymentStatus` arrive in does not matter. A
+     rejection only records the subject (outcome `subject_only`); it changes
+     no status, as before. An event without a complete subject (an adapter
+     build before B13) still moves the status and is simply not
+     statement-checkable.
+  2. *banking-connector-svc* announces
+     `com.zoikosuite.banking.canonical-transaction.confirmed` once a
+     transaction is both NORMALIZED and on an ACCEPTED statement.
+  3. A new consumer here (`internal/statementevidence`, group
+     `STATEMENT_EVENT_GROUP_ID`, topics `STATEMENT_EVENT_TOPICS`, default
+     `zoiko.banking.connector.events`) matches each money-out line whose
+     reference is *exactly* an attempt's end-to-end id or provider reference,
+     within the line's tenant and legal entity, and decides
+     (`domain.DecideStatementMatch`, in this order): an open exception on the
+     payment holds the evidence (HELD); a second line for a payment a line
+     already settled or confirmed is a possible duplicate debit (CONFLICT);
+     any difference in paying account, currency or exact amount is a CONFLICT
+     even on a SETTLED payment; otherwise SETTLED is CONFIRMED, a payment not
+     yet final is SETTLED, and REJECTED/CANCELLED/RETURNED is a CONFLICT (the
+     bank shows the money left). A reference naming several attempts or
+     payments is AMBIGUOUS; an attempt with no payment recorded is UNLINKED;
+     an unknown reference writes nothing (most lines are not our payments).
+  A settlement writes status SETTLED with finality source `STATEMENT`, a
+  `CONFIRM_SETTLEMENT` finality-evidence row (bank reference = the line's
+  reference, evidence reference `bank-statement-line:<id>`, a SHA-256 of the
+  line's facts), a status event and `PaymentSettled`, so B13's alias lookup
+  finds it. A conflict sets the open exception and emits
+  `com.zoikosuite.banking.payment-execution-state.statement-conflict-raised`
+  — deliberately *not* `conflict-raised`: bank-reconciliation-svc consumes
+  that one and resolves its `statement_line_id` against its own lines, which
+  banking-connector-svc's line ids are not, so every such event would be
+  retried and quarantined there. Every decided line is kept in the
+  append-only `statement_payment_matches`, unique per (tenant, line), so a
+  redelivery, a re-normalization or two concurrent deliveries decide a line
+  once. A store outage is retried until it clears (statement evidence is
+  never dropped and the offset is committed only after); an invalid line is
+  logged and skipped. Amounts are compared as exact decimals and stored
+  unscaled, never rounded.
+  *Known limits.* (a) The reference a real bank echoes on the statement is
+  unproven until a real provider is connected (tracker PY-05); with no echo
+  every line is NO_MATCH, which is safe. (b) `payer_account_ref` (BNK-06) and
+  `bank_account_id` (BNK-03) are assumed to name the same account; if they do
+  not, every match is a CONFLICT (fails loud, never settles wrongly), and a
+  legacy connection with no bank account id always conflicts. (c) AMBIGUOUS
+  and UNLINKED lines are recorded but not re-evaluated when the missing
+  payment arrives later; an operator works them from the table. (d) A11's
+  remaining half: a terminal payment's statement conflict can only be closed
+  keeping its status.
+- **B15. A statement-proven settlement keeps the line's booking date, the
+  bank's value date and the line (tracker TR-05c2; CTO directives
+  ZS-FIN-CTO-002 T8, ZS-FIN-CTO-003 Q18; migration `000011`).** T8:
+  "authenticate actual debit/credit settlement evidence and value/effective
+  dates" per leg; Q18: the BNK-07 status receipt date "is not the accounting
+  or bank value date ... do not fabricate date". `UpdatedAt` is when this
+  service learned of the status, so a consumer posting on a settlement had no
+  bank date at all. Banking's `canonical-transaction.confirmed` now carries
+  the bank's value date (banking-connector B17, schema 1.1.0) when the bank
+  gave one.
+  1. *Stored once.* `payment_execution_states` gains
+     `settlement_booking_date` (the line's posted date, as a UTC calendar
+     date), `settlement_value_date` (the bank's, NULL when the bank gave
+     none; never filled from the booking date) and
+     `settlement_evidence_reference` (`bank-statement-line:<id>`, the same
+     text as the finality evidence). They are set by the line that SETTLES a
+     payment (B14) or CONFIRMS one already settled by a provider or by hand,
+     and never change: a trigger refuses any rewrite (`ZK002`) and a CHECK
+     keeps them together (the value date may stay unknown), non-blank, and
+     only on a SETTLED or RETURNED payment. A later return keeps them. The
+     finality source is not rewritten by a confirmation (B14).
+     `statement_payment_matches.value_date` keeps every decided line's value
+     date beside its `transaction_date`.
+  2. *Events.* The payment state JSON carries `SettlementBookingDate`,
+     `SettlementValueDate` and `SettlementEvidenceReference` (each **absent**,
+     never null, when unknown), so `settled`, `returned` and
+     `conflict-resolved` carry them (schemas 1.1.0, additive). A settlement a
+     line merely confirms was announced before it had dates, so the
+     confirmation emits a new event,
+     `com.zoikosuite.banking.payment-execution-state.settlement-evidenced`
+     (legacy `PAYMENT_SETTLEMENT_EVIDENCED`), once per payment, with the whole
+     state (status SETTLED). A statement settlement says it once, on
+     `settled`. Treasury's payment-status consumer reads every
+     `payment-execution-state.*` event by its state: until TR-05c3 it treats
+     this one as a repeated SETTLED (`already-completed` on a completed
+     transfer), so it is safe to deploy first.
+  3. *Malformed input.* A `value_date` that is not a calendar date written
+     `YYYY-MM-DD` breaks Banking's contract: the line is logged and skipped as
+     malformed (never guessed at, never stored), like any other invalid line.
+  4. *Evidence hash.* A dated line's facts include `value_date=<date>`; an
+     undated line hashes exactly as before, so every earlier finality-evidence
+     hash still verifies.
+  *Not here, recorded:* a provider-reported settlement has no bank dates
+  until a statement line confirms it (an authenticated provider value date is
+  PY-05's); a payment settled before `000011` has none and is not backfilled
+  (one settled by a provider or by hand gets them if a confirming line arrives
+  later). **Rollback:**
+  `000011` down is refused while any payment carries settlement evidence or
+  any match a value date (bank evidence treasury posts on); with none it drops
+  the trigger, CHECK and columns. **Deploy:** run `000011`; no configuration.
+  **Frontend:** show the settlement's booking and value dates and the
+  statement line on the payment, "not given by the bank" for an absent value
+  date. Tests: `internal/store/tr05c2_settlement_dates_test.go` (dated and
+  undated settlement: state, `settled` payload, match value date, evidence
+  hash, redelivery; manual settlement then a confirming line: dates once, the
+  new event once, a second line a conflict with nothing changed; return keeps
+  them; the trigger and CHECK with a control; `000011` down refused twice,
+  then down/up/up inside a rolled-back transaction), the consumer and domain
+  tests; every emitted event validated against its schema (contract test).
+  The store suite now also removes its embedded-Postgres runtime directory.
+  Mutation checks: 27 mutants over the date parser, the consumer, the
+  state read, the settle and confirm writes, the match row, the evidence hash,
+  the CHECK, the trigger and `000011` down; all caught (the last, dropping
+  `row_security = off` from the down, only after a test ran it as a migrator
+  that cannot bypass row security).
+
+- **B16. Every refusal is an RFC 9457 problem document; CALLBACK_REPLAYED and
+  FINAL_STATE_CONFLICT are returned (tracker TR-18b2d; Banking spec
+  ZS-SVC-E-001 §4; ZS-API-001 §12).** §4: "Stable problem types include ...
+  CALLBACK_REPLAYED, FINAL_STATE_CONFLICT ..."; BNK-07: "Authenticate,
+  replay-protect, deduplicate and correlate", "duplicate callback is
+  idempotent; conflicting provider/statement evidence raises exception rather
+  than silent overwrite". Every refusal was `{"error": <message>}` as
+  `application/json`, with no machine code.
+  1. *The document.* Every refusal (the handlers, the provider-callback
+     endpoints, unknown routes and wrong methods) is
+     `application/problem+json` with §12's members (`type`, `title`,
+     `status`, `detail`, `instance`, `code`, `request_id`, `correlation_id`,
+     `retryable`), written by `internal/problem` on the shared
+     `identity-envelope/apicontract`, as treasury (B52), bank-reconciliation
+     (B68), banking-connector (B18) and the payment adapter (B19) do.
+     `apicontract.RequestID` runs before chi's, so the response's
+     `X-Request-Id` and `request_id` are one id; `CaptureRequest` is at the
+     top of the router (not inside the tenant group), because the provider
+     webhooks sit outside it. `code` is a stable lower_snake code and the
+     legacy `error` member carries it; the sentence is `detail`. About 60
+     call sites name their code (`payment_not_found`, `store_unavailable`,
+     `segregation_of_duties`, `idempotency_key_required`/`_conflict`,
+     `invalid_finality_request`, `signature_invalid`, `invalid_resolution`,
+     `no_open_conflict`, ...); the rest are validation sentences under
+     `invalid_request`. 503s are `retryable: true`.
+  2. *The §4 types (interim, reversible: a later mapping changes only
+     `type`).* CALLBACK_REPLAYED: `outside_replay_window`, a provider callback
+     correctly signed but outside its replay window (401, never applied). A
+     duplicate inside the window is not a refusal: it stays 200
+     `"outcome":"duplicate"`, because BNK-07 makes a duplicate idempotent.
+     FINAL_STATE_CONFLICT: `final_state_conflict`, a command that contradicts
+     a governed final state (return or cancel of a SETTLED / REJECTED /
+     CANCELLED / RETURNED payment, the detail naming the state; a finality
+     decision on a final payment), and `open_status_conflict`, any command
+     refused while a provider/statement conflict is open (the "raises
+     exception rather than silent overwrite" case). A step the lifecycle does
+     not allow from a status that is not final (return of an ACCEPTED
+     payment, cancel of a PENDING one), and a write the store's
+     compare-and-set refuses after the handler's check passed (a lost race),
+     are `invalid_transition`, with no §4 type.
+  3. *Provider callbacks (INT-07).* The profile-driven endpoint's refusals
+     keep the processor's reason as the code (`signature_invalid`,
+     `outside_replay_window`, `unknown_provider`, `malformed_callback`,
+     `status_not_mapped`, `body_too_large`, `secret_unavailable` and
+     `store_unavailable` with `Retry-After: 30`); its decided and
+     not-decided outcomes (200 / 202) are unchanged JSON. The processor's own
+     result is unchanged.
+  4. *Callers.* No caller parses these bodies: accounts-receivable,
+     payment-run, payroll, payable-open-item and bank-reconciliation read the
+     status code only, and the console only reads. Nothing changes for them.
+  **Found, not fixed (needs the service owner):** `middleware.TenantContext`
+  does not refuse a request without `X-Tenant-Id`, so `RecordPaymentStatus`
+  stores a payment with a NULL tenant (`nullableTenant`) and the
+  transaction's `app.tenant_id` is empty, as in the payment adapter (B19).
+  Behind the gateway the header is always set; a direct call is not.
+  Refusing it (401 `missing_tenant_scope`) needs the callers checked first.
+  **Deploy:** nothing to migrate. **Rollback:** revert. **Docker:** the
+  Dockerfile copies `identity-envelope/` and `_contract/` and the
+  dockerignore admits them; pgx 5.9.2 to 5.10.0 through identity-envelope.
+  Tests: `internal/problem/problem_test.go` (every member, §4 type and title,
+  retryable outages, no request, unknown routes and methods, `CodeAndDetail`
+  edge cases, the exact mapping, every coded call site lower_snake, the
+  callback processor's reasons included),
+  `internal/handler/tr18b2d_problem_test.go` (return/cancel on a final state
+  with nothing changed, four non-final refusals, two lost races, finality on
+  a final payment, an open conflict on confirm / reject / poll / the legacy
+  webhook, `no_open_conflict`, the other codes, a sentence as detail, a
+  replayed callback (stale and future) never reaching the store, a duplicate
+  answered 200, the other callback refusals, a retryable secret outage with
+  `Retry-After`, request and correlation ids end to end),
+  `internal/handler/tr18b2d_internal_test.go` (writeError's code-versus-
+  sentence split; every status through the final-state choice). Mutation
+  checks: 29 mutants over the §4 mapping, the problem writer, the code
+  split, the final-state choice and each call site using it, the finality
+  and open-conflict sites, the legacy webhook and the callback endpoint; 29
+  caught (one first-run survivor closed: a 400 callback refusal untested;
+  one anchor rewritten).

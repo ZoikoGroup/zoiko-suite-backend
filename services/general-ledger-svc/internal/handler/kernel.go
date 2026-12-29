@@ -11,8 +11,10 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/general-ledger-svc/internal/domain"
+	"zoiko.io/general-ledger-svc/internal/fxshadow"
 	"zoiko.io/general-ledger-svc/internal/kernel"
 	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
+	"zoiko.io/general-ledger-svc/internal/ref03"
 )
 
 // Authorization actions of the accounting kernel API. Posting-rule activation is its own action so build, test,
@@ -34,21 +36,38 @@ const (
 // KernelHandler serves the Global Accounting Kernel: books, accounting events, posting rule sets, evaluation and
 // dimensions. Evaluation is a dry run: nothing here writes a journal.
 type KernelHandler struct {
-	svc    *kernel.Service
-	repo   kernel.Repo
-	ref    kernel.RefData
-	units  kernel.CurrencyUnits
-	fx     kernel.FXSource
-	authz  AuthZClient
-	gate   kernel.PeriodGate
-	signer kernel.Signer
-	obs    kernel.Observer
-	log    *zap.Logger
+	svc   *kernel.Service
+	repo  kernel.Repo
+	ref   kernel.RefData
+	units kernel.CurrencyUnits
+	fx    kernel.FXSource
+	// fxShadow (FX_RATE_SOURCE_MODE=shadow) compares every resolved rate with REF-03; it never changes the answer.
+	fxShadow *fxshadow.Shadow
+	// fxRegistry (FX_RATE_SOURCE_MODE=registry) makes REF-03 the only rate source; GL's own rate store is not read
+	// and does not accept new rates.
+	fxRegistry ref03.Registry
+	authz      AuthZClient
+	gate       kernel.PeriodGate
+	signer     kernel.Signer
+	obs        kernel.Observer
+	log        *zap.Logger
 }
 
 // NewKernel builds the handler. fx may be nil, in which case a foreign-currency evaluation must carry its fx_basis.
 func NewKernel(svc *kernel.Service, repo kernel.Repo, ref kernel.RefData, units kernel.CurrencyUnits, fx kernel.FXSource, az AuthZClient, log *zap.Logger) *KernelHandler {
 	return &KernelHandler{svc: svc, repo: repo, ref: ref, units: units, fx: fx, authz: az, log: log}
+}
+
+// WithFXShadow wires the REF-03 exchange-rate shadow (FX step 3a). nil (the default) compares nothing.
+func (h *KernelHandler) WithFXShadow(s *fxshadow.Shadow) *KernelHandler {
+	h.fxShadow = s
+	return h
+}
+
+// WithFXRegistry makes REF-03 every conversion's rate source (FX step 3d). It replaces any shadow.
+func (h *KernelHandler) WithFXRegistry(r ref03.Registry) *KernelHandler {
+	h.fxRegistry, h.fxShadow = r, nil
+	return h
 }
 
 // WithPeriodGate wires the server-side period gate that posting needs. Without one the posting command refuses (fails closed).
@@ -248,7 +267,12 @@ func (h *KernelHandler) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "version_conflict", err.Error())
 	case errors.Is(err, kernel.ErrExists):
 		writeError(w, http.StatusConflict, "already_exists", err.Error())
-	case errors.Is(err, kernel.ErrState), errors.Is(err, kernel.ErrIdempotency):
+	case errors.Is(err, kernel.ErrIdempotency):
+		// A key used for another request is not a state of the record: a caller that reads state_conflict as "already
+		// done" (financial-close-svc on a period seal) must be able to tell the two apart (tracker XC-15). Same code as
+		// the journal and trial-balance routes.
+		writeError(w, http.StatusConflict, "idempotency_key_conflict", err.Error())
+	case errors.Is(err, kernel.ErrState):
 		writeError(w, http.StatusConflict, "state_conflict", err.Error())
 	default:
 		h.log.Error("kernel request failed", zap.Error(err))

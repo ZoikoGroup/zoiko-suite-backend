@@ -10,11 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000099 (directive B9 / Q8, E5 pattern): registers the PROPOSED action OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE, deny-by-default, granted
+// Migration 000113 (directive B9 / Q8, E5 pattern): registers the PROPOSED action OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE, deny-by-default, granted
 // to nothing. The tier (HIGH) is a suggestion that IAM has not reviewed.
 
 const (
-	mig99    = "000099_register_dispute_withdrawal_review_decide_action"
+	mig99    = "000113_register_dispute_withdrawal_review_decide_action"
 	action99 = "OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE"
 )
 
@@ -24,7 +24,7 @@ func read99(t *testing.T, suffix string) string {
 	return string(b)
 }
 
-func TestMigration000099_WithdrawalReviewDecideDenyByDefault(t *testing.T) {
+func TestMigration000113_WithdrawalReviewDecideDenyByDefault(t *testing.T) {
 	ctx := context.Background()
 	var risk string
 	var n int
@@ -39,7 +39,7 @@ func TestMigration000099_WithdrawalReviewDecideDenyByDefault(t *testing.T) {
 	require.Equal(t, 0, n)
 }
 
-func TestMigration000099_DownRefusedWhileABundleUsesTheAction(t *testing.T) {
+func TestMigration000113_DownRefusedWhileABundleUsesTheAction(t *testing.T) {
 	ctx := context.Background()
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -52,11 +52,11 @@ func TestMigration000099_DownRefusedWhileABundleUsesTheAction(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tx.Exec(ctx, read99(t, ".down.sql"))
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "000099 down refused")
+	require.Contains(t, err.Error(), "000113 down refused")
 }
 
 // up, down, up: the down removes exactly the one action; the up re-applies cleanly and is idempotent.
-func TestMigration000099_UpDownUp(t *testing.T) {
+func TestMigration000113_UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)

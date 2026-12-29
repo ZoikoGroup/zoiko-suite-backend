@@ -708,6 +708,37 @@ partitions with DETACH rather than DELETE — when volume justifies it. The
 data-minimisation question (how long a governed notice's BODY should be retained)
 needs a human before the mechanism does.
 
+## Resolved (2026-11-28): a freshly seeded console held none of its legal-entity grants
+
+Found while running the REF-05 / REF-03 cutovers end to end on a fresh stack,
+where every step needed a hand-made fixture in authorization_svc.
+
+**Pending forever.** `CONSOLE_DEMO_OPERATOR` carries the `IAM_ADMIN_FULL`
+bundle, so it is a privileged role, and authorization-svc records a privileged
+assignment (and any assignment on the platform scope) as `PENDING_APPROVAL`
+unless the caller holds `iam.assignment.approve_privileged` *at the assignment's
+scope* (GOV-12). `seed-demo-rbac.ps1` made the demo role's legal-entity
+assignments as the approver, who held that permission only on the tenant, and
+nothing ever approved them. Measured on a fresh volume: **0 of 395** actions
+granted on the demo legal entity, while the script's own probes of the tenant
+and platform scopes passed. The seed admin now also holds its IAM role on the
+legal entity, and `Approve-PendingAssignments` approves every pending
+assignment of the demo principals with an independent checker (neither the
+maker nor the target), sending the `reason_code` / `expected_version` the
+command contract requires. A re-run clears rows earlier runs left pending.
+(It also fixes a PowerShell trap: on an array, `$body.items` is member
+enumeration — an array of `$null`s, which is truthy.)
+
+**Never granted.** 73 of general-ledger-svc's 78 action constants, 41 of
+financial-close-svc's 44 and 18 of treasury-svc's 20 were in no bundle, plus
+REF-03's `FX_*`. Maker-side actions are now in `$BUNDLES`
+(`GL_KERNEL_OPERATOR`, `COA_OPERATOR`, `CLOSE_OPERATIONS`,
+`TREASURY_OPERATIONS`, `REF03_FX_OPERATOR`); the approval half (approve,
+reject, certify, sign, seal, override, publish, authorize — 37 actions) is on a
+new `ACC_CHECKER` role held only by the SoD approver, and the script verifies
+the maker holds none of them. Fresh volume after the change: 697 grants
+verified, 0 denied; a second run changes nothing.
+
 ## Resolved: schema-registry-svc worked only on one developer's machine
 Two independent instances of the same shape, both invisible locally and both
 fatal anywhere else.
@@ -1957,3 +1988,28 @@ that suspends the PRINCIPAL is enforced; one that only terminates the EMPLOYEE
 record is not. Closing this needs either a `principal_id` on the employee master
 record, or offboarding-severance-svc to drive identity-context-svc's status
 change as part of its own flow — a cross-service decision, not a change here.
+
+## Open: the kind cluster provisions only the base platform, not the finance services
+
+`deployments/kubernetes/deploy-local.ps1` applies manifests 05–17 and creates
+migration ConfigMaps (and so databases) for those services only. Every finance
+manifest from 19 up — general-ledger-svc, AP, AR, bank reconciliation, and the
+accounting services added on 2026-11-28 (40 currency-registry, 41
+fiscal-calendar, 42 accounting-period, 43 treasury, 44 financial-close) — is
+applied by hand, and its database is not created in the kind Postgres, so those
+pods cannot start there yet.
+
+The 2026-11-28 manifests (and GL's updated 19) carry what each service needs:
+in-cluster DNS for every peer (the config defaults are compose short names that
+NXDOMAIN in k8s), the cutover flags at their safe defaults (`PERIOD_GATE_MODE`,
+`FX_RATE_SOURCE_MODE` off; `KERNEL_PERIOD_SEAL_MODE`, `BANK_RECON_GATE_MODE`
+enforce), `/readyz` readiness, and financial-close's legacy signing key from a
+Secret. Peers not deployed in the cluster (document-vault, asset, inventory,
+project, financial-control) are addressed but absent: calls to them fail closed.
+Not yet in the manifests: snapshot/evidence ECDSA keys (`SNAPSHOT_SIGNING_KEYS`,
+`CLOSE_SIGNING_KEYS`) and mTLS bootstrap tokens, which need the secret store.
+
+Closing it: add the finance services' migration ConfigMaps, Postgres mounts and
+`kubectl apply` lines to deploy-local.ps1 (platform owners), then run the kind
+flow. The manifests were checked by parsing (yaml.v3); `kubectl --dry-run=client`
+needs a cluster and was not run.

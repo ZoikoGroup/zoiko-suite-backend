@@ -229,6 +229,10 @@ func (s *Service) ttlFor(purpose string) time.Duration {
 	return s.cfg.InviteTTL
 }
 
+// IntentFor is the notification intent a link of this purpose is sent under
+// (domain.CredentialTokenActivation or domain.CredentialTokenReset).
+func (s *Service) IntentFor(purpose string) string { return s.intentFor(purpose) }
+
 func (s *Service) intentFor(purpose string) string {
 	if purpose == domain.CredentialTokenReset {
 		return s.cfg.IntentReset

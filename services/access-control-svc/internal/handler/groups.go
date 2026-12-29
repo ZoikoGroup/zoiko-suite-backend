@@ -132,7 +132,7 @@ func (g *Gov) CreateGroup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gov) ListGroups(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionRoleRead); !ok {
 		return
 	}
 	list, err := g.groups.ListGroups(r.Context())
@@ -144,7 +144,7 @@ func (g *Gov) ListGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gov) GetGroup(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionRoleRead); !ok {
 		return
 	}
 	grp, err := g.groups.GetGroup(r.Context(), chi.URLParam(r, "group_id"))
@@ -157,7 +157,7 @@ func (g *Gov) GetGroup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gov) ListGroupAssignments(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionAssignmentRead); !ok {
 		return
 	}
 	list, err := g.groups.ListGroupAssignments(r.Context(), chi.URLParam(r, "group_id"), false)
@@ -170,7 +170,7 @@ func (g *Gov) ListGroupAssignments(w http.ResponseWriter, r *http.Request) {
 
 // GetGroupAssignment answers with the member requests it fanned out to.
 func (g *Gov) GetGroupAssignment(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionAssignmentRead); !ok {
 		return
 	}
 	ga, err := g.groups.GetGroupAssignment(r.Context(), chi.URLParam(r, "group_assignment_id"))

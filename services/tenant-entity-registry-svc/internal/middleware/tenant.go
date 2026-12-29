@@ -7,6 +7,7 @@ import (
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	"go.uber.org/zap"
 
+	idenv "zoiko.io/identity-envelope"
 	"zoiko.io/tenant-entity-registry-svc/internal/domain"
 )
 
@@ -66,6 +67,11 @@ func Identity(log *zap.Logger) func(http.Handler) http.Handler {
 			if legalEntityID := r.Header.Get(HeaderLegalEntityID); legalEntityID != "" {
 				ctx = domain.WithLegalEntity(ctx, legalEntityID)
 			}
+
+			// Stamped by the identity gate, which deletes any inbound copy of
+			// X-Identity-Basis first: guarded reads tell a person from a
+			// service by it (Service.authorizeRead).
+			ctx = domain.WithReader(ctx, r.Header.Get(idenv.HeaderIdentityBasis), r.Header.Get(idenv.HeaderWorkloadID))
 
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

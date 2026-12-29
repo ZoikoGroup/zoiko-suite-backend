@@ -3,7 +3,7 @@
 # go.mod replaces zoiko.io/eventing with ../eventing (the shared event
 # envelope + outbox module), and Docker can only COPY from inside the build
 # context. Dockerfile.dockerignore next to this file trims the context to the
-# two directories the build reads.
+# directories the build reads.
 
 # ─── Stage 1: builder ─────────────────────────────────────────────────────────
 # Use the exact Go toolchain version from go.mod (go 1.25).
@@ -22,6 +22,7 @@ WORKDIR /build/general-ledger-svc
 # if go.mod / go.sum are unchanged the module download layer is reused.
 # The replaced module must be present before go mod download can resolve it.
 COPY eventing/ /build/eventing/
+COPY identity-envelope/ /build/identity-envelope/
 COPY general-ledger-svc/go.mod general-ledger-svc/go.sum ./
 RUN go mod download
 

@@ -38,10 +38,14 @@ func sourceKey(sourceType domain.SourceType, sourceReference string) string {
 	return string(sourceType) + ":" + sourceReference
 }
 
-func (s *stubStore) CreatePayable(_ context.Context, tenantID string, req domain.CreatePayableRequest, principalID string) (*domain.PayableOpenItem, error) {
-	key := sourceKey(req.SourceType, req.SourceReference)
-	if _, taken := s.sourceIndex[key]; taken {
-		return nil, domain.ErrDuplicateSource
+// CreatePayable mirrors PgStore: one payable per tenant and source; a repeat returns the existing one with existing=true.
+func (s *stubStore) CreatePayable(_ context.Context, tenantID string, req domain.CreatePayableRequest, principalID string) (*domain.PayableOpenItem, bool, error) {
+	if tenantID == "" {
+		return nil, false, domain.ErrTenantRequired
+	}
+	key := tenantID + "|" + sourceKey(req.SourceType, req.SourceReference)
+	if id, taken := s.sourceIndex[key]; taken {
+		return s.payables[id], true, nil
 	}
 	now := time.Now().UTC()
 	p := &domain.PayableOpenItem{
@@ -54,7 +58,8 @@ func (s *stubStore) CreatePayable(_ context.Context, tenantID string, req domain
 	s.payables[p.PayableID] = p
 	s.sourceIndex[key] = p.PayableID
 	s.paymentApplied[p.PayableID] = map[string]bool{}
-	return p, nil
+	s.sourceIndex[sourceKey(req.SourceType, req.SourceReference)] = p.PayableID
+	return p, false, nil
 }
 
 func (s *stubStore) FindPayable(_ context.Context, payableID string) (*domain.PayableOpenItem, error) {

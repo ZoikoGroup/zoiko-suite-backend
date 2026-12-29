@@ -44,8 +44,11 @@ func (e sessionEvictor) EvictAllForPrincipal(ctx context.Context, principalID, t
 //
 // The SCIM endpoints are served by a separate router that is NOT behind the envelope or replay middleware: a
 // directory has no platform identity. They are reached through a thin prefix split in front of the main router.
+//
+// acMTLS, when non-nil, is this service's workload-certificate client: provisioning then calls access-control-svc on
+// cfg.AccessControlMTLSURL (RG-4).
 func mountFederation(r chi.Router, fc config.FederationConfig, pc config.ProvisioningConfig, cfg *config.Config, repo *store.PgStore,
-	issuer *auth.IdPTokenIssuer, authzClient authz.Client, siemClient *siem.Client, sessions sessionEvictor, log *zap.Logger) (http.Handler, func()) {
+	issuer *auth.IdPTokenIssuer, authzClient authz.Client, siemClient *siem.Client, sessions sessionEvictor, acMTLS *http.Client, log *zap.Logger) (http.Handler, func()) {
 	if !fc.Enabled {
 		log.Info("federation disabled (FEDERATION_ENABLED not set)")
 		return r, func() {}
@@ -61,13 +64,19 @@ func mountFederation(r chi.Router, fc config.FederationConfig, pc config.Provisi
 	keys.MinRefresh = time.Duration(fc.JWKSMinRefreshSeconds) * time.Second
 
 	svc := federation.NewService(repo, policy, keys, log)
-	login := federation.NewLogin(repo, federation.NewVerifier(keys), repo, issuer, siemClient, log)
+	// LOGIN_MFA=required binds federated logins too: an IdP that asserts no approved second factor is
+	// refused (evidence reason mfa_required) rather than issued a single-factor session (14 Dec 2026).
+	login := federation.NewLogin(repo, federation.NewVerifier(keys), repo, issuer, siemClient, log).
+		RequireMFA(cfg.AuthPlane.LoginMFA == "required")
 	handler := federation.NewHandler(svc, login, authzClient, log)
 
 	stop := func() {}
 	var scim http.Handler
 	if pc.Enabled {
 		ac := federation.NewACClient(cfg.AccessControlURL, pc.ServicePrincipalID, 5*time.Second)
+		if acMTLS != nil && cfg.AccessControlMTLSURL != "" {
+			ac.WithMTLS(cfg.AccessControlMTLSURL, acMTLS)
+		}
 		prov, err := federation.NewProvisioning(repo, repo, ac, sessions, log)
 		if err != nil {
 			log.Fatal("federation provisioning could not be wired", zap.Error(err))

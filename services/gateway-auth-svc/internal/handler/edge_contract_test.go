@@ -49,7 +49,13 @@ func headersVerifySets(t *testing.T) []string {
 
 	// Set only when the envelope or request carries them, so named here.
 	set := map[string]bool{"X-Tenant-Context-Stale": true, "X-Correlation-Id": true,
-		"X-Source-Channel": true, "X-Source-Channel-Basis": true, "X-Assurance-Level": true, "X-Support-Context-Id": true}
+		"X-Source-Channel": true, "X-Source-Channel-Basis": true, "X-Assurance-Level": true, "X-Support-Context-Id": true,
+		// Set only when commercial-account-svc answers (GW-3) or a route needs
+		// an audience exchange (GW-5), neither of which this request does. The
+		// test used to miss all four, and so did both edge lists for the
+		// commercial pair: a client's forged plan reached the services that
+		// trust it (gateway walkthrough, 15 Dec 2026).
+		"X-Commercial-Plan": true, "X-Org-Unit-Id": true, "X-Identity-Envelope": true, "X-Token-Audience": true}
 	for name := range rec.Header() {
 		if strings.HasPrefix(name, "X-") {
 			set[name] = true

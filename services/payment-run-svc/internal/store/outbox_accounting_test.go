@@ -44,7 +44,7 @@ func settledInstruction(t *testing.T, s *PgStore, tenant string) (runID, instruc
 	run, ins, err := s.CreateRun(ctx, tenant, domain.CreateRunRequest{
 		LegalEntityID: uuid.NewString(), PayingBankAccountRef: "acct", Currency: "USD", ValueDate: time.Now(), PaymentMethod: "ACH",
 	}, []domain.RunInstruction{{
-		AuthorizationID: "auth-" + uuid.NewString(), AuthorizationFingerprint: "fp", PayeeRef: "payee", NetAmount: 90, Currency: "USD",
+		AuthorizationID: "auth-" + uuid.NewString(), AuthorizationFingerprint: "fp", PayeeRef: "payee", NetAmount: 90, NetAmountText: "90.00", Currency: "USD",
 		Payables: []domain.InstructionPayable{{PayableSource: "AP_INVOICE", SourceReference: "inv-" + uuid.NewString(), GrossAmount: 100, WithholdingAmount: 10, NetAmount: 90}},
 	}}, "p1")
 	if err != nil {

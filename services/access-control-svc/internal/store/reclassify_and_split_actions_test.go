@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000098 (directive ZS-LEG-DEC-083 E3 and E5): re-tiers the eight proposed 000096/000097 actions, registers four new proposed
+// Migration 000112 (directive ZS-LEG-DEC-083 E3 and E5): re-tiers the eight proposed 000110/000111 actions, registers four new proposed
 // actions and six split aliases, all deny-by-default. The real risk enum is STANDARD / HIGH / CRITICAL; no other tier exists.
 
-const mig98 = "000098_reclassify_critical_writes_and_register_split_actions"
+const mig98 = "000112_reclassify_critical_writes_and_register_split_actions"
 
 var newActions98 = map[string]string{
 	"CAP_TABLE_CERTIFICATION_SUSPEND": "CRITICAL", "CAP_TABLE_CERTIFICATION_REVOKE_APPROVE": "CRITICAL",
@@ -22,11 +22,11 @@ var newActions98 = map[string]string{
 	"SHARE_FILING_REVIEW": "HIGH", "SHARE_FILING_RESOLVE": "HIGH", "LICENCE_DEADLINE_EVALUATE": "HIGH",
 }
 
-func TestMigration000098_TiersAndNewActionsDenyByDefault(t *testing.T) {
+func TestMigration000112_TiersAndNewActionsDenyByDefault(t *testing.T) {
 	ctx := context.Background()
 	var risk string
 	var n int
-	// E3: every write of 000096/000097 is CRITICAL, tenant-wide READ is HIGH, no tier above CRITICAL exists
+	// E3: every write of 000110/000111 is CRITICAL, tenant-wide READ is HIGH, no tier above CRITICAL exists
 	for _, a := range []string{"CONTAINMENT_TENANT_WIDE_REQUEST", "CONTAINMENT_TENANT_WIDE_APPROVE", "CONTAINMENT_TENANT_WIDE_REVIEW",
 		"CONTAINMENT_TENANT_WIDE_RESTORE_APPROVE", "CONTAINMENT_TENANT_WIDE_RESTORE", "CAP_TABLE_CERTIFICATION_APPROVE", "CAP_TABLE_CERTIFICATION_REVOKE"} {
 		require.NoError(t, ownerPool.QueryRow(ctx, `SELECT risk_tier FROM permission_definitions WHERE action_name = $1`, a).Scan(&risk), a)
@@ -70,7 +70,7 @@ func read98(t *testing.T, suffix string) string {
 	return string(b)
 }
 
-func TestMigration000098_DownRefusedWhileABundleUsesAnAction(t *testing.T) {
+func TestMigration000112_DownRefusedWhileABundleUsesAnAction(t *testing.T) {
 	ctx := context.Background()
 	for _, action := range []string{"CAP_TABLE_CERTIFICATION_SUSPEND", "SHARE_FILING_RESOLVE"} {
 		tx, err := ownerPool.Begin(ctx)
@@ -83,13 +83,13 @@ func TestMigration000098_DownRefusedWhileABundleUsesAnAction(t *testing.T) {
 		require.NoError(t, err)
 		_, err = tx.Exec(ctx, read98(t, ".down.sql"))
 		require.Error(t, err, action)
-		require.Contains(t, err.Error(), "000098 down refused")
+		require.Contains(t, err.Error(), "000112 down refused")
 		_ = tx.Rollback(ctx)
 	}
 }
 
-// up, down, up: the down restores the 000096/000097 tiers and removes exactly the ten registered actions; the up re-applies cleanly.
-func TestMigration000098_UpDownUp(t *testing.T) {
+// up, down, up: the down restores the 000110/000111 tiers and removes exactly the ten registered actions; the up re-applies cleanly.
+func TestMigration000112_UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -105,7 +105,7 @@ func TestMigration000098_UpDownUp(t *testing.T) {
 	require.NoError(t, tx.QueryRow(ctx, `SELECT risk_tier FROM permission_definitions WHERE action_name = 'CONTAINMENT_TENANT_WIDE_READ'`).Scan(&risk))
 	require.Equal(t, "STANDARD", risk)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name LIKE 'CONTAINMENT\_TENANT\_WIDE\_%' OR action_name LIKE 'CAP\_TABLE\_CERTIFICATION\_%'`).Scan(&n))
-	require.Equal(t, 8, n, "000096/000097 actions untouched by the 000098 down")
+	require.Equal(t, 8, n, "000110/000111 actions untouched by the 000112 down")
 	_, err = tx.Exec(ctx, read98(t, ".up.sql"))
 	require.NoError(t, err)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name = ANY($1) AND active_flag`, keys98()).Scan(&n))

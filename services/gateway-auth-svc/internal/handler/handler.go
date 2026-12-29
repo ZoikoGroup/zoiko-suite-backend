@@ -17,6 +17,7 @@ import (
 
 	"zoiko.io/gateway-auth-svc/internal/admission"
 	"zoiko.io/gateway-auth-svc/internal/carta"
+	"zoiko.io/gateway-auth-svc/internal/breaker"
 	"zoiko.io/gateway-auth-svc/internal/commercial"
 	"zoiko.io/gateway-auth-svc/internal/config"
 	"zoiko.io/gateway-auth-svc/internal/jwks"
@@ -80,6 +81,9 @@ type DomainMetrics interface {
 	CartaDecision(decision string)
 	// ExchangeFailure records a token exchange failure for the given audience.
 	ExchangeFailure(audience string)
+	// BreakerState records an optional dependency's circuit-breaker state
+	// (closed, open, half_open).
+	BreakerState(dependency, state string)
 }
 
 // nopMetrics is the default, so a Handler built without metrics — every
@@ -91,6 +95,7 @@ func (nopMetrics) JWKSError(string)          {}
 func (nopMetrics) TenantContext(string)      {}
 func (nopMetrics) CartaDecision(string)      {}
 func (nopMetrics) ExchangeFailure(string)    {}
+func (nopMetrics) BreakerState(string, string) {}
 
 // New builds the ForwardAuth handler. tenantResolver may be nil, which disables
 // GOV-01 context resolution — see config.TenantRegistryURL.
@@ -111,7 +116,7 @@ func New(
 			nil, // use default 5s HTTP client
 		)
 	}
-	return &Handler{
+	h := &Handler{
 		cfg:         cfg,
 		jwks:        jwksClient,
 		carta:       cartaClient,
@@ -124,6 +129,30 @@ func New(
 		rec:         admission.NewRecorder(1024, 0, nil),
 		authFailureLimiter: admission.NewLimiter(cfg.RateAuthFailurePerSecond, cfg.RateAuthFailureBurst, 65536, nil),
 	}
+	if cfg.DependencyBreakerFailures > 0 && cfg.DependencyBreakerCooldown > 0 {
+		h.commercial = h.commercial.WithBreaker(cfg.DependencyBreakerFailures, cfg.DependencyBreakerCooldown)
+	}
+	h.watchBreaker("carta-svc", cartaClient.Breaker())
+	h.watchBreaker("commercial-account-svc", h.commercial.Breaker())
+	return h
+}
+
+// watchBreaker logs and counts an optional dependency's breaker transitions.
+// Open is a warning: for carta-svc it means every material write is refused
+// until the cooldown ends (AU-23 fails closed), without waiting for a timeout.
+func (h *Handler) watchBreaker(dependency string, b *breaker.Breaker) {
+	if b == nil {
+		return
+	}
+	b.OnChange(func(state string) {
+		if state == breaker.Open {
+			h.log.Warn("dependency not answering — skipping it until the cooldown ends",
+				zap.String("dependency", dependency), zap.Duration("retry_after", b.RetryAfter()))
+		} else {
+			h.log.Info("dependency breaker state changed", zap.String("dependency", dependency), zap.String("state", state))
+		}
+		h.metrics.BreakerState(dependency, state)
+	})
 }
 
 // UseMetrics attaches a domain metrics recorder. Separate from New so the
@@ -259,13 +288,15 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, jwks.ErrKeyNotFound):
 			h.metrics.JWKSError("key_lookup")
 		}
-		// Rate-limit repeated auth failures per client IP.
+		// Rate-limit repeated auth failures per client, keyed like every other
+		// quota on the address without its port (it was keyed on clientIP, whose
+		// RemoteAddr fallback carries the connection's ephemeral port, so each new
+		// connection got a fresh bucket). refuse() counts the outcome.
 		if h.authFailureLimiter != nil && h.authFailureLimiter.Enabled() {
-			if ok, retryAfter := h.authFailureLimiter.Allow(h.clientIP(r)); !ok {
-				h.metrics.VerifyDecision(outcomeRateLimited)
+			if ok, retryAfter := h.authFailureLimiter.Allow(rc.clientKey); !ok {
 				h.refuse(w, r, rc, refusal{
 					outcome: outcomeRateLimited, code: "rate_limited", status: http.StatusTooManyRequests,
-					detail: "too many authentication failures", retryable: true, retryAfter: int(retryAfter.Seconds()),
+					detail: "too many authentication failures", retryable: true, retryAfter: ceilSeconds(retryAfter),
 				})
 				return
 			}
@@ -288,13 +319,15 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 			zap.String("tenant_id", claims.TenantID),
 			zap.String("forwarded_uri", r.Header.Get("X-Forwarded-Uri")),
 		)
-		// Rate-limit repeated auth failures per client IP.
+		// Rate-limit repeated auth failures per client, keyed like every other
+		// quota on the address without its port (it was keyed on clientIP, whose
+		// RemoteAddr fallback carries the connection's ephemeral port, so each new
+		// connection got a fresh bucket). refuse() counts the outcome.
 		if h.authFailureLimiter != nil && h.authFailureLimiter.Enabled() {
-			if ok, retryAfter := h.authFailureLimiter.Allow(h.clientIP(r)); !ok {
-				h.metrics.VerifyDecision(outcomeRateLimited)
+			if ok, retryAfter := h.authFailureLimiter.Allow(rc.clientKey); !ok {
 				h.refuse(w, r, rc, refusal{
 					outcome: outcomeRateLimited, code: "rate_limited", status: http.StatusTooManyRequests,
-					detail: "too many authentication failures", retryable: true, retryAfter: int(retryAfter.Seconds()),
+					detail: "too many authentication failures", retryable: true, retryAfter: ceilSeconds(retryAfter),
 				})
 				return
 			}
@@ -364,15 +397,39 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// GOV-01 (ZS-SVC-A-001 §4): resolve the authoritative tenant and operating
+	// Resolved BEFORE the risk assessment since 15 Dec 2026: carta-svc scores
+	// off-hours access, and "off hours" is the tenant's, not UTC's — the
+	// registry's timezone is the only place the gateway learns it. It also
+	// means an unknown or suspended tenant is refused without spending a
+	// carta-svc call.
+	//
+	// context before business processing begins. A valid token proves who is
+	// asking; it does not prove the tenant may transact, nor that the entity
+	// named in the token belongs to that tenant. The registry owns both facts.
+	//
+	// Skipped entirely when unconfigured — see config.TenantRegistryURL.
+	resolved, err := h.tenant.Resolve(ctx,
+		claims.TenantID, claims.LegalEntityID, materialWrite(originalMethod(r)))
+	if err != nil {
+		h.denyResolution(w, r, rc, claims, err)
+		return
+	}
+
 	// Continuous session-risk assessment (Doc 05 §3.11) — JWT verification
 	// above only proves the token was validly issued; this asks whether THIS
 	// request, right now, looks risky. A nil assessment means carta-svc is
 	// unconfigured or unreachable: that degrades to "not scored," never to a
 	// forced deny, since CARTA is an additive signal on top of the
 	// already-fail-closed JWT check, not a replacement for it.
+	// The method is the forwarded request's (X-Forwarded-Method): the outer
+	// call is always a GET from the console's diagnostic, so r.Method recorded
+	// every write as "GET ..." in carta-svc's assessments. The timezone is the
+	// tenant's (registry), so off-hours means the tenant's night; empty when
+	// resolution is off, which scores in UTC as before.
 	assessment := h.carta.Evaluate(ctx,
 		claims.Principal.PrincipalID, claims.TenantID, claims.LegalEntityID,
-		h.clientIP(r), r.Method+" "+r.Header.Get("X-Forwarded-Uri"),
+		h.clientIP(r), originalMethod(r)+" "+r.Header.Get("X-Forwarded-Uri"), resolved.Timezone,
 		// No resource-classification registry exists on this platform yet
 		// (see docs/architecture/full-architecture-gap-analysis.md #16) —
 		// CARTA_RESOURCE_SENSITIVITY is an explicit, honestly-labeled
@@ -387,6 +444,9 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 		h.refuse(w, r, rc, refusal{
 			outcome: outcomeCartaUnavailable, code: "auth_denied", status: http.StatusServiceUnavailable,
 			detail: "continuous risk assessment unavailable", retryable: true,
+			// The rest of the breaker's cooldown when carta-svc is being skipped,
+			// else a short default: retryable refusals say when to retry.
+			retryAfter: ceilSeconds(h.carta.RetryAfter()),
 		})
 		return
 	}
@@ -438,19 +498,6 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 			detail: "access denied by continuous risk assessment", severity: severityFor(assessment.Decision), dedicated: true,
 			headers: [][2]string{{"X-Carta-Decision", string(assessment.Decision)}},
 		})
-		return
-	}
-
-	// GOV-01 (ZS-SVC-A-001 §4): resolve the authoritative tenant and operating
-	// context before business processing begins. A valid token proves who is
-	// asking; it does not prove the tenant may transact, nor that the entity
-	// named in the token belongs to that tenant. The registry owns both facts.
-	//
-	// Skipped entirely when unconfigured — see config.TenantRegistryURL.
-	resolved, err := h.tenant.Resolve(ctx,
-		claims.TenantID, claims.LegalEntityID, materialWrite(originalMethod(r)))
-	if err != nil {
-		h.denyResolution(w, r, rc, claims, err)
 		return
 	}
 
@@ -534,8 +581,8 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 				)
 				h.metrics.ExchangeFailure(targetAudience)
 				h.refuse(w, r, rc, refusal{
-					outcome: outcomeOverloaded, code: "auth_denied", status: http.StatusServiceUnavailable,
-					detail: "audience exchange not configured", retryable: true,
+					outcome: outcomeTokenExchangeUnavailable, code: "auth_denied", status: http.StatusServiceUnavailable,
+					detail: "audience exchange not configured", retryable: true, retryAfter: 5,
 				})
 				return
 			}
@@ -548,8 +595,8 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 				)
 				h.metrics.ExchangeFailure(targetAudience)
 				h.refuse(w, r, rc, refusal{
-					outcome: outcomeOverloaded, code: "auth_denied", status: http.StatusServiceUnavailable,
-					detail: "token exchange failed", retryable: true,
+					outcome: outcomeTokenExchangeUnavailable, code: "auth_denied", status: http.StatusServiceUnavailable,
+					detail: "token exchange failed", retryable: true, retryAfter: 5,
 				})
 				return
 			}
@@ -893,6 +940,9 @@ const (
 	outcomeOverloaded               = "overloaded"
 	outcomeResidencyDenied          = "residency_denied"
 	outcomeResidencyUnresolved      = "residency_unresolved"
+	// outcomeTokenExchangeUnavailable: a route that needs its own audience
+	// (GW-5) could not get one. Was "overloaded", which it is not.
+	outcomeTokenExchangeUnavailable = "token_exchange_unavailable"
 )
 
 // denialReasonHeader names why a request was refused, on every refusal.
@@ -924,7 +974,7 @@ func (h *Handler) sessionLive(ctx context.Context, w http.ResponseWriter, r *htt
 		h.log.Error("identity session status unavailable — failing closed", zap.Error(err))
 		h.refuse(w, r, rc, refusal{
 			outcome: outcomeSessionStatusUnavailable, code: "auth_denied", status: http.StatusServiceUnavailable,
-			detail: "session status unavailable", retryable: true,
+			detail: "session status unavailable", retryable: true, retryAfter: 5,
 		})
 	}
 	return false

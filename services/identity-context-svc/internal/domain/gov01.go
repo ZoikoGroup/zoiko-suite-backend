@@ -358,6 +358,13 @@ var (
 	// ErrSupportApprovalLapsed: the request was not approved within the
 	// approval window; a new request is needed.
 	ErrSupportApprovalLapsed = errors.New("the support request was not approved in time; make a new request")
+
+	// ErrSupportHelperNotEligible: a self-service request named a helper who
+	// does not hold the support agent permission (IDENTITY_SUPPORT_SESSION_WORK).
+	ErrSupportHelperNotEligible = errors.New("the chosen helper is not a support agent")
+
+	// ErrSupportHelperIsSelf: a person cannot name themselves as their own helper.
+	ErrSupportHelperIsSelf = errors.New("you cannot be your own support helper")
 )
 
 // Support request approval states (migration 000011).

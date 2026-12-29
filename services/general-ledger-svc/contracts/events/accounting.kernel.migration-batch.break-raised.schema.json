@@ -1,0 +1,50 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.accounting.kernel.migration-batch.break-raised (general-ledger-svc, schema 1.0.0): ACC-17 reconciled a posted migration batch to its source trial balance and subledger control totals and found at least one difference; spec MigrationReconciliationFailed. The batch stays POSTED until the break is explained and it is reconciled again, and no evidence is frozen, so evidence_hash is empty. Written for tracker PC-03i, not inferred from samples.",
+  "properties": {
+    "batch_code": {
+      "type": "string"
+    },
+    "batch_id": {
+      "type": "string"
+    },
+    "batch_kind": {
+      "type": "string"
+    },
+    "book_id": {
+      "type": "string"
+    },
+    "cutover_date": {
+      "type": "string"
+    },
+    "differences": {
+      "description": "How many totals disagreed: the source trial balance debit and credit, and each control area.",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "evidence_hash": {
+      "description": "Always empty on a break: evidence is frozen only by a matched reconciliation.",
+      "type": "string"
+    },
+    "legal_entity_id": {
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "BREAK"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "batch_code",
+    "batch_id",
+    "batch_kind",
+    "book_id",
+    "cutover_date",
+    "differences",
+    "evidence_hash",
+    "legal_entity_id",
+    "status"
+  ],
+  "type": "object"
+}

@@ -63,6 +63,9 @@ type RegistryClient struct {
 	// registryURL is the tenant registry's base URL: cfg.TenantRegistryURL,
 	// or the mTLS URL once WithMTLS is applied.
 	registryURL string
+	// accessControlURL is access-control-svc's base URL: cfg.AccessControlURL,
+	// or its mTLS URL once WithAccessControlMTLS is applied.
+	accessControlURL string
 }
 
 func NewRegistryClient(cfg *config.Config, log *zap.Logger) *RegistryClient {
@@ -72,7 +75,8 @@ func NewRegistryClient(cfg *config.Config, log *zap.Logger) *RegistryClient {
 		client: &http.Client{
 			Timeout: 3 * time.Second, // strict timeout — hot path must not hang
 		},
-		registryURL: cfg.TenantRegistryURL,
+		registryURL:      cfg.TenantRegistryURL,
+		accessControlURL: cfg.AccessControlURL,
 	}
 }
 
@@ -84,10 +88,23 @@ func NewRegistryClient(cfg *config.Config, log *zap.Logger) *RegistryClient {
 // envelope to send, because minting one is what it is doing, so on the plain
 // URL the registry answers 401 and every sign-in fails closed.
 //
-// The access-control calls share client. They use plain http:// URLs, for
-// which the TLS settings of the transport do not apply.
+// The access-control calls share client. On a plain http:// URL the TLS
+// settings of the transport do not apply.
 func (c *RegistryClient) WithMTLS(mtlsURL string, client *http.Client) *RegistryClient {
 	c.registryURL = mtlsURL
+	c.client = client
+	return c
+}
+
+// WithAccessControlMTLS sends the permission-bundle reads to access-control-svc's
+// mTLS listener at mtlsURL through client, which presents this service's
+// workload certificate (tracker RG-4). A context resolve has no envelope to
+// send, so with access-control-svc's identity gate in require mode the plain
+// URL answers 401 and every sign-in fails closed. client must be the same
+// workload identity's client WithMTLS uses, when both are applied: the
+// registry calls share it.
+func (c *RegistryClient) WithAccessControlMTLS(mtlsURL string, client *http.Client) *RegistryClient {
+	c.accessControlURL = mtlsURL
 	c.client = client
 	return c
 }
@@ -420,7 +437,7 @@ func (c *RegistryClient) ResolvePermissionBundles(ctx context.Context, tenantID 
 // bundlesForRole resolves one role definition's active bundle ids.
 func (c *RegistryClient) bundlesForRole(ctx context.Context, tenantID, roleID string) ([]string, error) {
 	status, body, err := c.get(ctx, tenantID,
-		fmt.Sprintf("%s/v1/role-definitions/%s/permission-bundles", c.cfg.AccessControlURL, url.PathEscape(roleID)))
+		fmt.Sprintf("%s/v1/role-definitions/%s/permission-bundles", strings.TrimRight(c.accessControlURL, "/"), url.PathEscape(roleID)))
 	if err != nil {
 		return nil, fmt.Errorf("%w: access control: %v", ErrUpstreamRead, err)
 	}

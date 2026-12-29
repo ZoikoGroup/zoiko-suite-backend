@@ -1,8 +1,9 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.bank-statement.ingested (banking-connector-svc, schema 1.0.0). OBSERVED contract inferred from 22 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.bank-statement.ingested (banking-connector-svc, schema 1.1.0; 1.1.0 adds the optional bank value date, TR-05c1). OBSERVED contract inferred from 22 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
   "properties": {
     "closing_balance": {
-      "type": "integer"
+      "type": "number",
+      "description": "Exact statement balance as the bank reported it: a JSON number carrying every decimal place (up to 12), never rounded. Parse as a decimal, not a binary float. Reviewed 2026-12-01 (XC-04): the inferred \"integer\" only reflected whole-number samples; balances were always decimal."
     },
     "connection_id": {
       "type": "string"
@@ -51,6 +52,11 @@
           },
           "tenant_id": {
             "type": "string"
+          },
+          "value_date": {
+            "description": "The bank's value date of the statement line, YYYY-MM-DD (TR-05c1). Absent when the bank gave none: the value date is then unknown, and the booking date is never used in its place.",
+            "format": "date",
+            "type": "string"
           }
         },
         "required": [
@@ -71,7 +77,8 @@
       "type": "array"
     },
     "opening_balance": {
-      "type": "integer"
+      "type": "number",
+      "description": "Exact statement balance as the bank reported it: a JSON number carrying every decimal place (up to 12), never rounded. Parse as a decimal, not a binary float. Reviewed 2026-12-01 (XC-04): the inferred \"integer\" only reflected whole-number samples; balances were always decimal."
     },
     "statement": {
       "properties": {
@@ -95,7 +102,8 @@
           "type": "string"
         },
         "opening_balance": {
-          "type": "integer"
+          "type": "number",
+          "description": "Exact statement balance as the bank reported it: a JSON number carrying every decimal place (up to 12), never rounded. Parse as a decimal, not a binary float. Reviewed 2026-12-01 (XC-04): the inferred \"integer\" only reflected whole-number samples; balances were always decimal."
         },
         "source_id": {
           "type": "string"

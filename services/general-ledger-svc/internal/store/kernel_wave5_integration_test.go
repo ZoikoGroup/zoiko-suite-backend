@@ -21,6 +21,7 @@ type cenv struct {
 func (c *cenv) seed(t *testing.T, entity, bookCode, ccy, day string, lines ...[]string) {
 	t.Helper()
 	journal := uuid.NewString()
+	stmts := make([]sqlStmt, 0, len(lines))
 	for i, l := range lines {
 		// account, debit, credit, counterparty, transaction currency, transaction amount
 		cp, txc, txa := "", "", ""
@@ -30,12 +31,14 @@ func (c *cenv) seed(t *testing.T, entity, bookCode, ccy, day string, lines ...[]
 		if len(l) > 5 {
 			txc, txa = l[4], l[5]
 		}
-		if err := c.exec(`INSERT INTO ledger_entries (ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period, journal_id, journal_line_id, line_number, account_code, debit_amount, credit_amount,
+		stmts = append(stmts, sqlStmt{`INSERT INTO ledger_entries (ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period, journal_id, journal_line_id, line_number, account_code, debit_amount, credit_amount,
 				currency_code, transaction_date, posting_date, correlation_id, created_at, counterparty_id, transaction_amount, transaction_currency)
 			VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::uuid, $7::uuid, $8, $9, $10::numeric, $11::numeric, $12, $13::date, $13::date, 'seed', now(), NULLIF($14, ''), NULLIF($15, '')::numeric, NULLIF($16, ''))`,
-			uuid.NewString(), c.tenant, entity, bookCode, day[:7], journal, uuid.NewString(), i+1, l[0], l[1], l[2], ccy, day, cp, txa, txc); err != nil {
-			t.Fatal(err)
-		}
+			[]any{uuid.NewString(), c.tenant, entity, bookCode, day[:7], journal, uuid.NewString(), i + 1, l[0], l[1], l[2], ccy, day, cp, txa, txc}})
+	}
+	// the whole journal in one transaction: the ledger's balance check runs at commit (migration 000038)
+	if err := execInTx(context.Background(), c.admin, stmts...); err != nil {
+		t.Fatal(err)
 	}
 }
 

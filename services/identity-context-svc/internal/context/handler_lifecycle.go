@@ -250,6 +250,36 @@ func (h *Handler) CompleteReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, p)
 }
 
+// ── GET /v1/dev/credential-links/{principalID} ───────────────────────────────
+
+// GetDevCredentialLink returns the last activation (?purpose=activation) or
+// reset (?purpose=reset) link the development link store holds for a
+// principal: what a local stack, which emails nothing, would have sent. The
+// route exists only when cmd/server wires WithDevCredentialLinks, which needs
+// DEPLOY_ENVIRONMENT local or development and DEV_CREDENTIAL_LINKS_READABLE.
+func (h *Handler) GetDevCredentialLink(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	var purpose string
+	switch r.URL.Query().Get("purpose") {
+	case "activation":
+		purpose = domain.CredentialTokenActivation
+	case "reset":
+		purpose = domain.CredentialTokenReset
+	default:
+		writeError(w, r, http.StatusBadRequest, "purpose must be activation or reset")
+		return
+	}
+	link, expiresAt, found := h.devLinks(tenantID, chi.URLParam(r, "principalID"), purpose)
+	if !found {
+		writeError(w, r, http.StatusNotFound, "no link has been sent to this principal for that purpose")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"link": link, "expires_at": expiresAt.UTC(), "purpose": purpose})
+}
+
 // ── POST /v1/principals/{principalID}/password-resets ────────────────────────
 
 type requestResetRequest struct {
@@ -398,6 +428,11 @@ func (h *Handler) lifecycleError(w http.ResponseWriter, r *http.Request, err err
 		writeCoded(w, r, http.StatusUnauthorized, "bad_credential", err.Error())
 	case errors.Is(err, lifecycle.ErrLinkInvalid):
 		writeCoded(w, r, http.StatusBadRequest, "link_invalid", err.Error())
+	case errors.Is(err, lifecycle.ErrPolicy):
+		// A password the policy refuses (too short, breached, reused): the
+		// person chooses another. Unmapped, it answered 500 and the console
+		// could not say which rule the password broke.
+		writeCoded(w, r, http.StatusBadRequest, "password_policy", err.Error())
 	case errors.Is(err, lifecycle.ErrNotifierUnconfigured):
 		writeCoded(w, r, http.StatusNotImplemented, domain.ErrCodeUpstreamUnavailable,
 			"notification is not configured in this deployment")

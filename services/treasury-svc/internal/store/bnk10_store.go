@@ -63,17 +63,44 @@ const fxExposureColumns = `
 	rate_used::text, rate_as_of, rate_version, netting_scope,
 	buckets, gross_exposure_amount::text, net_exposure_amount::text,
 	status, has_stale_component, published_by_principal_id, published_at, superseded_by,
-	calculated_by_principal_id, correlation_id, created_at`
+	calculated_by_principal_id, correlation_id, created_at,
+	source_population_hash, source_population_count, bank_balances,
+	entity_functional_currency, entity_functional_currency_source, entity_functional_currency_version, coverage, rate_basis`
 
 func scanFXExposureSnapshot(row pgx.Row, s *domain.FXExposureSnapshot) error {
-	var buckets []byte
+	var buckets, balances, coverage []byte
+	// TR-17b1: NULL on a snapshot written before migration 000040.
+	var entityFunctional, entityFunctionalSource, rateBasis *string
 	if err := row.Scan(&s.SnapshotID, &s.TenantID, &s.LegalEntityID, &s.ExposureCurrency, &s.FunctionalCurrency, &s.AsOfTimestamp,
 		&s.RateUsed, &s.RateAsOf, &s.RateVersion, &s.NettingScope,
 		&buckets, &s.GrossExposureAmount, &s.NetExposureAmount,
 		&s.Status, &s.HasStaleComponent, &s.PublishedByPrincipalID, &s.PublishedAt, &s.SupersededBy,
 		&s.CalculatedByPrincipalID, &s.CorrelationID, &s.CreatedAt,
+		&s.SourcePopulationHash, &s.SourcePopulationCount, &balances,
+		&entityFunctional, &entityFunctionalSource, &s.EntityFunctionalCurrencyVersion, &coverage, &rateBasis,
 	); err != nil {
 		return err
+	}
+	s.ReportingCurrency = s.FunctionalCurrency
+	if entityFunctional != nil {
+		s.EntityFunctionalCurrency = *entityFunctional
+	}
+	if entityFunctionalSource != nil {
+		s.EntityFunctionalCurrencySource = *entityFunctionalSource
+	}
+	if rateBasis != nil {
+		s.RateBasis = *rateBasis
+		s.RateBasisNote = domain.FXRateBasisNote(*rateBasis)
+	}
+	if len(coverage) > 0 {
+		if err := json.Unmarshal(coverage, &s.Coverage); err != nil {
+			return err
+		}
+	}
+	if len(balances) > 0 {
+		if err := json.Unmarshal(balances, &s.BankBalances); err != nil {
+			return err
+		}
 	}
 	if len(buckets) > 0 {
 		if err := json.Unmarshal(buckets, &s.Buckets); err != nil {
@@ -136,18 +163,47 @@ func fxExposureStoreErr(err error) error {
 // insertFXExposureSnapshot inserts one CALCULATED snapshot and enqueues its
 // events inside tx.
 func (s *PgStore) insertFXExposureSnapshot(ctx context.Context, tx pgx.Tx, p domain.CalculateFXExposureParams, calc domain.FXExposureCalculation, buckets []byte, snap *domain.FXExposureSnapshot) error {
+	refs := calc.BankBalances
+	if refs == nil {
+		refs = []domain.FXBankBalanceRef{}
+	}
+	bankBalances, err := json.Marshal(refs)
+	if err != nil {
+		return err
+	}
+	// TR-17b1: the basis. A calculation without one goes in as NULL, and migration 000040's trigger refuses it.
+	var entityFunctional, entityFunctionalSource, rateBasis *string
+	var entityFunctionalVersion *int64
+	var coverage []byte
+	if calc.EntityFunctional.Currency != "" {
+		source := domain.FXFunctionalCurrencySourceREF01
+		entityFunctional, entityFunctionalSource = &calc.EntityFunctional.Currency, &source
+		entityFunctionalVersion = &calc.EntityFunctional.EntityVersion
+	}
+	if calc.RateBasis != "" {
+		rateBasis = &calc.RateBasis
+	}
+	if calc.Coverage != nil {
+		if coverage, err = json.Marshal(calc.Coverage); err != nil {
+			return err
+		}
+	}
 	row := tx.QueryRow(ctx, `
 		INSERT INTO fx_exposure_snapshots (
 			snapshot_id, tenant_id, legal_entity_id, exposure_currency, functional_currency, as_of_timestamp,
 			rate_used, rate_as_of, rate_version, netting_scope,
 			buckets, gross_exposure_amount, net_exposure_amount,
-			status, has_stale_component, calculated_by_principal_id, correlation_id
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'CALCULATED',$14,$15,$16)
+			status, has_stale_component, calculated_by_principal_id, correlation_id,
+			source_population_hash, source_population_count, bank_balances,
+			entity_functional_currency, entity_functional_currency_source, entity_functional_currency_version, coverage, rate_basis
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'CALCULATED',$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
 		RETURNING `+fxExposureColumns,
 		uuid.New().String(), p.TenantID, p.LegalEntityID, p.ExposureCurrency, p.FunctionalCurrency, calc.AsOfTimestamp,
 		calc.RateUsed.OrZero(), calc.RateAsOf, calc.RateVersion, p.NettingScope,
 		buckets, calc.GrossExposureAmount.OrZero(), calc.NetExposureAmount.OrZero(),
 		calc.HasStaleComponent, p.ActorPrincipalID, p.CorrelationID,
+		calc.SourcePopulationHash, calc.SourcePopulationCount, bankBalances,
+		entityFunctional, entityFunctionalSource, entityFunctionalVersion, coverage, rateBasis,
 	)
 	if err := scanFXExposureSnapshot(row, snap); err != nil {
 		return err
@@ -161,6 +217,16 @@ func (s *PgStore) insertFXExposureSnapshot(ctx context.Context, tx pgx.Tx, p dom
 		"functional_currency": snap.FunctionalCurrency,
 		"status":              snap.Status,
 		"has_stale_component": snap.HasStaleComponent,
+		// TR-17
+		"source_population_hash":  snap.SourcePopulationHash,
+		"source_population_count": snap.SourcePopulationCount,
+		// TR-17b1: functional_currency above is the reporting currency, its name from before.
+		"reporting_currency":                 snap.ReportingCurrency,
+		"entity_functional_currency":         snap.EntityFunctionalCurrency,
+		"entity_functional_currency_source":  snap.EntityFunctionalCurrencySource,
+		"entity_functional_currency_version": snap.EntityFunctionalCurrencyVersion,
+		"coverage":                           snap.Coverage,
+		"rate_basis":                         snap.RateBasis,
 	}); err != nil {
 		return err
 	}
@@ -172,6 +238,9 @@ func (s *PgStore) insertFXExposureSnapshot(ctx context.Context, tx pgx.Tx, p dom
 			"legal_entity_id":     snap.LegalEntityID,
 			"exposure_currency":   snap.ExposureCurrency,
 			"functional_currency": snap.FunctionalCurrency,
+			// TR-17b1: functional_currency above is the reporting currency, its name from before.
+			"reporting_currency":         snap.ReportingCurrency,
+			"entity_functional_currency": snap.EntityFunctionalCurrency,
 		})
 	}
 	return nil
@@ -194,14 +263,15 @@ func (s *PgStore) GetFXExposureSnapshot(ctx context.Context, tenantID, snapshotI
 
 // GetLatestFXExposure is GetFXExposureSnapshot's list-style counterpart —
 // the most recently calculated snapshot for a legal entity + currency
-// pair, regardless of status.
+// pair, regardless of status. TR-19: a snapshot not yet superseded comes
+// before any superseded one, as GetLatestCashPosition.
 func (s *PgStore) GetLatestFXExposure(ctx context.Context, tenantID, legalEntityID, exposureCurrency, functionalCurrency string) (*domain.FXExposureSnapshot, error) {
 	var snap domain.FXExposureSnapshot
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
 			SELECT `+fxExposureColumns+` FROM fx_exposure_snapshots
 			WHERE tenant_id=$1 AND legal_entity_id=$2 AND exposure_currency=$3 AND functional_currency=$4
-			ORDER BY created_at DESC LIMIT 1`,
+			ORDER BY (status = 'SUPERSEDED'), created_at DESC, snapshot_id DESC LIMIT 1`,
 			tenantID, legalEntityID, exposureCurrency, functionalCurrency)
 		return scanFXExposureSnapshot(row, &snap)
 	})
@@ -299,6 +369,9 @@ func (s *PgStore) PublishFXExposureSnapshot(ctx context.Context, p domain.Publis
 			"exposure_currency":   snap.ExposureCurrency,
 			"functional_currency": snap.FunctionalCurrency,
 			"status":              snap.Status,
+			// TR-17b1: empty entity_functional_currency on a snapshot calculated before it.
+			"reporting_currency":         snap.ReportingCurrency,
+			"entity_functional_currency": snap.EntityFunctionalCurrency,
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {

@@ -953,9 +953,24 @@ type stubAuthz struct {
 	principal  string
 	scope      string
 	actionType string
+
+	// probes and checks are the scopes asked as a probe (ProbeAllowed) and
+	// as a plain check (CheckAllowed), in order.
+	probes []string
+	checks []string
 }
 
 func (a *stubAuthz) CheckAllowed(_ context.Context, principalID, legalEntityID, actionType string) error {
+	a.checks = append(a.checks, legalEntityID)
+	return a.answer(principalID, legalEntityID, actionType)
+}
+
+func (a *stubAuthz) ProbeAllowed(_ context.Context, principalID, legalEntityID, actionType string) error {
+	a.probes = append(a.probes, legalEntityID)
+	return a.answer(principalID, legalEntityID, actionType)
+}
+
+func (a *stubAuthz) answer(principalID, legalEntityID, actionType string) error {
 	a.calls++
 	a.principal, a.scope, a.actionType = principalID, legalEntityID, actionType
 	if a.allow != nil && !a.allow[legalEntityID] {
@@ -1670,6 +1685,44 @@ func TestReads_AreEntityScoped(t *testing.T) {
 				t.Fatalf("expected %d, got %d", tc.want, got)
 			}
 		})
+	}
+}
+
+// F1 (walkthrough, 15 Dec 2026): the entity check is asked as a probe, so a
+// tenant-wide reader's read leaves no false DENY in the ledger; the platform
+// check, the last alternative, is asked plainly, so a refusal still reaches it.
+func TestReads_TheEntityCheckIsAProbe_ThePlatformCheckIsNot(t *testing.T) {
+	const entityB = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	get := func(az *stubAuthz, s *stubStore, path string) int {
+		r := chi.NewRouter()
+		handler.RegisterRoutes(r, handler.New(s, az, &stubPolicyClient{}, testAuthzScopeID, zap.NewNop()))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, authed(httptest.NewRequest(http.MethodGet, path, nil)))
+		return w.Code
+	}
+	decisionOfB := &stubStore{findByIDResult: &domain.GovernanceDecision{DecisionID: "d", LegalEntityID: entityB}}
+
+	tenantWide := &stubAuthz{allow: map[string]bool{testAuthzScopeID: true}}
+	if code := get(tenantWide, decisionOfB, "/v1/decisions/d"); code != 200 {
+		t.Fatalf("tenant-wide reader: %d", code)
+	}
+	if strings.Join(tenantWide.probes, ",") != entityB || strings.Join(tenantWide.checks, ",") != testAuthzScopeID {
+		t.Fatalf("probes %v checks %v: want the entity as a probe, then the platform scope as a plain check", tenantWide.probes, tenantWide.checks)
+	}
+
+	entityReader := &stubAuthz{allow: map[string]bool{entityB: true}}
+	if code := get(entityReader, decisionOfB, "/v1/decisions/d"); code != 200 || len(entityReader.checks) != 0 {
+		t.Fatalf("entity reader: %d, plain checks %v: the probe permits, nothing else is asked", code, entityReader.checks)
+	}
+
+	nobody := &stubAuthz{allow: map[string]bool{}}
+	if code := get(nobody, decisionOfB, "/v1/decisions/d"); code != 403 || strings.Join(nobody.checks, ",") != testAuthzScopeID {
+		t.Fatalf("refused reader: %d, plain checks %v: the refusal must end on a plain check, so it reaches the ledger", code, nobody.checks)
+	}
+
+	unfiltered := &stubAuthz{allow: map[string]bool{testAuthzScopeID: true}}
+	if code := get(unfiltered, &stubStore{}, "/v1/decisions"); code != 200 || len(unfiltered.probes) != 0 {
+		t.Fatalf("a read naming no entity: %d, probes %v: only the platform scope applies, asked plainly", code, unfiltered.probes)
 	}
 }
 

@@ -222,12 +222,13 @@ func checkBalanced(p *Proposal) error {
 	return nil
 }
 
-// checkLedgerPrecision refuses a functional amount the ledger cannot hold exactly. The ledger stores two decimals; an
-// amount with more would be rounded silently by the database, so it is refused instead.
+// checkLedgerPrecision refuses a functional amount the ledger cannot hold exactly. The engine has already rounded every
+// amount to its currency's minor units (REF-02); this is the storage bound under that rule: an amount with more than
+// LedgerScale decimals would be rounded silently by the database, so it is refused instead.
 func checkLedgerPrecision(p *Proposal) error {
 	for _, l := range p.Lines {
-		if i := strings.IndexByte(l.AmountFunctional, '.'); i >= 0 && len(strings.TrimRight(l.AmountFunctional[i+1:], "0")) > 2 {
-			return exc(FamData, "LEDGER_PRECISION", "line %d amount %s needs more than the two decimals the ledger stores", l.LineNo, l.AmountFunctional).
+		if r, ok := new(big.Rat).SetString(l.AmountFunctional); !ok || decimalPlaces(r) < 0 {
+			return exc(FamData, "LEDGER_PRECISION", "line %d amount %s needs more than the %d decimals the ledger stores", l.LineNo, l.AmountFunctional, LedgerScale).
 				with("line_no", l.LineNo).with("amount", l.AmountFunctional)
 		}
 	}

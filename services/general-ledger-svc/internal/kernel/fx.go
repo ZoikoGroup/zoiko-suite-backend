@@ -91,6 +91,11 @@ type FXOverride struct {
 	DecidedAt   *time.Time `json:"decided_at,omitempty"`
 	Note        string     `json:"decision_note,omitempty"`
 	FXRateID    string     `json:"fx_rate_id,omitempty"`
+	// IdempotencyKey is the caller's Idempotency-Key header (tracker ID-10); with RequestHash it is claimed in command_idempotency
+	// with the request, in one transaction. Existing is set on a replay.
+	IdempotencyKey string `json:"-"`
+	RequestHash    string `json:"-"`
+	Existing       bool   `json:"-"`
 }
 
 // FXFilter selects stored rates.
@@ -169,6 +174,8 @@ func (rr RateResolver) Basis(ctx context.Context, policyID, from, to string, asO
 type FXService struct {
 	Repo  FXRepo
 	Clock func() time.Time
+	// Claims resolves an Idempotency-Key; a request with a key is refused when it is nil.
+	Claims KeyClaims
 }
 
 func (s *FXService) now() time.Time {
@@ -221,6 +228,14 @@ func (s *FXService) Ingest(ctx context.Context, tenant string, a Actor, r FXRate
 
 // RequestOverride asks for a hand-keyed rate. It is not a rate until someone else approves it.
 func (s *FXService) RequestOverride(ctx context.Context, tenant string, a Actor, o FXOverride) (*FXOverride, error) {
+	// A retry with the same Idempotency-Key returns the request it already made: one pending request for an approver, not two.
+	var hash string
+	if o.IdempotencyKey != "" {
+		hash = RequestHash(o)
+		if got, ok, err := s.replayOverride(ctx, tenant, o.IdempotencyKey, hash); ok || err != nil {
+			return got, err
+		}
+	}
 	rate, at, err := checkRate(o.Base, o.Quote, o.Rate, o.RateType, o.EffectiveAt, "OVERRIDE", "pending")
 	if err != nil {
 		return nil, err
@@ -235,11 +250,28 @@ func (s *FXService) RequestOverride(ctx context.Context, tenant string, a Actor,
 	o.RequestID, o.TenantID, o.Source, o.RequestedBy, o.RequestedAt, o.Status = uuid.NewString(), tenant, "OVERRIDE", a.PrincipalID, s.now(), "PENDING"
 	o.SourceRate = "override-" + o.RequestID
 	o.DecidedBy, o.DecidedAt, o.Note, o.FXRateID = "", nil, "", ""
+	o.RequestHash = hash
 	if err := s.Repo.InsertOverride(ctx, &o, OutEvent{Fact: "fx.override-requested", AggregateType: "fx-override", AggregateID: o.RequestID, Actor: a.PrincipalID, CorrelationID: a.CorrelationID,
 		Data: map[string]any{"request_id": o.RequestID, "pair": o.Base + "/" + o.Quote, "rate": o.Rate, "reason": o.Reason}}); err != nil {
+		if errors.Is(err, ErrKeyClaimed) {
+			// a concurrent request with the same key committed first: this one wrote nothing and returns that one's request
+			if won, ok, rerr := s.replayOverride(ctx, tenant, o.IdempotencyKey, hash); ok || rerr != nil {
+				return won, rerr
+			}
+		}
 		return nil, err
 	}
 	return &o, nil
+}
+
+// replayOverride returns the override request an Idempotency-Key already created, if it did. It is returned as it stands now: a
+// retry after the request was decided shows the decision.
+func (s *FXService) replayOverride(ctx context.Context, tenant, key, hash string) (*FXOverride, bool, error) {
+	o, ok, err := replayClaimed(ctx, s.Claims, tenant, key, CommandRequestFXOverride, hash, func(id string) (*FXOverride, error) { return s.Repo.GetOverride(ctx, tenant, id) })
+	if ok {
+		o.Existing = true
+	}
+	return o, ok, err
 }
 
 // Decide approves or rejects a pending override. The approver is never the requester.

@@ -197,7 +197,7 @@ DOMAIN=$(echo "$M" | grep -c '^gateway_auth_')
 if [ "$DOMAIN" -ge 15 ]; then ok "domain metric series emitted ($DOMAIN)"; else bad "domain metrics ($DOMAIN, want >= 15)"; fi
 for fam in gateway_auth_verify_decisions_total gateway_auth_jwks_errors_total \
            gateway_auth_tenant_context_total gateway_auth_carta_decisions_total \
-           gateway_auth_exchange_failures_total; do
+           gateway_auth_dependency_breaker_state; do
   if echo "$M" | grep -q "^$fam"; then ok "  $fam"; else bad "  $fam missing"; fi
 done
 echo "$M" | grep -q '^readiness_up' && ok "  readiness_up gauge present" || bad "  readiness_up missing"
@@ -229,8 +229,16 @@ echo "-- 10b. GW-5 Per-service audience exchange --------------------------"
 # for the target service's audience when GATEWAY_AUDIENCE_ROUTES is configured.
 # The exchanged token is returned in X-Identity-Envelope, and the target
 # audience in X-Token-Audience. Both must be in authResponseHeaders.
+# The exchange-failure counter is labelled by audience, so it has a series
+# only per configured audience (pre-created at zero at start). With no
+# GATEWAY_AUDIENCE_ROUTES (the S5-B2 rollout has not started) there is none to
+# require (15 Dec 2026: this check used to fail on every stack for that reason).
 EXCH_METRIC=$(echo "$M" | grep '^gateway_auth_exchange_failures_total')
-if [ -n "$EXCH_METRIC" ]; then ok "  exchange failures metric present"; else bad "  exchange failures metric missing"; fi
+if grep -q 'GATEWAY_AUDIENCE_ROUTES' "$SVC/../../deployments/docker-compose.yml" 2>/dev/null; then
+  if [ -n "$EXCH_METRIC" ]; then ok "  exchange failures metric present"; else bad "  exchange failures metric missing"; fi
+else
+  ok "  exchange failures metric: no audience routes configured, so no series yet (S5-B2)"
+fi
 # Check that X-Identity-Envelope and X-Token-Audience are in authResponseHeaders
 COMPOSE="$SVC/../../deployments/docker-compose.yml"
 if [ -f "$COMPOSE" ]; then
@@ -390,11 +398,20 @@ if [ -n "$SKIP_FE" ]; then
 elif [ ! -d "$FE/node_modules" ]; then
   echo "  SKIP  console not installed at $FE (run npm ci there)"
 else
-  FEOUT=$(cd "$FE" && npx playwright test e2e/gateway-auth.spec.ts --reporter=list 2>&1)
-  FEPASS=$(echo "$FEOUT" | grep -cE "^\s+ok [0-9]+")
-  FEFAIL=$(echo "$FEOUT" | grep -cE "^\s+x  [0-9]+")
-  chk "console e2e failures" "$FEFAIL" "0"
-  if [ "$FEPASS" -ge 4 ]; then ok "console e2e passing ($FEPASS)"; else bad "console e2e passing ($FEPASS, want >= 4)"; fi
+  # The spec is tests/e2e/console/gateway.spec.ts (it was e2e/gateway-auth.spec.ts,
+  # which no longer exists). It needs a running console: FE_CONFIG names a
+  # Playwright config whose baseURL points at one (playwright.console.config.ts
+  # builds and starts its own on :3100). Counted from the summary line, which
+  # every reporter prints.
+  if [ -z "$FE_CONFIG" ]; then
+    echo "  SKIP  FE_CONFIG not set (a Playwright config pointing at a running console)"
+  else
+    FEOUT=$(cd "$FE" && npx playwright test -c "$FE_CONFIG" gateway.spec.ts --reporter=list 2>&1)
+    FEPASS=$(echo "$FEOUT" | grep -oE "[0-9]+ passed" | tail -1 | grep -oE "[0-9]+"); FEPASS=${FEPASS:-0}
+    FEFAIL=$(echo "$FEOUT" | grep -oE "[0-9]+ failed" | tail -1 | grep -oE "[0-9]+"); FEFAIL=${FEFAIL:-0}
+    chk "console e2e failures" "$FEFAIL" "0"
+    if [ "$FEPASS" -ge 13 ]; then ok "console e2e passing ($FEPASS)"; else bad "console e2e passing ($FEPASS, want >= 13)"; fi
+  fi
 fi
 
 echo

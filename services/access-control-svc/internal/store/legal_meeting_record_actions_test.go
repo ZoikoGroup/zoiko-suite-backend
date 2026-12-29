@@ -10,11 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000079 registers actions two services enforce (board-resolutions-svc meeting transitions and
+// Migration 000093 registers actions two services enforce (board-resolutions-svc meeting transitions and
 // corporate-actions-svc corporate record) and publishes version 3 of three role templates. The preparer and the
 // decider must stay different templates.
 
-func TestMigration000079_MeetingAndCorporateRecordActions(t *testing.T) {
+func TestMigration000093_MeetingAndCorporateRecordActions(t *testing.T) {
 	ctx := context.Background()
 	registered := map[string]struct{ owner, risk string }{
 		"MEETING_START":             {"board-resolutions-svc", "STANDARD"},
@@ -67,9 +67,9 @@ func TestMigration000079_MeetingAndCorporateRecordActions(t *testing.T) {
 	}
 }
 
-func TestMigration000079_DownRemovesOwnActionsAndTemplates(t *testing.T) {
+func TestMigration000093_DownRemovesOwnActionsAndTemplates(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000079_register_meeting_and_corporate_record_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000093_register_meeting_and_corporate_record_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -79,8 +79,8 @@ func TestMigration000079_DownRemovesOwnActionsAndTemplates(t *testing.T) {
 	var n int
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name IN ('MEETING_START','CORPORATE_RECORD_CREATE')`).Scan(&n))
 	require.Equal(t, 0, n)
-	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000079'`).Scan(&n))
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000093'`).Scan(&n))
 	require.Equal(t, 0, n)
-	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000078'`).Scan(&n))
-	require.Equal(t, 3, n, "000078's versions are untouched")
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000092'`).Scan(&n))
+	require.Equal(t, 3, n, "000092's versions are untouched")
 }

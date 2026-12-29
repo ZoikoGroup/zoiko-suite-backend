@@ -1,10 +1,14 @@
 package store_test
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/google/uuid"
+
+	"zoiko.io/general-ledger-svc/internal/domain"
+	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
 )
 
 // Wave 4 (payroll, fixed assets, inventory, tax) against real Postgres as the ordinary role: the subledger packs post approved
@@ -347,5 +351,30 @@ func TestEverySubledgerPackIsListedAndGoverned(t *testing.T) {
 		if !seen[n] {
 			t.Fatalf("missing pack %s", n)
 		}
+	}
+}
+
+// BR-04 D4.1/D4.2: a posting made from an accounting event carries that event's recorded origin (source system, object
+// type and id) on the account-postings population, so a bank reference tied to the same origin can find its cash leg.
+// A posting not made from an event carries none. The watermark digest is unchanged by it.
+func TestAccountPostings_CarryTheRecordedOrigin(t *testing.T) {
+	w := w4Setup(t)
+	cc := map[string]string{"cost_center": "CC-100"}
+	w.mustPostD(t, "PAYROLL.RUN_APPROVED", "", cc, map[string]any{"gross_pay": "1000.00", "tax_withheld": "200.00", "other_deductions": "0.00",
+		"employer_contributions": "0.00", "net_pay": "800.00", "payroll_run_ref": "PR-O", "approval_ref": "APPR-O", "payroll_rule_version": "uk-2026.2"})
+	w.mustPostD(t, "PAYROLL.PAYMENT_SETTLED", "", nil, map[string]any{"amount": "800.00", "payment_ref": "PAY-O", "payroll_run_ref": "PR-O"})
+	ctx := svcmiddleware.WithTenant(context.Background(), w.tenant)
+	page, err := w.pg.QueryAccountPostings(ctx, w.tenant, domain.AccountPostingsQuery{LegalEntityID: w.entity, AccountCodes: []string{"2340"}, NormalBalance: "CREDIT", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range page.Records {
+		if r.Attributes["origin_object_type"] == "doc" && r.Attributes["origin_system"] == "subledger" && r.Attributes["origin_object_id"] != "" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no record carried its origin: %+v", page.Records)
 	}
 }

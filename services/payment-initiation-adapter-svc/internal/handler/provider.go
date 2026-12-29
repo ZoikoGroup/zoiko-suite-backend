@@ -66,7 +66,7 @@ func (h *Handler) checkProviderBinding(w http.ResponseWriter, r *http.Request, r
 		return true
 	}
 	if h.engine == nil {
-		writeError(w, http.StatusUnprocessableEntity, "provider adapters are not enabled on this service")
+		writeErrorCode(w, http.StatusUnprocessableEntity, "provider_adapters_disabled", "provider adapters are not enabled on this service")
 		return false
 	}
 	if !providerKeyRe.MatchString(req.ProviderKey) || req.Rail == "" || req.ConnectorID == "" {
@@ -78,12 +78,12 @@ func (h *Handler) checkProviderBinding(w http.ResponseWriter, r *http.Request, r
 	if err := h.engine.CheckBinding(r.Context(), req.ProviderKey, req.Rail, req.Currency, string(req.Amount)); err != nil {
 		switch {
 		case errors.Is(err, providers.ErrProfileNotFound):
-			writeError(w, http.StatusUnprocessableEntity, "no certified provider profile for this provider_key")
+			writeErrorCode(w, http.StatusUnprocessableEntity, "provider_profile_not_certified", "no certified provider profile for this provider_key")
 		case errors.Is(err, providers.ErrProfileMismatch):
-			writeError(w, http.StatusUnprocessableEntity, "the provider profile cannot carry this payment (rail, currency or limit)")
+			writeErrorCode(w, http.StatusUnprocessableEntity, "profile_mismatch", "the provider profile cannot carry this payment (rail, currency or limit)")
 		default:
 			h.log.Error("PrepareAttempt: provider profile lookup failed", zap.Error(err))
-			writeError(w, http.StatusServiceUnavailable, "store unavailable")
+			writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		}
 		return false
 	}
@@ -99,7 +99,7 @@ func (h *Handler) sendViaEngine(w http.ResponseWriter, r *http.Request, a *domai
 	d, err := h.engine.Store.LoadDispatch(r.Context(), a.AttemptID)
 	if err != nil {
 		h.log.Error("sendViaEngine: dispatch lookup failed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return true
 	}
 	if d.ProviderKey == "" {
@@ -124,27 +124,30 @@ func (h *Handler) writeEngineResult(w http.ResponseWriter, a *domain.PaymentInit
 	case errors.Is(err, providers.ErrUnresolved):
 		// not an error of the request: the attempt honestly remains pending
 		writeJSON(w, http.StatusAccepted, map[string]any{"attempt_id": a.AttemptID, "status": domain.StatusPendingUnknown, "note": noteOr(res, "unresolved")})
-	case errors.Is(err, providers.ErrInFlight), errors.Is(err, providers.ErrPayloadChanged):
-		writeError(w, http.StatusConflict, "attempt is being sent, has changed state, or its payload differs from the one first sent")
+	case errors.Is(err, providers.ErrPayloadChanged):
+		// The payment that would leave now is not the one first sent: its subject changed (B19).
+		writeErrorCode(w, http.StatusConflict, "payload_changed", "the payload differs from the one first sent; nothing was sent")
+	case errors.Is(err, providers.ErrInFlight):
+		writeErrorCode(w, http.StatusConflict, "attempt_in_flight", "attempt is being sent or has changed state")
 	case errors.Is(err, providers.ErrNotBefore):
 		w.Header().Set("Retry-After", "30")
-		writeError(w, http.StatusTooManyRequests, "the provider asked to be called later")
+		writeErrorCode(w, http.StatusTooManyRequests, "provider_not_before", "the provider asked to be called later")
 	case errors.Is(err, providers.ErrCircuitOpen):
 		w.Header().Set("Retry-After", "60")
-		writeError(w, http.StatusServiceUnavailable, "the provider is failing; sending is paused and nothing was sent")
+		writeErrorCode(w, http.StatusServiceUnavailable, "provider_circuit_open", "the provider is failing; sending is paused and nothing was sent")
 	case errors.Is(err, providers.ErrConnectorRefused):
-		writeError(w, http.StatusUnprocessableEntity, ruleOf(err))
+		writeErrorCode(w, http.StatusUnprocessableEntity, "connector_refused", ruleOf(err))
 	case errors.Is(err, providers.ErrProfileNotFound), errors.Is(err, providers.ErrProfileMismatch), errors.Is(err, providers.ErrNotConfigured):
-		writeError(w, http.StatusUnprocessableEntity, ruleOf(err))
+		writeErrorCode(w, http.StatusUnprocessableEntity, "provider_profile_unusable", ruleOf(err))
 	case errors.Is(err, providers.ErrCredentialRefused):
-		writeError(w, http.StatusUnprocessableEntity, "the vault refused the provider credential; nothing was sent")
+		writeErrorCode(w, http.StatusUnprocessableEntity, "credential_refused", "the vault refused the provider credential; nothing was sent")
 	case errors.Is(err, providers.ErrConnectorDown), errors.Is(err, providers.ErrCredentialDown):
-		writeError(w, http.StatusServiceUnavailable, "a dependency is unavailable; nothing was sent")
+		writeErrorCode(w, http.StatusServiceUnavailable, "dependency_unavailable", "a dependency is unavailable; nothing was sent")
 	case errors.Is(err, domain.ErrAttemptNotFound):
-		writeError(w, http.StatusNotFound, "payment initiation attempt not found")
+		writeErrorCode(w, http.StatusNotFound, "attempt_not_found", "payment initiation attempt not found")
 	default:
 		h.log.Error("provider send failed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 	}
 }
 
@@ -163,7 +166,7 @@ func ruleOf(err error) string { return err.Error() }
 func (h *Handler) GetProviderDispatch(w http.ResponseWriter, r *http.Request) {
 	st := h.providerStore()
 	if st == nil {
-		writeError(w, http.StatusNotFound, "provider adapters are not enabled on this service")
+		writeErrorCode(w, http.StatusNotFound, "provider_adapters_disabled", "provider adapters are not enabled on this service")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -176,7 +179,7 @@ func (h *Handler) GetProviderDispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := st.LoadDispatch(r.Context(), a.AttemptID)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
@@ -185,7 +188,7 @@ func (h *Handler) GetProviderDispatch(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) GetProviderTransport(w http.ResponseWriter, r *http.Request) {
 	st := h.providerStore()
 	if st == nil {
-		writeError(w, http.StatusNotFound, "provider adapters are not enabled on this service")
+		writeErrorCode(w, http.StatusNotFound, "provider_adapters_disabled", "provider adapters are not enabled on this service")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -198,7 +201,7 @@ func (h *Handler) GetProviderTransport(w http.ResponseWriter, r *http.Request) {
 	}
 	entries, err := st.ListTransport(r.Context(), a.AttemptID)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	if entries == nil {
@@ -210,7 +213,7 @@ func (h *Handler) GetProviderTransport(w http.ResponseWriter, r *http.Request) {
 // QueryProvider asks the provider what it has for a PENDING_UNKNOWN attempt. It never sends the payment.
 func (h *Handler) QueryProvider(w http.ResponseWriter, r *http.Request) {
 	if h.engine == nil {
-		writeError(w, http.StatusNotFound, "provider adapters are not enabled on this service")
+		writeErrorCode(w, http.StatusNotFound, "provider_adapters_disabled", "provider adapters are not enabled on this service")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -235,7 +238,7 @@ func (h *Handler) QueryProvider(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) PublishProviderProfile(w http.ResponseWriter, r *http.Request) {
 	st := h.providerStore()
 	if st == nil {
-		writeError(w, http.StatusNotFound, "provider adapters are not enabled on this service")
+		writeErrorCode(w, http.StatusNotFound, "provider_adapters_disabled", "provider adapters are not enabled on this service")
 		return
 	}
 	key := chi.URLParam(r, "providerKey")
@@ -247,16 +250,16 @@ func (h *Handler) PublishProviderProfile(w http.ResponseWriter, r *http.Request)
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&spec); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid profile body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid profile body")
 		return
 	}
 	spec = spec.Normalize()
 	if err := spec.Validate(); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		writeErrorCode(w, http.StatusUnprocessableEntity, "invalid_profile", err.Error())
 		return
 	}
 	if spec.Kind != "BANK" {
-		writeError(w, http.StatusUnprocessableEntity, "this service publishes BANK profiles only")
+		writeErrorCode(w, http.StatusUnprocessableEntity, "profile_kind_unsupported", "this service publishes BANK profiles only")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -274,7 +277,7 @@ func (h *Handler) PublishProviderProfile(w http.ResponseWriter, r *http.Request)
 func (h *Handler) ListProviderProfiles(w http.ResponseWriter, r *http.Request) {
 	st := h.providerStore()
 	if st == nil {
-		writeError(w, http.StatusNotFound, "provider adapters are not enabled on this service")
+		writeErrorCode(w, http.StatusNotFound, "provider_adapters_disabled", "provider adapters are not enabled on this service")
 		return
 	}
 	list, err := st.ListProfiles(r.Context(), chi.URLParam(r, "providerKey"))
@@ -291,12 +294,12 @@ func (h *Handler) ListProviderProfiles(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) CertifyProviderProfile(w http.ResponseWriter, r *http.Request) {
 	st := h.providerStore()
 	if st == nil {
-		writeError(w, http.StatusNotFound, "provider adapters are not enabled on this service")
+		writeErrorCode(w, http.StatusNotFound, "provider_adapters_disabled", "provider adapters are not enabled on this service")
 		return
 	}
 	version, err := strconv.Atoi(chi.URLParam(r, "version"))
 	if err != nil || version < 1 {
-		writeError(w, http.StatusBadRequest, "version must be a positive integer")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_version", "version must be a positive integer")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -315,12 +318,12 @@ func (h *Handler) SetProviderProfileStatus(to string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		st := h.providerStore()
 		if st == nil {
-			writeError(w, http.StatusNotFound, "provider adapters are not enabled on this service")
+			writeErrorCode(w, http.StatusNotFound, "provider_adapters_disabled", "provider adapters are not enabled on this service")
 			return
 		}
 		version, err := strconv.Atoi(chi.URLParam(r, "version"))
 		if err != nil || version < 1 {
-			writeError(w, http.StatusBadRequest, "version must be a positive integer")
+			writeErrorCode(w, http.StatusBadRequest, "invalid_version", "version must be a positive integer")
 			return
 		}
 		principalID, ok := h.requirePrincipal(w, r)
@@ -339,13 +342,13 @@ func (h *Handler) SetProviderProfileStatus(to string) http.HandlerFunc {
 func (h *Handler) writeProfileError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, providers.ErrProfileNotFound):
-		writeError(w, http.StatusNotFound, "provider profile not found")
+		writeErrorCode(w, http.StatusNotFound, "provider_profile_not_found", "provider profile not found")
 	case errors.Is(err, providers.ErrProfileSelfCertify):
-		writeError(w, http.StatusForbidden, providers.ErrProfileSelfCertify.Error())
+		writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", providers.ErrProfileSelfCertify.Error())
 	case errors.Is(err, providers.ErrProfileState), errors.Is(err, providers.ErrProfileExists):
-		writeError(w, http.StatusConflict, err.Error())
+		writeErrorCode(w, http.StatusConflict, "profile_conflict", err.Error())
 	default:
 		h.log.Error("provider profile store failed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 	}
 }

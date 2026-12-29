@@ -47,7 +47,7 @@ sent, and decided by someone other than the requester.
 `event_outbox` rows with `destination = 'WORKFLOW_CASE'` and `status = 'PENDING'` are retried with
 backoff; `obligation_escalation_failures_total{action="OPEN_CASE"}` counts refusals. Check
 workflow-svc and that `svc-obligations` holds `CASE_OPEN` in the tenant (authorization 000044).
-Parked rows (`status = 'FAILED'`) are requeued with `PgStore.RequeueFailedOutbox`.
+Parked rows (`status = 'FAILED'`) are put back only by the governed redrive (`internal/store/outbox_redrive.go`, migration 000024): authorized per legal entity, scoped, maker-checker for bulk, audited. The old unconditional requeue was removed.
 
 ### Calendar corrections not applied
 The consumer retries an event until every clock on the older version is recalculated; the log

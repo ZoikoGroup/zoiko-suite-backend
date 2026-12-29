@@ -8,10 +8,30 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"zoiko.io/general-ledger-svc/internal/kernel"
+	"zoiko.io/general-ledger-svc/internal/ref03"
 )
 
 // fxSource is where this tenant's exchange rates come from: a configured source, else the kernel's own rate store.
+// With the REF-03 shadow on, every answer is also compared with tenant-entity-registry-svc, never changed by it.
 func (h *KernelHandler) fxSource(tenant string) kernel.FXSource {
+	if h.fxRegistry != nil {
+		return ref03.Source{Registry: h.fxRegistry, Tenant: tenant}
+	}
+	return h.fxShadow.Wrap(tenant, h.ownFXSource(tenant))
+}
+
+// fxStoreRetired refuses a write to GL's own rate store once REF-03 is the rate source: a rate keyed here would be
+// stored but never used, which is worse than refused. The store stays readable for audit.
+func (h *KernelHandler) fxStoreRetired(w http.ResponseWriter) bool {
+	if h.fxRegistry == nil {
+		return false
+	}
+	writeError(w, http.StatusConflict, "fx_rates_owned_by_ref03",
+		"exchange rates are kept in REF-03 (tenant-entity-registry-svc): ingest them with POST /v1/fx/observations and approve them into a rate set there; a hand-keyed rate is a MANUAL_EXCEPTION observation with its reason and evidence")
+	return true
+}
+
+func (h *KernelHandler) ownFXSource(tenant string) kernel.FXSource {
 	if h.fx != nil {
 		return h.fx
 	}
@@ -27,7 +47,11 @@ func (h *KernelHandler) fxSvc(w http.ResponseWriter) (*kernel.FXService, bool) {
 		writeError(w, http.StatusNotImplemented, "fx_not_configured", "")
 		return nil, false
 	}
-	return &kernel.FXService{Repo: fr}, true
+	svc := &kernel.FXService{Repo: fr}
+	if kc, ok := h.repo.(kernel.KeyClaims); ok {
+		svc.Claims = kc
+	}
+	return svc, true
 }
 
 type fxRateBody struct {
@@ -59,7 +83,7 @@ func (h *KernelHandler) IngestFXRate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenant, a, ok := h.guard(w, r, actionFXRateManage)
-	if !ok {
+	if !ok || h.fxStoreRetired(w) {
 		return
 	}
 	svc, ok := h.fxSvc(w)
@@ -145,6 +169,11 @@ func (h *KernelHandler) RequestFXOverride(w http.ResponseWriter, r *http.Request
 		return
 	}
 	tenant, a, ok := h.guard(w, r, actionFXRateManage)
+	if !ok || h.fxStoreRetired(w) {
+		return
+	}
+	// the key is checked after the retirement check, so a retired route always answers that it is retired
+	key, ok := requireCommandKey(w, r)
 	if !ok {
 		return
 	}
@@ -158,12 +187,12 @@ func (h *KernelHandler) RequestFXOverride(w http.ResponseWriter, r *http.Request
 		return
 	}
 	got, err := svc.RequestOverride(r.Context(), tenant, a, kernel.FXOverride{Base: strings.ToUpper(b.Base), Quote: strings.ToUpper(b.Quote), Rate: b.Rate, RateType: strings.ToUpper(b.RateType),
-		EffectiveAt: at, RateDate: b.RateDate, Reason: b.Reason})
+		EffectiveAt: at, RateDate: b.RateDate, Reason: b.Reason, IdempotencyKey: key})
 	if err != nil {
 		h.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, got)
+	writeCreatedOrReplay(w, got, got.Existing)
 }
 
 func (h *KernelHandler) ListFXOverrides(w http.ResponseWriter, r *http.Request) {
@@ -194,7 +223,7 @@ func (h *KernelHandler) decideFXOverride(approve bool) http.HandlerFunc {
 			return
 		}
 		tenant, a, ok := h.guard(w, r, actionFXRateApprove)
-		if !ok {
+		if !ok || h.fxStoreRetired(w) {
 			return
 		}
 		svc, ok := h.fxSvc(w)

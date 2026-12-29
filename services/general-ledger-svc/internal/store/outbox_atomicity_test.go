@@ -84,8 +84,8 @@ func TestPgStore_Outbox_CreateJournal_Atomicity_RealDB(t *testing.T) {
 		ApprovalStatus:       domain.ApprovalStatusDraft,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 500, CreditAmount: 0},
-		{AccountCode: "2000", DebitAmount: 0, CreditAmount: 500},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("500"), CreditAmount: domain.MustAmount("0")},
+		{AccountCode: "2000", DebitAmount: domain.MustAmount("0"), CreditAmount: domain.MustAmount("500")},
 	}
 
 	resultLines, created, err := s.CreateJournal(ctx, h, lines)
@@ -143,8 +143,8 @@ func TestPgStore_Outbox_TransitionJournal_ValidatedAndPosted_RealDB(t *testing.T
 		ApprovalStatus:       domain.ApprovalStatusDraft,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 250, CreditAmount: 0},
-		{AccountCode: "2000", DebitAmount: 0, CreditAmount: 250},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("250"), CreditAmount: domain.MustAmount("0")},
+		{AccountCode: "2000", DebitAmount: domain.MustAmount("0"), CreditAmount: domain.MustAmount("250")},
 	}
 
 	_, _, err := s.CreateJournal(ctx, h, lines)
@@ -196,8 +196,8 @@ func TestPgStore_Outbox_ReverseJournal_Atomicity_RealDB(t *testing.T) {
 		ApprovalStatus:       domain.ApprovalStatusPosted,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 300, CreditAmount: 0},
-		{AccountCode: "2000", DebitAmount: 0, CreditAmount: 300},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("300"), CreditAmount: domain.MustAmount("0")},
+		{AccountCode: "2000", DebitAmount: domain.MustAmount("0"), CreditAmount: domain.MustAmount("300")},
 	}
 	_, _, err := s.CreateJournal(ctx, h, lines)
 	require.NoError(t, err)
@@ -221,8 +221,8 @@ func TestPgStore_Outbox_ReverseJournal_Atomicity_RealDB(t *testing.T) {
 		CorrelationID:        uuid.New().String(),
 	}
 	reversingLines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 0, CreditAmount: 300},
-		{AccountCode: "2000", DebitAmount: 300, CreditAmount: 0},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("0"), CreditAmount: domain.MustAmount("300")},
+		{AccountCode: "2000", DebitAmount: domain.MustAmount("300"), CreditAmount: domain.MustAmount("0")},
 	}
 
 	_, created, err := s.ReverseJournal(ctx, tenantID, originalJournalID, reversingHeader, reversingLines, "reverser-1")

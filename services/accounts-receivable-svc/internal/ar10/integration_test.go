@@ -550,6 +550,66 @@ func TestNeg30_RefundDestinationChangedAfterApproval(t *testing.T) {
 	require.Equal(t, http.StatusConflict, mapStatus(err))
 }
 
+// TestPY01_RefundPaymentSubjectBindsTheAdapterToTheApproval is tracker PY-01: the adapter re-reads the refund and binds the
+// attempt to its approved subject. The subject is served only while the refund still re-derives its approved hash.
+func TestPY01_RefundPaymentSubjectBindsTheAdapterToTheApproval(t *testing.T) {
+	e := newEnv(t)
+	type view struct {
+		RefundID     string            `json:"refund_id"`
+		State        string            `json:"state"`
+		ApprovedHash string            `json:"approved_hash"`
+		Subject      map[string]string `json:"subject"`
+	}
+	read := func(id, tenant string) (int, view) {
+		code, b := e.get("getRefundPaymentSubject?refund_id="+id, "anyone", tenant)
+		var v view
+		if code == http.StatusOK {
+			require.NoError(t, json.Unmarshal(b, &v), string(b))
+		}
+		return code, v
+	}
+
+	// not yet approved: nothing payable
+	rc := e.receipt("500.00")
+	pending := e.newRefund(rc, "120.00")
+	code, v := read(pending.RefundID, e.tenant)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, RfPendingApproval, v.State)
+	require.Empty(t, v.ApprovedHash)
+	require.Nil(t, v.Subject, "an unapproved refund exposes no subject")
+
+	// approved and submitted: the approved hash and subject are what the gateway was given
+	r := e.approvedRefund("200.00")
+	code, b := e.submit(r.RefundID)
+	require.Equal(t, http.StatusOK, code, string(b))
+	got := e.refund(r.RefundID)
+	require.NotEmpty(t, got.ApprovedHash)
+	require.Equal(t, got.ApprovedHash, e.gw.lastIn.ApprovedHash, "the attempt carries the approved binding hash")
+	require.Equal(t, r.RefundID, e.gw.lastIn.SourceReference)
+	code, v = read(r.RefundID, e.tenant)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, RfSubmitted, v.State)
+	require.Equal(t, got.ApprovedHash, v.ApprovedHash)
+	require.Equal(t, map[string]string{"legal_entity_id": got.LegalEntityID, "payer_account_ref": got.PayerAccountRef, "payee_ref": got.DestinationRef,
+		"amount": "200.0000", "currency": got.Currency}, v.Subject)
+
+	// an approval invalidated by a destination change exposes nothing
+	r2 := e.approvedRefund("100.00")
+	e.dest.put("dest-2", e.party, "USD", "fp-2", "ACTIVE")
+	e.must(http.StatusOK, "changeRefundDestination", pRequester, map[string]any{"refund_id": r2.RefundID, "expected_version": e.ver(r2.RefundID), "destination_ref": "dest-2",
+		"reason_code": "CUSTOMER_REQUEST", "evidence_id": "ev-2"})
+	code, v = read(r2.RefundID, e.tenant)
+	require.Equal(t, http.StatusOK, code)
+	require.Empty(t, v.ApprovedHash)
+	require.Nil(t, v.Subject)
+
+	// unknown or another tenant's refund: not found
+	code, _ = read(uuid.NewString(), e.tenant)
+	require.Equal(t, http.StatusNotFound, code)
+	code, _ = read(r.RefundID, uuid.NewString())
+	require.Equal(t, http.StatusNotFound, code)
+}
+
 func mapStatus(err error) int {
 	var p *kit.Problem
 	if errors.As(kit.MapPgErr(err), &p) {

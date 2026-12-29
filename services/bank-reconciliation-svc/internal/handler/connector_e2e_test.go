@@ -18,6 +18,7 @@ import (
 	"zoiko.io/bank-reconciliation-svc/internal/banking"
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 	"zoiko.io/bank-reconciliation-svc/internal/envelope"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
 
 // TestCanonicalMatch_AgainstRealBankingConnector is the cross-process proof
@@ -43,7 +44,7 @@ func TestCanonicalMatch_AgainstRealBankingConnector(t *testing.T) {
 	}
 	ctx := context.Background()
 	tenant := fmt.Sprintf("tenant-c2-e2e-%d", time.Now().UnixNano())
-	txnID := seedConnectorCanonical(t, ctx, dsn, tenant, 125.50, "USD")
+	txnID := seedConnectorCanonical(t, ctx, dsn, tenant, exact.Must("125.50"), "USD")
 
 	t.Run("connector refuses a principal-less read", func(t *testing.T) {
 		// What banking.HTTPClient sent before the fix: tenant only.
@@ -68,7 +69,7 @@ func TestCanonicalMatch_AgainstRealBankingConnector(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetCanonicalTransaction: %v", err)
 		}
-		if got.TransactionID != txnID || got.TenantID != tenant || got.Amount != 125.50 ||
+		if got.TransactionID != txnID || got.TenantID != tenant || got.Amount.Cmp(exact.Must("125.50")) != 0 ||
 			got.Currency != "USD" || got.Status != "NORMALIZED" {
 			t.Fatalf("unexpected canonical transaction: %+v", got)
 		}
@@ -78,7 +79,7 @@ func TestCanonicalMatch_AgainstRealBankingConnector(t *testing.T) {
 		s := newStubStore()
 		s.lines["sl-e2e"] = &domain.StatementLine{
 			StatementLineID: "sl-e2e", TenantID: tenant, LegalEntityID: "e1",
-			Amount: 125.50, CurrencyCode: "USD", Status: domain.StatementLineStatusUnmatched,
+			Amount: exact.Must("125.50"), CurrencyCode: "USD", Status: domain.StatementLineStatusUnmatched,
 		}
 		r := newRouterWithBanking(s, banking.NewHTTPClient(baseURL))
 		// The headers this service's own envelope policy already requires
@@ -107,7 +108,7 @@ func TestCanonicalMatch_AgainstRealBankingConnector(t *testing.T) {
 // seedConnectorCanonical writes the minimum BNK-02/03/04 chain the
 // connector's canonical read needs — connection, statement, line, NORMALIZED
 // canonical transaction — directly into its database.
-func seedConnectorCanonical(t *testing.T, ctx context.Context, dsn, tenant string, amount float64, currency string) string {
+func seedConnectorCanonical(t *testing.T, ctx context.Context, dsn, tenant string, amount exact.Decimal, currency string) string {
 	t.Helper()
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {

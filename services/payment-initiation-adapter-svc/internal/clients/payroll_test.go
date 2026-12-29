@@ -23,12 +23,19 @@ func payrollServer(t *testing.T, status int, body string) *PayrollHTTPClient {
 	return NewPayrollHTTPClient(srv.URL)
 }
 
-func TestVerifyInstructionFingerprint(t *testing.T) {
+const payrollSubject = `"subject":{"legal_entity_id":"le-1","payer_account_ref":"acct-1","payee_ref":"payee-1","amount":"2400.4","currency":"GBP","value_date":"2026-12-31"}`
+
+func TestAuthorizedInstructionSubject(t *testing.T) {
 	ctx := context.Background()
-	if err := payrollServer(t, 200, `{"state":"SUBMITTED_TO_BANKING","fingerprint":"sha256:x"}`).VerifyInstructionFingerprint(ctx, "t-1", "i-1", "sha256:x"); err != nil {
+	got, err := payrollServer(t, 200, `{"state":"SUBMITTED_TO_BANKING","fingerprint":"sha256:x",`+payrollSubject+`}`).AuthorizedInstructionSubject(ctx, "t-1", "i-1", "sha256:x")
+	if err != nil {
 		t.Fatalf("a matching approved fingerprint must verify: %v", err)
 	}
-	if err := payrollServer(t, 200, `{"state":"APPROVED","fingerprint":"sha256:x"}`).VerifyInstructionFingerprint(ctx, "t-1", "i-1", "sha256:x"); err != nil {
+	want := domain.AuthorizedSubject{LegalEntityID: "le-1", PayerAccountRef: "acct-1", PayeeRef: "payee-1", Amount: "2400.4", Currency: "GBP", ExecutionDate: "2026-12-31"}
+	if *got != want {
+		t.Fatalf("subject = %+v, want %+v", *got, want)
+	}
+	if _, err := payrollServer(t, 200, `{"state":"APPROVED","fingerprint":"sha256:x",`+payrollSubject+`}`).AuthorizedInstructionSubject(ctx, "t-1", "i-1", "sha256:x"); err != nil {
 		t.Fatalf("APPROVED must verify: %v", err)
 	}
 	for name, c := range map[string]struct {
@@ -36,15 +43,18 @@ func TestVerifyInstructionFingerprint(t *testing.T) {
 		body   string
 		want   error
 	}{
-		"different fingerprint": {200, `{"state":"APPROVED","fingerprint":"sha256:y"}`, domain.ErrPayrollFingerprintMismatch},
+		"different fingerprint": {200, `{"state":"APPROVED","fingerprint":"sha256:y",` + payrollSubject + `}`, domain.ErrPayrollFingerprintMismatch},
 		"not approved":          {200, `{"state":"VALIDATED","fingerprint":""}`, domain.ErrPayrollFingerprintMismatch},
 		"empty fingerprint":     {200, `{"state":"APPROVED","fingerprint":""}`, domain.ErrPayrollFingerprintMismatch},
 		"superseded":            {200, `{"state":"SUPERSEDED","fingerprint":"sha256:x"}`, domain.ErrPayrollFingerprintMismatch},
 		"unknown instruction":   {404, ``, domain.ErrPayrollFingerprintMismatch},
 		"server error":          {503, ``, ErrPayrollFingerprintUnavailable},
 		"garbage":               {200, `nope`, ErrPayrollFingerprintUnavailable},
+		// A payroll-run-svc from before PY-01 sends no subject: it cannot be checked, so it is not a pass.
+		"no subject":         {200, `{"state":"APPROVED","fingerprint":"sha256:x"}`, ErrPayrollFingerprintUnavailable},
+		"incomplete subject": {200, `{"state":"APPROVED","fingerprint":"sha256:x","subject":{"payee_ref":"p"}}`, ErrPayrollFingerprintUnavailable},
 	} {
-		err := payrollServer(t, c.status, c.body).VerifyInstructionFingerprint(ctx, "t-1", "i-1", "sha256:x")
+		_, err := payrollServer(t, c.status, c.body).AuthorizedInstructionSubject(ctx, "t-1", "i-1", "sha256:x")
 		if !errors.Is(err, c.want) {
 			t.Errorf("%s: want %v, got %v", name, c.want, err)
 		}

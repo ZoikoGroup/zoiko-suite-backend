@@ -25,6 +25,7 @@ import (
 	"github.com/exaring/otelpgx"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -32,22 +33,30 @@ import (
 	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
+	"zoiko.io/bank-reconciliation-svc/internal/accountregistry"
 	"zoiko.io/bank-reconciliation-svc/internal/authz"
 	"zoiko.io/bank-reconciliation-svc/internal/banking"
+	"zoiko.io/bank-reconciliation-svc/internal/bankpop"
+	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/close"
 	"zoiko.io/bank-reconciliation-svc/internal/config"
 	svcenvelope "zoiko.io/bank-reconciliation-svc/internal/envelope"
 	"zoiko.io/bank-reconciliation-svc/internal/events"
 	"zoiko.io/bank-reconciliation-svc/internal/handler"
 	"zoiko.io/bank-reconciliation-svc/internal/health"
+	"zoiko.io/bank-reconciliation-svc/internal/idemarchive"
+	"zoiko.io/bank-reconciliation-svc/internal/identity"
 	"zoiko.io/bank-reconciliation-svc/internal/ledger"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
 	"zoiko.io/bank-reconciliation-svc/internal/mtls"
+	"zoiko.io/bank-reconciliation-svc/internal/problem"
 	"zoiko.io/bank-reconciliation-svc/internal/store"
 	"zoiko.io/bank-reconciliation-svc/internal/telemetry"
+	"zoiko.io/bank-reconciliation-svc/internal/tolerance"
 	"zoiko.io/eventing/inbox"
 	"zoiko.io/eventing/kafkaout"
 	"zoiko.io/eventing/outbox"
+	"zoiko.io/identity-envelope/apicontract"
 )
 
 // platformScopeID mirrors authorization-svc's own constant of the same
@@ -131,7 +140,16 @@ func main() {
 	}
 
 	// ── 4. Store, outbox relay, jurisdiction validator ───────────────────────
-	pgStore := store.New(pool, log, store.WithEventRegion(cfg.EventResidencyRegion))
+	pgStore := store.New(pool, log, store.WithEventRegion(cfg.EventResidencyRegion),
+		// BR-04a: where a rule set's governed tolerance is resolved, and the
+		// service identity automatic matches are recorded under.
+		store.WithToleranceResolver(tolerance.NewHTTPClient(cfg.FinancialControlURL)),
+		store.WithEngineIdentity(cfg.MatchingEnginePrincipalID),
+		store.WithRequireCertificationFingerprint(cfg.RequireCertFingerprint),
+		store.WithGovernedSupersession(cfg.GovernedSupersede),
+		store.WithPredecessorChain(cfg.RequirePredecessorChain),
+		store.WithIdempotencyArchiveLookup(cfg.IdempotencyArchiveLookup),
+		store.WithLegacyCompletionGuard(cfg.LegacyCompleteMode != "allow"))
 
 	// ── 4b. Transactional outbox relay (ZS-EVENT-001 §6) ─────────────────────
 	// Reconciliation lifecycle events are written to eventing_outbox in the
@@ -209,6 +227,9 @@ func main() {
 
 	// ── 5. Router + handler ───────────────────────────────────────────────────
 	r := chi.NewRouter()
+	// TR-18b2a (B68): a well-formed caller Zoiko-Request-Id/X-Request-Id is kept, else one is minted, and chi's
+	// RequestID below takes the same id, so logs and problem documents name one request id.
+	r.Use(apicontract.RequestID)
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
@@ -227,9 +248,53 @@ func main() {
 	// handler so no request reaches business logic without a resolved tenant,
 	// actor, correlation and — on material writes — an idempotency key.
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
+	// TR-18b2a (B68): every refusal is an RFC 9457 problem document. EnvelopeRefusals rewrites the vendored envelope
+	// middleware's refusal; CaptureRequest is innermost, so each handler's writer carries its request.
+	r.Use(apicontract.EnvelopeRefusals)
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
+	r.Use(apicontract.CaptureRequest)
+	r.NotFound(problem.NotFound)
+	r.MethodNotAllowed(problem.MethodNotAllowed)
 
-	h := handler.New(pgStore, authzClient, ledgerClient, bankingClient, closeClient, log)
+	// BR-02a: the BOOK side of every reconciliation is read from the same
+	// general-ledger-svc the journal checks use, through its control
+	// population contract (account-postings).
+	ledgerPopulations := bookpop.NewHTTPSource(cfg.LedgerServiceURL)
+	h := handler.New(pgStore, authzClient, ledgerClient, bankingClient, closeClient, log).
+		WithBookSource(ledgerPopulations).
+		// BR-02b: the cash account's balance at the statement date, for the
+		// balance proof (same ledger, account-balances population).
+		WithBookBalanceSource(ledgerPopulations).
+		// BR-11a: BNK-01 (treasury-svc) says which entity owns a bank account.
+		WithAccountRegistry(accountregistry.NewHTTPRegistry(cfg.TreasuryServiceURL)).
+		// BR-11b: the BANK side, from this service's register (legacy) or from
+		// BNK-03's accepted statements (bnk03), per BANK_SIDE_SOURCE.
+		WithBankSide(cfg.BankSideSource, bankpop.NewHTTPSource(cfg.BankingConnectorURL)).
+		// BR-04a: matching rule sets, versions, approval and run pins.
+		WithMatchingRules(pgStore).
+		WithEngineIdentity(cfg.MatchingEnginePrincipalID)
+	h.WithLegacyCompletion(cfg.LegacyCompleteMode, cfg.LegacyDeprecationAt)
+	if cfg.MatchingEngine {
+		h.WithMatchingEngine(pgStore).WithCandidateWindows(pgStore).
+			// BR-04e: stable financial identity; the payment aliases are read-only from payment-status-svc.
+			WithIdentity(pgStore, identity.NewHTTPSource(cfg.PaymentStatusServiceURL))
+	}
+	if cfg.IdempotencyAdmin {
+		h.WithIdempotencyAdmin(pgStore) // D7: legal holds, archive verification, retention figures; never deletes
+	}
+	// D7: scheduled archiving of completed claims for the named tenants (copies only; 30-day minimum enforced by the store).
+	for _, t := range cfg.IdempotencyArchiveTenants {
+		if _, err := uuid.Parse(t); err != nil {
+			log.Fatal("BANKREC_IDEMPOTENCY_ARCHIVE_TENANTS holds a value that is not a UUID", zap.String("value", t))
+		}
+	}
+	go idemarchive.Run(relayCtx, pgStore, idemarchive.Config{Tenants: cfg.IdempotencyArchiveTenants, Interval: cfg.IdempotencyArchiveInterval,
+		Age: cfg.IdempotencyArchiveAge, Batch: cfg.IdempotencyArchiveBatch}, log)
+	if cfg.GovernedSupersede {
+		// BR-17h (CTO directive D3): execution needs the close service's single-use period grant, consumed over HTTP. It
+		// fails closed (503) when the close service is unreachable, has the grant routes off, or refuses.
+		h.WithGovernedSupersession(pgStore, close.NewGrantClient(cfg.CloseServiceURL, cfg.ServicePrincipalID, log))
+	}
 	handler.RegisterRoutes(r, h)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

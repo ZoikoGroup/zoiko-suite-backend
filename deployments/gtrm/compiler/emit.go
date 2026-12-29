@@ -90,6 +90,16 @@ var untrustedInboundHeaders = []string{
 	"X-On-Behalf-Of",
 	"X-Source-Channel-Basis",
 
+	// Commercial-class headers (S3-D1; 15 Dec 2026). gateway-auth-svc sets them
+	// from commercial-account-svc and configuration-feature-flag-svc reads
+	// X-Commercial-Plan as the ONLY source of a caller's plan (NP-08), and
+	// authorization-svc reads X-Org-Unit-Id as a decision attribute. Neither was
+	// on either list, so a client's forged plan or org unit reached both
+	// services through the edge (found by the gateway walkthrough with an echo
+	// backend). Stripped here and overwritten by ForwardAuth below.
+	"X-Commercial-Plan",
+	"X-Org-Unit-Id",
+
 	// NOT stripped, deliberately: X-Purpose-Context, X-Approval-Reference,
 	// X-Evidence-Refs, X-Causation-Id, X-Workflow-Instance-Id, X-Book-Id,
 	// X-Expected-Version. The §4 envelope contract makes these caller-written
@@ -131,6 +141,8 @@ var untrustedInboundHeaders = []string{
 		"X-Initiating-Subject-Id",
 		"X-On-Behalf-Of",
 		"X-Identity-Envelope",
+		"X-Commercial-Plan",
+		"X-Org-Unit-Id",
 	}
 
 const (

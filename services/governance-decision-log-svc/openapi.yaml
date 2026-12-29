@@ -148,7 +148,7 @@ paths:
         - {name: actor, in: query, schema: {type: string}, description: actor_id}
         - {name: entity, in: query, schema: {type: string}, description: 'legal_entity_id; the read is then authorized on that entity'}
         - {name: action, in: query, schema: {type: string}, description: action_type}
-        - {name: rule_basis, in: query, schema: {type: string}}
+        - {name: rule_basis, in: query, schema: {type: string}, description: 'Any part of rule_basis, case-insensitive (% and _ are literal).'}
         - {name: from, in: query, schema: {type: string, format: date-time}, description: 'decided_at lower bound (inclusive)'}
         - {name: to, in: query, schema: {type: string, format: date-time}, description: 'decided_at upper bound (inclusive)'}
         - {name: domain, in: query, schema: {type: string}, description: 'decision_domains code, e.g. FINANCE_TAX'}
@@ -382,6 +382,43 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/access:
+    get:
+      tags: [decisions]
+      operationId: getLedgerAccess
+      summary: What the caller may do on the ledger (read, replay, seal)
+      description: |
+        Added 16 Dec 2026 (Governance Log walkthrough step 11) so the console
+        can hide what a person cannot open instead of trying it and failing.
+        Every check is sent to authorization-svc as a probe: it is kept in
+        access_decision_log and no DENY is relayed to this ledger, because
+        asking "may I" refuses nothing. read counts the given
+        entity, then the platform scope; replay only the given entity (the
+        platform scope when none is given), as the replay route checks it;
+        seal is tenant-wide.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - {name: legal_entity_id, in: query, schema: {type: string}, description: Also count rights held on this entity.}
+      responses:
+        '200':
+          description: The caller's rights; false is an answer, not an error.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [principal_id, read, replay, seal]
+                properties:
+                  principal_id: {type: string}
+                  read: {type: boolean}
+                  replay: {type: boolean}
+                  seal: {type: boolean}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '503':
           $ref: '#/components/responses/Unavailable'
   /v1/evidence/chain/verify:

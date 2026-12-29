@@ -273,6 +273,22 @@ func TestPolicyVersionAdmission_INT_NP_003(t *testing.T) {
 	if v, _ := p.Check(hdr(), "/vendor/x"); v != nil {
 		t.Fatalf("'vendor' is not a version: %+v", v)
 	}
+	// Behind a service prefix the version is the second segment: ForwardAuth
+	// sees /evidence-requirements/v1/... before the prefix is stripped. Only
+	// the first segment used to be read, so any version passed there.
+	if v, ver := p.Check(hdr(), "/policy-svc/v2/policies"); v != nil || ver != "v2" {
+		t.Fatalf("prefixed supported version: %+v %q", v, ver)
+	}
+	if v, ver := p.Check(hdr(), "/policy-svc/v3/policies"); v == nil || v.Kind != KindVersionUnsupported || ver != "v3" {
+		t.Fatalf("prefixed unsupported version must be refused: %+v %q", v, ver)
+	}
+	if v, ver := p.Check(hdr(), "/policy-svc/healthz"); v != nil || ver != "" {
+		t.Fatalf("prefixed unversioned route: %+v %q", v, ver)
+	}
+	// Nothing deeper than the second segment is a version.
+	if v, ver := p.Check(hdr(), "/files/abc/v3"); v != nil || ver != "" {
+		t.Fatalf("a third-segment identifier is not a version: %+v %q", v, ver)
+	}
 }
 
 func TestPolicyVersionHeaderNeverFallsBack(t *testing.T) {

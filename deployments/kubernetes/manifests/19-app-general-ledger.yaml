@@ -80,6 +80,25 @@ spec:
         # short name and would NXDOMAIN inside K8s — override explicitly here.
         - name: AUTHZ_SERVICE_URL
           value: "http://authorization-svc.zoiko-governance.svc.cluster.local:8089"
+        # REF-05 period authority: off -> shadow -> enforce (GL SPEC_DEVIATIONS_REF05).
+        - name: PERIOD_GATE_MODE
+          value: "off"
+        - name: ACCOUNTING_PERIOD_URL
+          value: "http://accounting-period-svc.zoiko-finance.svc.cluster.local:8174"
+        - name: CLOSE_SERVICE_URL
+          value: "http://financial-close-svc.zoiko-finance.svc.cluster.local:8104"
+        # REF-03 exchange rates: off -> shadow -> registry (GL SPEC_DEVIATIONS_REF03).
+        - name: FX_RATE_SOURCE_MODE
+          value: "off"
+        - name: TENANT_REGISTRY_URL
+          value: "http://tenant-svc.zoiko-identity.svc.cluster.local:8081"
+        # REF-02 minor units: journal amounts are refused past their currency's precision (A16).
+        - name: CURRENCY_REGISTRY_URL
+          value: "http://currency-registry-svc.zoiko-finance.svc.cluster.local:8172"
+        - name: EVIDENCE_REQUIREMENTS_URL
+          value: "http://evidence-requirements-svc.zoiko-governance.svc.cluster.local:8130"
+        # Balance snapshot signing keys (A19): SNAPSHOT_SIGNING_KEYS from a mounted secret; none here,
+        # so snapshots are refused until a key is provisioned.
         - name: OTEL_EXPORTER_OTLP_ENDPOINT
           value: "http://otel-collector.zoiko-infra.svc.cluster.local:4318"
         livenessProbe:
@@ -88,9 +107,10 @@ spec:
             port: 8098
           initialDelaySeconds: 15
           periodSeconds: 10
+        # readyz, not healthz: liveness answers whenever the process is up; readiness checks the database.
         readinessProbe:
           httpGet:
-            path: /healthz
+            path: /readyz
             port: 8098
           initialDelaySeconds: 15
           periodSeconds: 10

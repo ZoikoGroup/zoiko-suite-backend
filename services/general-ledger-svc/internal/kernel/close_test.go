@@ -9,7 +9,7 @@ import (
 
 func TestHMACSignerSignsAndVerifies(t *testing.T) {
 	s := HMACSigner{Key: []byte("0123456789abcdef0123456789abcdef"), KeyID: "k1"}
-	sig, id := s.Sign("hash-1")
+	sig, id, _ := s.Sign(context.Background(), "hash-1")
 	if len(sig) != 64 || id != "k1" {
 		t.Fatalf("%q %q", sig, id)
 	}

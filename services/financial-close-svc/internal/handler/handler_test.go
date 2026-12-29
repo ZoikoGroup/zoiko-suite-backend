@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -36,17 +38,44 @@ type stubStore struct {
 	transitions    []domain.PeriodTransition
 	reopenRequests []*domain.ReopenRequest
 
+	// strictTransitions (tracker PC-02): most fixtures write a period
+	// straight into CLOSE_REVIEW or AUTHORIZED_REOPEN, standing for one
+	// someone else prepared. While false, a period with no transition on
+	// record at all answers stubSeedPreparer as its preparers (a principal no
+	// test certifies as). Set true to answer only what is recorded, as the
+	// real store does: an untracked period then has no preparer ("").
+	strictTransitions bool
+	// preparerErr fails both preparer lookups, as a database outage does.
+	preparerErr error
+	// correlations records the correlation id each accrual and prepayment write received in its context (tracker
+	// PC-03a/b); actors records the principal the store was given where it has no other record of it (PC-03b).
+	correlations []string
+	actors       []string
+	// allocationEvents records each allocation store write as fact:correlation:actor (tracker PC-03d).
+	allocationEvents []string
+	// snapshotEvents records each snapshot store write that publishes as fact:correlation:actor (tracker PC-03f).
+	snapshotEvents []string
+	// lineageRebuilds and lineageEvents record what the ACC-18 writes that publish received (tracker PC-03g).
+	lineageRebuilds []domain.LineageRebuildResult
+	lineageEvents   []string
+
 	controlRuns         []domain.SubledgerControlRun
+	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
+	reperformClaims     map[string][2]string // idempotency key -> {request hash, reperformance run id} (tracker PC-04)
+	traceClaims         map[string][2]string // tracker ID-01, VerifyTracePath
+	reopenClaims        map[string][2]string // tracker ID-01, RequestReopen
+	snapshotClaims      map[string][3]string // tracker ID-01: key -> {command, request hash, snapshot id}
 	controlExceptions   map[string]*domain.ControlException // control_exception_id -> row
 	closeRequirements   []*domain.CloseRequirement
 	listRequirementsErr error
+	listRemovedErr      error // tracker PC-02b: the removed-controls read fails
 	createRunErr        error
 	listRunsErr         error
 
 	schedules            map[string]*domain.AccrualSchedule
 	createAccrualErr     error
 	transitionAccrualErr error
-	amendAccrualErr      error
+	amendments           map[string]*domain.ScheduleAmendment    // tracker PC-06, amendment id -> amendment
 	recognitions         map[string][]domain.RecognitionInstance // scheduleID -> instances
 	createRecognitionErr error
 	listRecognitionsErr  error
@@ -59,7 +88,6 @@ type stubStore struct {
 	prepaymentSchedules     map[string]*domain.PrepaymentSchedule
 	createPrepaymentErr     error
 	transitionPrepaymentErr error
-	modifyPrepaymentErr     error
 	prepaymentRecognitions  map[string][]domain.PrepaymentRecognitionInstance
 	createPrepaymentRecErr  error
 	listPrepaymentRecErr    error
@@ -101,6 +129,10 @@ type stubStore struct {
 
 	// claims mirrors command_idempotency: key -> what it created.
 	claims map[string]stubClaim
+
+	// closeGateModes mirrors close_gate_modes (tracker PC-05b); closeGateModesErr fails every read of it.
+	closeGateModes    map[string]*domain.GateModeSetting
+	closeGateModesErr error
 }
 
 type stubClaim struct{ command, hash, id string }
@@ -374,12 +406,56 @@ func (s *stubStore) GetCloseHistory(_ context.Context, periodID string) (*domain
 	return h, nil
 }
 
+const stubSeedPreparer = "seed-preparer"
+
+// untracked reports whether periodID stands for a fixture seeded directly
+// into its state (see strictTransitions).
+func (s *stubStore) untracked(periodID string) bool {
+	if s.strictTransitions {
+		return false
+	}
+	for _, t := range s.transitions {
+		if t.FiscalPeriodID == periodID {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *stubStore) GetLatestTransitionPrincipal(_ context.Context, periodID, toState string) (string, error) {
+	if s.preparerErr != nil {
+		return "", s.preparerErr
+	}
 	for i := len(s.transitions) - 1; i >= 0; i-- {
 		t := s.transitions[i]
 		if t.FiscalPeriodID == periodID && t.ToState == toState {
 			return t.PrincipalID, nil
 		}
+	}
+	if s.untracked(periodID) {
+		return stubSeedPreparer, nil
+	}
+	return "", nil
+}
+
+func (s *stubStore) GetCurrentReopenRequester(_ context.Context, periodID string) (string, error) {
+	if s.preparerErr != nil {
+		return "", s.preparerErr
+	}
+	for i := len(s.transitions) - 1; i >= 0; i-- {
+		t := s.transitions[i]
+		if t.FiscalPeriodID != periodID || t.ToState != domain.PeriodAuthorizedReopen {
+			continue
+		}
+		for _, r := range s.reopenRequests {
+			if t.ReopenRequestID != "" && r.RequestID == t.ReopenRequestID && r.FiscalPeriodID == periodID {
+				return r.RequestedByPrincipalID, nil
+			}
+		}
+		return "", nil
+	}
+	if s.untracked(periodID) {
+		return stubSeedPreparer, nil
 	}
 	return "", nil
 }
@@ -416,6 +492,20 @@ func (s *stubStore) ListCloseRequirements(_ context.Context, legalEntityID strin
 			out = append(out, *cr)
 		}
 	}
+	return out, nil
+}
+
+func (s *stubStore) ListRemovedSubledgerControls(_ context.Context, legalEntityID string) ([]domain.CloseRequirement, error) {
+	if s.listRemovedErr != nil {
+		return nil, s.listRemovedErr
+	}
+	var out []domain.CloseRequirement
+	for _, cr := range s.closeRequirements {
+		if cr.LegalEntityID == legalEntityID && cr.Kind == domain.CloseRequirementSubledgerControl && cr.RemovedAt != nil {
+			out = append(out, *cr)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].RemovedAt.After(*out[j].RemovedAt) })
 	return out, nil
 }
 
@@ -457,7 +547,7 @@ func (s *stubStore) CreateControlRun(_ context.Context, run *domain.SubledgerCon
 	s.controlRuns = append(s.controlRuns, *run)
 	// Mirror the real store's transaction: a run that lands EXCEPTION gets
 	// exactly one OPEN resolution-workflow row.
-	if run.Status == "EXCEPTION" {
+	if run.Status == "EXCEPTION" && run.Engine == nil { // PC-05a: an engine run's exception is the engine's
 		exc := &domain.ControlException{
 			ControlExceptionID: uuid.NewString(),
 			TenantID:           run.TenantID,
@@ -609,8 +699,16 @@ func (s *stubStore) CertifyControlRun(_ context.Context, controlRunID, certifica
 	if run.CertificationStatus != nil {
 		return nil, domain.ErrControlAlreadyCertified
 	}
+	if _, reperformed := s.controlFollowUps(controlRunID); reperformed {
+		return nil, domain.ErrControlAlreadyReperformed
+	}
 	if run.RunByPrincipalID == principalID {
 		return nil, domain.ErrControlSelfCertification
+	}
+	for prior := s.findControlRun(run.ReperformanceOfRunID); prior != nil; prior = s.findControlRun(prior.ReperformanceOfRunID) {
+		if exc, _ := s.controlFollowUps(prior.ControlRunID); exc != nil && exc.ResolvedByPrincipalID == principalID {
+			return nil, domain.ErrControlSelfCertification
+		}
 	}
 	if run.Status == "EXCEPTION" {
 		exc, err := s.GetControlExceptionByRun(context.Background(), controlRunID)
@@ -625,6 +723,9 @@ func (s *stubStore) CertifyControlRun(_ context.Context, controlRunID, certifica
 			return nil, err
 		}
 	}
+	if certificationStatus == domain.ControlCertificationCertified && run.PopulationAssertion != domain.PopulationAsserted {
+		return nil, domain.ErrControlPopulationNotAsserted // mirrors PgStore.CertifyControlRun (tracker PC-05 D3)
+	}
 	now := time.Now().UTC()
 	status := certificationStatus
 	run.CertificationStatus = &status
@@ -635,7 +736,8 @@ func (s *stubStore) CertifyControlRun(_ context.Context, controlRunID, certifica
 	return &cp, nil
 }
 
-func (s *stubStore) CreateAccrualSchedule(_ context.Context, sch *domain.AccrualSchedule, key, hash string) (bool, error) {
+func (s *stubStore) CreateAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, key, hash string) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createAccrualErr != nil {
 		return false, s.createAccrualErr
 	}
@@ -735,7 +837,7 @@ func (s *stubStore) CompleteAccrualSchedule(_ context.Context, scheduleID string
 	return s.transitionAccrual(scheduleID, domain.AccrualStatusActive, domain.AccrualStatusCompleted)
 }
 
-func (s *stubStore) CancelAccrualSchedule(_ context.Context, sch *domain.AccrualSchedule, principalID, key, hash string, at time.Time) (bool, error) {
+func (s *stubStore) CancelAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, principalID, key, hash string, at time.Time) (bool, error) {
 	if id, replay, err := s.lookupClaim(key, "CancelAccrual", hash); err != nil || replay {
 		if replay {
 			*sch = *s.schedules[id]
@@ -746,40 +848,22 @@ func (s *stubStore) CancelAccrualSchedule(_ context.Context, sch *domain.Accrual
 	if !ok {
 		return false, domain.ErrAccrualNotFound
 	}
+	if err := stubExpectedVersion(ctx, existing.Version); err != nil {
+		return false, err
+	}
 	if existing.Status == domain.AccrualStatusCompleted || existing.Status == domain.AccrualStatusCancelled {
 		return false, domain.ErrInvalidAccrualTransition
 	}
 	existing.Status = domain.AccrualStatusCancelled
 	existing.CancelledAt, existing.CancelledByPrincipalID = &at, &principalID
+	existing.Version = stubVersionOf(existing.Version) + 1
 	*sch = *existing
 	s.recordClaim(key, "CancelAccrual", hash, sch.ScheduleID)
 	return false, nil
 }
 
-func (s *stubStore) AmendAccrualSchedule(_ context.Context, sch *domain.AccrualSchedule, totalAmount float64, periodCount int, key, hash string) (bool, error) {
-	if id, replay, err := s.lookupClaim(key, "AmendFutureSchedule", hash); err != nil || replay {
-		if replay {
-			*sch = *s.schedules[id]
-		}
-		return replay, err
-	}
-	if s.amendAccrualErr != nil {
-		return false, s.amendAccrualErr
-	}
-	existing, ok := s.schedules[sch.ScheduleID]
-	if !ok {
-		return false, domain.ErrAccrualNotFound
-	}
-	if existing.Status != domain.AccrualStatusApproved && existing.Status != domain.AccrualStatusActive {
-		return false, domain.ErrInvalidAccrualTransition
-	}
-	existing.TotalAmount, existing.PeriodCount = totalAmount, periodCount
-	*sch = *existing
-	s.recordClaim(key, "AmendFutureSchedule", hash, sch.ScheduleID)
-	return false, nil
-}
-
-func (s *stubStore) CreateRecognitionInstance(_ context.Context, inst *domain.RecognitionInstance) (bool, error) {
+func (s *stubStore) CreateRecognitionInstance(ctx context.Context, inst *domain.RecognitionInstance) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createRecognitionErr != nil {
 		return false, s.createRecognitionErr
 	}
@@ -820,7 +904,8 @@ func (s *stubStore) GetRecognitionReversalByInstance(_ context.Context, recognit
 	return s.reversals[recognitionInstanceID], nil
 }
 
-func (s *stubStore) CreateRecognitionReversal(_ context.Context, rev *domain.RecognitionReversal) (bool, error) {
+func (s *stubStore) CreateRecognitionReversal(ctx context.Context, rev *domain.RecognitionReversal) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createReversalErr != nil {
 		return false, s.createReversalErr
 	}
@@ -836,7 +921,8 @@ func (s *stubStore) CreateRecognitionReversal(_ context.Context, rev *domain.Rec
 	return true, nil
 }
 
-func (s *stubStore) CreatePrepaymentSchedule(_ context.Context, sch *domain.PrepaymentSchedule, key, hash string) (bool, error) {
+func (s *stubStore) CreatePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, key, hash string) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createPrepaymentErr != nil {
 		return false, s.createPrepaymentErr
 	}
@@ -913,14 +999,17 @@ func (s *stubStore) ActivatePrepaymentSchedule(_ context.Context, scheduleID str
 	return err
 }
 
-func (s *stubStore) CompletePrepaymentSchedule(_ context.Context, scheduleID string) error {
+func (s *stubStore) CompletePrepaymentSchedule(ctx context.Context, scheduleID, principalID string) error {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
+	s.actors = append(s.actors, "complete:"+principalID)
 	if s.completePrepaymentErr != nil {
 		return s.completePrepaymentErr
 	}
 	return s.transitionPrepayment(scheduleID, domain.PrepaymentStatusActive, domain.PrepaymentStatusCompleted)
 }
 
-func (s *stubStore) TerminatePrepaymentSchedule(_ context.Context, sch *domain.PrepaymentSchedule, principalID, reason, treatment, key, hash string, at time.Time) (bool, error) {
+func (s *stubStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, principalID, reason, treatment, key, hash string, at time.Time) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if id, replay, err := s.lookupClaim(key, "TerminatePrepayment", hash); err != nil || replay {
 		if replay {
 			*sch = *s.prepaymentSchedules[id]
@@ -931,41 +1020,23 @@ func (s *stubStore) TerminatePrepaymentSchedule(_ context.Context, sch *domain.P
 	if !ok {
 		return false, domain.ErrPrepaymentNotFound
 	}
+	if err := stubExpectedVersion(ctx, existing.Version); err != nil {
+		return false, err
+	}
 	if existing.Status == domain.PrepaymentStatusCompleted || existing.Status == domain.PrepaymentStatusTerminated {
 		return false, domain.ErrInvalidPrepaymentTransition
 	}
 	existing.Status = domain.PrepaymentStatusTerminated
 	existing.TerminatedAt, existing.TerminatedByPrincipalID = &at, &principalID
 	existing.TerminationReason, existing.TerminationFinalTreatment = &reason, &treatment
+	existing.Version = stubVersionOf(existing.Version) + 1
 	*sch = *existing
 	s.recordClaim(key, "TerminatePrepayment", hash, sch.ScheduleID)
 	return false, nil
 }
 
-func (s *stubStore) ModifyFuturePrepaymentSchedule(_ context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, key, hash string) (bool, error) {
-	if id, replay, err := s.lookupClaim(key, "ModifyPrepayment", hash); err != nil || replay {
-		if replay {
-			*sch = *s.prepaymentSchedules[id]
-		}
-		return replay, err
-	}
-	if s.modifyPrepaymentErr != nil {
-		return false, s.modifyPrepaymentErr
-	}
-	existing, ok := s.prepaymentSchedules[sch.ScheduleID]
-	if !ok {
-		return false, domain.ErrPrepaymentNotFound
-	}
-	if existing.Status != domain.PrepaymentStatusApproved && existing.Status != domain.PrepaymentStatusActive {
-		return false, domain.ErrInvalidPrepaymentTransition
-	}
-	existing.TotalAmount, existing.PeriodCount = totalAmount, periodCount
-	*sch = *existing
-	s.recordClaim(key, "ModifyPrepayment", hash, sch.ScheduleID)
-	return false, nil
-}
-
-func (s *stubStore) CreatePrepaymentRecognition(_ context.Context, inst *domain.PrepaymentRecognitionInstance) (bool, error) {
+func (s *stubStore) CreatePrepaymentRecognition(ctx context.Context, inst *domain.PrepaymentRecognitionInstance) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createPrepaymentRecErr != nil {
 		return false, s.createPrepaymentRecErr
 	}
@@ -1096,7 +1167,8 @@ func (s *stubStore) SupersedeAllocationRule(_ context.Context, ruleID string, ne
 	return false, nil
 }
 
-func (s *stubStore) ActivateAllocationRule(_ context.Context, ruleVersionID string) error {
+func (s *stubStore) ActivateAllocationRule(_ context.Context, ruleVersionID, correlationID, actorID string) error {
+	s.allocationEvents = append(s.allocationEvents, "activate:"+correlationID+":"+actorID)
 	for _, rule := range s.allocationRules {
 		if rule.RuleVersionID == ruleVersionID && rule.Status == domain.AllocationRuleStatusApproved {
 			rule.Status = domain.AllocationRuleStatusActive
@@ -1134,7 +1206,8 @@ func (s *stubStore) GetAllocationRun(_ context.Context, runID string) (*domain.A
 	return &cp, nil
 }
 
-func (s *stubStore) MarkAllocationRunCalculated(_ context.Context, runID string, sourceAmount float64, at time.Time) error {
+func (s *stubStore) MarkAllocationRunCalculated(_ context.Context, runID string, sourceAmount float64, at time.Time, correlationID, actorID string) error {
+	s.allocationEvents = append(s.allocationEvents, "calculated:"+correlationID+":"+actorID)
 	if s.markCalcErr != nil {
 		return s.markCalcErr
 	}
@@ -1146,7 +1219,8 @@ func (s *stubStore) MarkAllocationRunCalculated(_ context.Context, runID string,
 	return nil
 }
 
-func (s *stubStore) MarkAllocationRunPosted(_ context.Context, r *domain.AllocationRun, journalID string, at time.Time, _, _ string) error {
+func (s *stubStore) MarkAllocationRunPosted(_ context.Context, r *domain.AllocationRun, journalID string, at time.Time, correlationID, actorID string) error {
+	s.allocationEvents = append(s.allocationEvents, "posted:"+correlationID+":"+actorID)
 	if s.markPostedErr != nil {
 		return s.markPostedErr
 	}
@@ -1158,7 +1232,8 @@ func (s *stubStore) MarkAllocationRunPosted(_ context.Context, r *domain.Allocat
 	return nil
 }
 
-func (s *stubStore) MarkAllocationRunFailed(_ context.Context, runID, reason string) error {
+func (s *stubStore) MarkAllocationRunFailed(_ context.Context, runID, reason, correlationID, actorID string) error {
+	s.allocationEvents = append(s.allocationEvents, "failed:"+correlationID+":"+actorID)
 	if s.markFailedErr != nil {
 		return s.markFailedErr
 	}
@@ -1192,7 +1267,8 @@ func (s *stubStore) ListAllocationExceptions(_ context.Context, legalEntityID st
 	return out, nil
 }
 
-func (s *stubStore) CreateFXRevaluationRun(_ context.Context, run *domain.FXRevaluationRun, key, hash string) (bool, error) {
+func (s *stubStore) CreateFXRevaluationRun(ctx context.Context, run *domain.FXRevaluationRun, key, hash string) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createFXRunErr != nil {
 		return false, s.createFXRunErr
 	}
@@ -1209,7 +1285,8 @@ func (s *stubStore) CreateFXRevaluationRun(_ context.Context, run *domain.FXReva
 }
 
 // CreateFXReversalRun mirrors the store: at most one reversal per prior run.
-func (s *stubStore) CreateFXReversalRun(_ context.Context, run *domain.FXRevaluationRun) (bool, error) {
+func (s *stubStore) CreateFXReversalRun(ctx context.Context, run *domain.FXRevaluationRun) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createFXRunErr != nil {
 		return false, s.createFXRunErr
 	}
@@ -1243,7 +1320,8 @@ func (s *stubStore) ListFXRevaluationRuns(_ context.Context, legalEntityID, fisc
 	return out, nil
 }
 
-func (s *stubStore) ApproveFXRevaluationRun(_ context.Context, run *domain.FXRevaluationRun, principalID, key, hash string, at time.Time) (bool, error) {
+func (s *stubStore) ApproveFXRevaluationRun(ctx context.Context, run *domain.FXRevaluationRun, principalID, key, hash string, at time.Time) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if id, replay, err := s.lookupClaim(key, "ApproveFXRevaluation", hash); err != nil || replay {
 		if replay {
 			if found := s.fxRuns[id]; found != nil {
@@ -1284,13 +1362,18 @@ func (s *stubStore) MarkFXRevaluationPosted(_ context.Context, runID, _, journal
 	return nil
 }
 
-func (s *stubStore) CreateFinancialSnapshot(_ context.Context, snap *domain.FinancialSnapshot) error {
+func (s *stubStore) CreateFinancialSnapshot(ctx context.Context, snap *domain.FinancialSnapshot) error {
 	if s.createSnapshotErr != nil {
 		return s.createSnapshotErr
 	}
 	cp := *snap
 	s.snapshots[snap.SnapshotID] = &cp
+	s.recordSnapshotEvent(ctx, "created", snap.CreatedByPrincipalID)
 	return nil
+}
+
+func (s *stubStore) recordSnapshotEvent(ctx context.Context, fact, actorID string) {
+	s.snapshotEvents = append(s.snapshotEvents, fact+":"+middleware.CorrelationIDFromContext(ctx)+":"+actorID)
 }
 
 func (s *stubStore) GetFinancialSnapshot(_ context.Context, snapshotID string) (*domain.FinancialSnapshot, error) {
@@ -1317,31 +1400,56 @@ func (s *stubStore) transitionSnapshot(snapshotID, fromStatus, toStatus string) 
 	return nil
 }
 
-func (s *stubStore) SealFinancialSnapshot(_ context.Context, snapshotID, contentHash, signature string, at time.Time) error {
+func (s *stubStore) SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID, principalID string, at time.Time) error {
 	if err := s.transitionSnapshot(snapshotID, domain.SnapshotStatusDraft, domain.SnapshotStatusSealed); err != nil {
 		return err
 	}
+	s.recordSnapshotEvent(ctx, "sealed", principalID)
 	snap := s.snapshots[snapshotID]
 	snap.ContentHash, snap.Signature, snap.SealedAt = &contentHash, &signature, &at
+	if signingKeyID != "" {
+		snap.SigningKeyID = &signingKeyID
+	}
 	return nil
 }
 
-func (s *stubStore) CertifyFinancialSnapshot(_ context.Context, snapshotID, principalID, reason string, at time.Time) error {
+func (s *stubStore) CertifyFinancialSnapshot(ctx context.Context, snapshotID, principalID, reason string, at time.Time) error {
 	if err := s.transitionSnapshot(snapshotID, domain.SnapshotStatusSealed, domain.SnapshotStatusCertified); err != nil {
 		return err
 	}
+	s.recordSnapshotEvent(ctx, "certified", principalID)
 	snap := s.snapshots[snapshotID]
 	snap.CertifiedAt, snap.CertifiedByPrincipalID, snap.CertificationReason = &at, &principalID, &reason
 	return nil
 }
 
-func (s *stubStore) SupersedeFinancialSnapshot(_ context.Context, snapshotID, fromStatus, newSnapshotID string, at time.Time) error {
-	if err := s.transitionSnapshot(snapshotID, fromStatus, domain.SnapshotStatusSuperseded); err != nil {
-		return err
+// SupersedeFinancialSnapshotClaimed mirrors the real store (tracker PC-03h): a replay returns the first replacement;
+// otherwise the prior must be SEALED or CERTIFIED and of next's legal entity, and nothing is created unless the prior
+// is superseded too.
+func (s *stubStore) SupersedeFinancialSnapshotClaimed(ctx context.Context, priorID string, next *domain.FinancialSnapshot, principalID, key, hash string, at time.Time) (bool, error) {
+	if id, replay, err := s.lookupClaim(key, "SupersedeFinancialSnapshot", hash); err != nil || replay {
+		if replay {
+			*next = *s.snapshots[id]
+		}
+		return replay, err
 	}
-	snap := s.snapshots[snapshotID]
-	snap.SupersededBySnapshotID, snap.SupersededAt = &newSnapshotID, &at
-	return nil
+	if s.transitionSnapshotErr != nil {
+		return false, s.transitionSnapshotErr
+	}
+	prior, ok := s.snapshots[priorID]
+	if !ok {
+		return false, domain.ErrFinancialSnapshotNotFound
+	}
+	if (prior.Status != domain.SnapshotStatusSealed && prior.Status != domain.SnapshotStatusCertified) || prior.LegalEntityID != next.LegalEntityID {
+		return false, domain.ErrInvalidSnapshotTransition
+	}
+	if err := s.CreateFinancialSnapshot(ctx, next); err != nil {
+		return false, err
+	}
+	prior.Status, prior.SupersededBySnapshotID, prior.SupersededAt = domain.SnapshotStatusSuperseded, &next.SnapshotID, &at
+	s.recordSnapshotEvent(ctx, "superseded", principalID)
+	s.recordClaim(key, "SupersedeFinancialSnapshot", hash, next.SnapshotID)
+	return false, nil
 }
 
 func (s *stubStore) ListSnapshotSupersession(_ context.Context, legalEntityID, purpose string) ([]domain.FinancialSnapshot, error) {
@@ -1457,6 +1565,16 @@ func (s *stubStore) GetLineageProjectionStatus(_ context.Context, legalEntityID 
 	return &domain.LineageProjectionStatus{LegalEntityID: legalEntityID, Status: domain.LineageProjectionCurrent}, nil
 }
 
+// CompleteLineageRebuild mirrors the real store's status write and records the rebuild for tracker PC-03g's tests.
+func (s *stubStore) CompleteLineageRebuild(ctx context.Context, res *domain.LineageRebuildResult, principalID string) error {
+	if err := s.UpsertLineageProjectionStatus(ctx, res.LegalEntityID, res.Status, res.DegradedReason, &res.RebuiltAt); err != nil {
+		return err
+	}
+	s.lineageRebuilds = append(s.lineageRebuilds, *res)
+	s.lineageEvents = append(s.lineageEvents, "rebuilt:"+middleware.CorrelationIDFromContext(ctx)+":"+principalID)
+	return nil
+}
+
 func (s *stubStore) UpsertLineageProjectionStatus(_ context.Context, legalEntityID, status string, degradedReason *string, at *time.Time) error {
 	if s.upsertStatusErr != nil {
 		return s.upsertStatusErr
@@ -1504,6 +1622,8 @@ type stubAuthZ struct{ err error }
 func (a *stubAuthZ) CheckAllowed(_ context.Context, _, _, _ string) error { return a.err }
 
 type stubClients struct {
+	eng engineStub // tracker PC-05a: the ZS-CONTROL engine (pc05a_engine_projection_test.go)
+
 	// lastJournalMeta is the ACC-03 context (journal_type, dates, currency) the
 	// most recent posting carried, whichever path posted it; metaCalls counts
 	// postings that carried one.
@@ -1580,6 +1700,7 @@ type stubClients struct {
 
 	trialBalanceDecimal  *clients.TrialBalanceForSnapshot
 	trialBalDecimalErr   error
+	validatedTBErr       error
 	chartOfAccounts      []clients.ChartOfAccountsEntry
 	chartOfAccountsErr   error
 	chartCalls           int
@@ -1602,6 +1723,14 @@ func (c *stubClients) CompileTrialBalance(_ context.Context, _, _, _, _ string) 
 		return c.trialBalances, nil
 	}
 	return map[string]float64{"1000-Cash": 10000.00}, nil
+}
+
+// CompileValidatedTrialBalance: validatedTBErr, when set, is the validation's answer; otherwise as CompileTrialBalance.
+func (c *stubClients) CompileValidatedTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (map[string]float64, error) {
+	if c.validatedTBErr != nil {
+		return nil, c.validatedTBErr
+	}
+	return c.CompileTrialBalance(ctx, tenantID, legalEntityID, fiscalPeriod, principalID)
 }
 
 func (c *stubClients) CompileTrialBalanceDecimal(_ context.Context, _, _, _, _ string) (*clients.TrialBalanceForSnapshot, error) {
@@ -1838,6 +1967,9 @@ func doReqKeyed(r chi.Router, method, path string, body any, principalID, tenant
 	if idempotencyKey != "" {
 		req.Header.Set("Idempotency-Key", idempotencyKey)
 	}
+	if method == http.MethodPost && req.Header.Get("If-Match") == "" {
+		req.Header.Set("If-Match", `"1"`) // tracker ID-01: commands on an existing schedule name the version they read
+	}
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req)
 	return rr
@@ -1954,7 +2086,9 @@ func TestGetPeriodStatus_MissingParams(t *testing.T) {
 	}
 }
 
-func TestGetPeriodStatus_NotFound_DefaultsOpen(t *testing.T) {
+// A period nobody registered is not open (REF-05: no silent fallback): every field says UNREGISTERED, and callers
+// refuse it (general-ledger-svc as period_not_registered).
+func TestGetPeriodStatus_NotFound_IsUnregisteredNotOpen(t *testing.T) {
 	r := newRouter(newStubStore(), &stubAuthZ{}, &stubClients{})
 	rr := doReq(r, http.MethodGet, "/v1/close/periods/status?legal_entity_id=le-1&period_name=2024-Q1", nil, "")
 	if rr.Code != http.StatusOK {
@@ -1962,8 +2096,8 @@ func TestGetPeriodStatus_NotFound_DefaultsOpen(t *testing.T) {
 	}
 	var resp map[string]string
 	_ = json.NewDecoder(rr.Body).Decode(&resp)
-	if resp["close_status"] != "OPEN" {
-		t.Errorf("expected OPEN default got %q", resp["close_status"])
+	if resp["close_status"] != "UNREGISTERED" || resp["period_state"] != "UNREGISTERED" || resp["posting_policy"] != "UNREGISTERED" {
+		t.Errorf("an unregistered period must say so in every field, got %v", resp)
 	}
 }
 
@@ -2032,6 +2166,55 @@ func TestLockPeriod_TrialBalanceCompileFails_FailsClosed(t *testing.T) {
 	}
 	if s.periods["fp-open"].CloseStatus != "CLOSE_REVIEW" {
 		t.Fatalf("period must remain CLOSE_REVIEW when evidence generation failed, got %s", s.periods["fp-open"].CloseStatus)
+	}
+}
+
+// ACC-15 negative path 4: a close certifies only a trial balance that reconciles to the ledger.
+func TestLockPeriod_TrialBalanceMismatch_Returns422AndDoesNotClose(t *testing.T) {
+	s := newStubStore()
+	s.periods["fp-open"] = &domain.FiscalPeriod{
+		FiscalPeriodID: "fp-open",
+		TenantID:       "tenant-abc",
+		LegalEntityID:  "le-1",
+		PeriodName:     "2024-Q1",
+		CloseStatus:    "CLOSE_REVIEW",
+	}
+	r := newRouter(s, &stubAuthZ{}, &stubClients{validatedTBErr: domain.ErrTrialBalanceMismatch})
+	rr := doReq(r, http.MethodPost, "/v1/close/periods/fp-open/lock", nil, "principal-1")
+	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "trial_balance_mismatch") {
+		t.Fatalf("expected 422 trial_balance_mismatch, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if s.periods["fp-open"].CloseStatus != "CLOSE_REVIEW" {
+		t.Fatalf("a mismatched trial balance must not close the period, got %s", s.periods["fp-open"].CloseStatus)
+	}
+}
+
+func TestCreateFinancialSnapshotFromTrialBalance_UnvalidatedTrialBalance_Returns422(t *testing.T) {
+	r := newRouter(newStubStore(), &stubAuthZ{}, &stubClients{trialBalDecimalErr: domain.ErrTrialBalanceMismatch})
+	rr := doReq(r, http.MethodPost, "/v1/financial-snapshots/from-trial-balance", domain.CreateFinancialSnapshotFromTrialBalanceRequest{
+		LegalEntityID: "le-1", FiscalPeriod: "2026-01", Purpose: "month_end_close", Currency: "USD",
+	}, "preparer-1")
+	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "trial_balance_mismatch") {
+		t.Fatalf("expected 422 trial_balance_mismatch, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestLockPeriod_LedgerDeniesTrialBalance_Returns403(t *testing.T) {
+	s := newStubStore()
+	s.periods["fp-open"] = &domain.FiscalPeriod{
+		FiscalPeriodID: "fp-open",
+		TenantID:       "tenant-abc",
+		LegalEntityID:  "le-1",
+		PeriodName:     "2024-Q1",
+		CloseStatus:    "CLOSE_REVIEW",
+	}
+	r := newRouter(s, &stubAuthZ{}, &stubClients{trialBalErr: domain.ErrGLAccessDenied})
+	rr := doReq(r, http.MethodPost, "/v1/close/periods/fp-open/lock", nil, "principal-1")
+	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "ledger_access_denied") {
+		t.Fatalf("expected 403 ledger_access_denied, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if s.periods["fp-open"].CloseStatus != "CLOSE_REVIEW" {
+		t.Fatalf("a refused close must not move the period, got %s", s.periods["fp-open"].CloseStatus)
 	}
 }
 
@@ -2177,6 +2360,7 @@ func TestRunSubledgerControl_APMatched_RecordsRunAndDoesNotPublish(t *testing.T)
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AP",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "AP_CONTROL",
 	}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2213,6 +2397,7 @@ func TestRunSubledgerControl_ARMismatch_RecordsExceptionAndPublishes(t *testing.
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AR",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "AR_CONTROL",
 	}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2284,7 +2469,7 @@ func TestRunSubledgerControl_NonAssetRunRecordsNoBook(t *testing.T) {
 	r := newRouter(s, &stubAuthZ{}, cl)
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", domain.RunSubledgerControlRequest{
 		LegalEntityID: "le-1", FiscalPeriod: "2026-08", Subledger: "AR",
-		ControlAccountMappingKey: "AR_CONTROL", BookID: "GAAP",
+		ControlAccountMappingKey: "AR_CONTROL", BookID: "GAAP", Source: domain.ControlSourceTotalsDiagnostic,
 	}, "principal-1")
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("expected 201 got %d: %s", rr.Code, rr.Body.String())
@@ -2621,7 +2806,7 @@ func TestRunSubledgerControl_StockCount_NoMappingKeyRequired(t *testing.T) {
 
 func TestRunSubledgerControl_APMissingMappingKey_Returns400(t *testing.T) {
 	r := newRouter(newStubStore(), &stubAuthZ{}, &stubClients{})
-	req := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-08", Subledger: "AP"}
+	req := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-08", Subledger: "AP", Source: domain.ControlSourceTotalsDiagnostic}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 missing control_account_mapping_key, got %d: %s", rr.Code, rr.Body.String())
@@ -2666,6 +2851,7 @@ func TestRunSubledgerControl_UnmappedControlAccount_Returns422(t *testing.T) {
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AP",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "NEVER_SET",
 	}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2686,6 +2872,7 @@ func TestRunSubledgerControl_NoTrialBalanceLineForControlAccount_Returns422(t *t
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AP",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "AP_CONTROL",
 	}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2704,6 +2891,7 @@ func TestRunSubledgerControl_SubledgerPageTruncated_Returns503(t *testing.T) {
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AP",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "AP_CONTROL",
 	}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2727,6 +2915,7 @@ func TestRunSubledgerControl_UsesDistinctAuthorizationAction(t *testing.T) {
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AP",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "AP_CONTROL",
 	}
 	rr := doReq(rt, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2887,7 +3076,7 @@ func TestCancelFutureAccrual_RetryAfterSuccess_Replays(t *testing.T) {
 
 	// A genuinely new attempt (a different key) against the now-CANCELLED
 	// schedule must still be refused.
-	again := doReqKeyed(r, http.MethodPost, "/v1/accruals/sch-1/cancel", nil, "preparer-1", testTenantID, uuid.NewString())
+	again := doReqIfMatch(r, http.MethodPost, "/v1/accruals/sch-1/cancel", nil, "preparer-1", testTenantID, uuid.NewString(), `"2"`) // the schedule's current version: the refusal is the status, not staleness
 	if again.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("new cancel attempt on an already-cancelled schedule: want 422, got %d %s", again.Code, again.Body.String())
 	}
@@ -3036,7 +3225,9 @@ func TestRunAccrualRecognition_NotApprovedYet_Returns422(t *testing.T) {
 	}
 }
 
-func TestAmendFutureSchedule_CannotDropBelowRecognizedPeriods(t *testing.T) {
+// Tracker PC-06a: once a period is recognized only a change in estimate is re-spread, and never one that would drop a
+// recognized period; anything else goes to the Controller.
+func TestAmendFutureSchedule_RefusedOnceAPeriodIsRecognized(t *testing.T) {
 	s := newStubStore()
 	r := newRouter(s, &stubAuthZ{}, &stubClients{})
 	id := createApprovedAccrual(t, s, r, 1500.00, 5, "2026-01")
@@ -3047,28 +3238,38 @@ func TestAmendFutureSchedule_CannotDropBelowRecognizedPeriods(t *testing.T) {
 		}
 	}
 
-	// 2 periods already recognized — amending down to 1 would invalidate
-	// permanent recognition history, and must be refused.
-	amendReq := domain.AmendFutureScheduleRequest{TotalAmount: 600.00, PeriodCount: 1}
-	rr := doReq(r, http.MethodPost, "/v1/accruals/"+id+"/amend", amendReq, "preparer-1")
-	if rr.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 got %d: %s", rr.Code, rr.Body.String())
+	ifMatch := fmt.Sprintf(`"%d"`, stubVersionOf(s.schedules[id].Version))
+	for _, c := range []struct {
+		req  domain.AmendFutureScheduleRequest
+		code string
+	}{
+		{domain.AmendFutureScheduleRequest{TotalAmount: 600.00, PeriodCount: 1, Reason: "shrink below recognized", ChangeClass: "ESTIMATE_CHANGE"}, "respread_recognized_outside_horizon"},
+		{domain.AmendFutureScheduleRequest{TotalAmount: 3000.00, PeriodCount: 10, Reason: "grow"}, "routed_to_controller"},
+		{domain.AmendFutureScheduleRequest{TotalAmount: 3000.00, PeriodCount: 10, Reason: "grow", ChangeClass: "ERROR_CORRECTION"}, "routed_to_controller"},
+		{domain.AmendFutureScheduleRequest{TotalAmount: 600.00, PeriodCount: 5, Reason: "less than recognized", ChangeClass: "ESTIMATE_CHANGE"}, "respread_balance_not_spreadable"},
+	} {
+		rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/"+id+"/amend", c.req, "preparer-1", testTenantID, uuid.NewString(), ifMatch)
+		if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), c.code) {
+			t.Fatalf("%s: expected 422 %s got %d: %s", c.req.Reason, c.code, rr.Code, rr.Body.String())
+		}
 	}
 }
 
-func TestAmendFutureSchedule_ValidAmendment_Succeeds(t *testing.T) {
+// Tracker PC-06: a valid amendment is recorded for approval (202) and changes nothing until a second person approves it.
+func TestAmendFutureSchedule_ValidAmendment_AwaitsApproval(t *testing.T) {
 	s := newStubStore()
 	r := newRouter(s, &stubAuthZ{}, &stubClients{})
 	id := createApprovedAccrual(t, s, r, 900.00, 3, "2026-01")
 
-	amendReq := domain.AmendFutureScheduleRequest{TotalAmount: 1200.00, PeriodCount: 4}
-	rr := doReq(r, http.MethodPost, "/v1/accruals/"+id+"/amend", amendReq, "preparer-1")
-	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200 got %d: %s", rr.Code, rr.Body.String())
+	amendReq := domain.AmendFutureScheduleRequest{TotalAmount: 1200.00, PeriodCount: 4, Reason: "scope grew"}
+	ifMatch := fmt.Sprintf(`"%d"`, stubVersionOf(s.schedules[id].Version))
+	rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/"+id+"/amend", amendReq, "preparer-1", testTenantID, uuid.NewString(), ifMatch)
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 got %d: %s", rr.Code, rr.Body.String())
 	}
 	sch, _ := s.GetAccrualSchedule(context.Background(), id)
-	if sch.TotalAmount != 1200.00 || sch.PeriodCount != 4 {
-		t.Errorf("amendment did not apply: %+v", sch)
+	if sch.TotalAmount != 900.00 || sch.PeriodCount != 3 {
+		t.Errorf("an unapproved amendment must not apply: %+v", sch)
 	}
 }
 
@@ -3187,7 +3388,7 @@ func TestTerminatePrepayment_RetryAfterSuccess_Replays(t *testing.T) {
 
 	// A genuinely new attempt (a different key) against the now-TERMINATED
 	// schedule must still be refused.
-	again := doReqKeyed(r, http.MethodPost, "/v1/prepayments/ppy-1/terminate", termReq, "preparer-1", testTenantID, uuid.NewString())
+	again := doReqIfMatch(r, http.MethodPost, "/v1/prepayments/ppy-1/terminate", termReq, "preparer-1", testTenantID, uuid.NewString(), `"2"`) // the schedule's current version: the refusal is the status, not staleness
 	if again.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("new terminate attempt on an already-terminated schedule: want 422, got %d %s", again.Code, again.Body.String())
 	}
@@ -3263,7 +3464,7 @@ func TestGetPrepaymentRemainingBalance_ReflectsRecognizedHistory(t *testing.T) {
 	}
 }
 
-func TestModifyPrepayment_CannotDropBelowRecognizedPeriods(t *testing.T) {
+func TestModifyPrepayment_RefusedOnceAPeriodIsRecognized(t *testing.T) {
 	s := newStubStore()
 	r := newRouter(s, &stubAuthZ{}, &stubClients{})
 	id := createApprovedPrepayment(t, s, r, 2400.00, 12, "2026-01")
@@ -3274,12 +3475,13 @@ func TestModifyPrepayment_CannotDropBelowRecognizedPeriods(t *testing.T) {
 		}
 	}
 
-	// 2 periods already recognized — this is ACC-08's own negative path,
-	// "Backdate schedule change over recognized periods," and must be
-	// blocked.
-	modReq := domain.ModifyFutureScheduleRequest{TotalAmount: 1200.00, PeriodCount: 1}
-	rr := doReq(r, http.MethodPost, "/v1/prepayments/"+id+"/modify", modReq, "preparer-1")
-	if rr.Code != http.StatusUnprocessableEntity {
+	// 2 periods already recognized — ACC-08's own negative path, "Backdate schedule change over recognized periods," is
+	// blocked; since PC-06 any change after recognition is (the re-spread is PC-06a's decision).
+	// Since PC-06a a change in estimate re-spreads the rest, but never by dropping a recognized period.
+	modReq := domain.ModifyFutureScheduleRequest{TotalAmount: 1200.00, PeriodCount: 1, Reason: "backdate", ChangeClass: "ESTIMATE_CHANGE"}
+	ifMatch := fmt.Sprintf(`"%d"`, stubVersionOf(s.prepaymentSchedules[id].Version))
+	rr := doReqIfMatch(r, http.MethodPost, "/v1/prepayments/"+id+"/modify", modReq, "preparer-1", testTenantID, uuid.NewString(), ifMatch)
+	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "respread_recognized_outside_horizon") {
 		t.Fatalf("expected 422 got %d: %s", rr.Code, rr.Body.String())
 	}
 }
@@ -4322,4 +4524,263 @@ type recordingAuthZ struct {
 
 func (a *recordingAuthZ) CheckAllowed(_ context.Context, principalID, legalEntityID, actionType string) error {
 	return a.onCheck(principalID, legalEntityID, actionType)
+}
+
+// Tracker ID-01: the claimed control-run create, mirroring the real store's rule (same key + same request = the original run).
+func (s *stubStore) CreateControlRunClaimed(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID, key, hash string) (bool, error) {
+	if c, ok := s.controlRunClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*run = *s.findControlRun(c[1])
+		return true, nil
+	}
+	if err := s.ControlStartBlocker(ctx, run.LegalEntityID, run.FiscalPeriod, run.Subledger, run.BookID); err != nil {
+		return false, err
+	}
+	if err := s.CreateControlRun(ctx, run, correlationID, actorID); err != nil {
+		return false, err
+	}
+	if s.controlRunClaims == nil {
+		s.controlRunClaims = map[string][2]string{}
+	}
+	s.controlRunClaims[key] = [2]string{hash, run.ControlRunID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayControlRun(_ context.Context, key, hash string) (*domain.SubledgerControlRun, error) {
+	c, ok := s.controlRunClaims[key]
+	if !ok {
+		if _, used := s.reperformClaims[key]; used {
+			return nil, domain.ErrIdempotencyKeyConflict
+		}
+		return nil, nil
+	}
+	if c[0] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	return s.findControlRun(c[1]), nil
+}
+
+// Tracker PC-04: the stub's view of a control's lifecycle, mirroring the real store's latestControlRunState / controlRunFollowUps.
+func (s *stubStore) controlFollowUps(runID string) (*domain.ControlException, bool) {
+	exc, err := s.GetControlExceptionByRun(context.Background(), runID)
+	if err != nil {
+		exc = nil
+	}
+	for _, r := range s.controlRuns {
+		if r.ReperformanceOfRunID == runID {
+			return exc, true
+		}
+	}
+	return exc, false
+}
+
+func (s *stubStore) ControlStartBlocker(ctx context.Context, legalEntityID, fiscalPeriod, subledger, bookID string) error {
+	latest, err := s.GetLatestControlRun(ctx, legalEntityID, fiscalPeriod, subledger, bookID)
+	if errors.Is(err, domain.ErrNoControlRunForScope) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	exc, reperformed := s.controlFollowUps(latest.ControlRunID)
+	return domain.ControlStartBlock(latest, exc, reperformed)
+}
+
+func (s *stubStore) ControlReperformBlocker(ctx context.Context, controlRunID string) error {
+	run := s.findControlRun(controlRunID)
+	if run == nil {
+		return domain.ErrNoControlRunForScope
+	}
+	latest, err := s.GetLatestControlRun(ctx, run.LegalEntityID, run.FiscalPeriod, run.Subledger, run.BookID)
+	if err != nil {
+		return err
+	}
+	exc, reperformed := s.controlFollowUps(controlRunID)
+	return domain.ControlReperformBlock(run, latest.ControlRunID, exc, reperformed)
+}
+
+func (s *stubStore) ReperformControlRunClaimed(ctx context.Context, priorID string, run *domain.SubledgerControlRun, correlationID, actorID, key, hash string) (bool, error) {
+	if c, ok := s.reperformClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*run = *s.findControlRun(c[1])
+		return true, nil
+	}
+	if _, used := s.controlRunClaims[key]; used {
+		return false, domain.ErrIdempotencyKeyConflict
+	}
+	if err := s.ControlReperformBlocker(ctx, priorID); err != nil {
+		return false, err
+	}
+	run.ReperformanceOfRunID = priorID
+	if err := s.CreateControlRun(ctx, run, correlationID, actorID); err != nil {
+		return false, err
+	}
+	if s.reperformClaims == nil {
+		s.reperformClaims = map[string][2]string{}
+	}
+	s.reperformClaims[key] = [2]string{hash, run.ControlRunID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayControlReperformance(_ context.Context, key, hash string) (*domain.SubledgerControlRun, error) {
+	c, ok := s.reperformClaims[key]
+	if !ok {
+		if _, used := s.controlRunClaims[key]; used {
+			return nil, domain.ErrIdempotencyKeyConflict
+		}
+		return nil, nil
+	}
+	if c[0] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	return s.findControlRun(c[1]), nil
+}
+
+// Tracker ID-01: the claimed trace verification, mirroring the real store's rule.
+func (s *stubStore) CreateTracePathVerificationClaimed(ctx context.Context, v *domain.TracePathVerification, key, hash string) (bool, error) {
+	if s.traceClaims == nil {
+		s.traceClaims = map[string][2]string{}
+	}
+	if c, ok := s.traceClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		for _, x := range s.tracePathVerifications {
+			if x.VerificationID == c[1] {
+				*v = x
+			}
+		}
+		return true, nil
+	}
+	if err := s.CreateTracePathVerification(ctx, v); err != nil {
+		return false, err
+	}
+	if !v.Verified {
+		s.lineageEvents = append(s.lineageEvents, "verification-failed:"+middleware.CorrelationIDFromContext(ctx)+":"+v.VerifiedByPrincipalID)
+	}
+	s.traceClaims[key] = [2]string{hash, v.VerificationID}
+	return false, nil
+}
+
+// Tracker ID-01: the claimed reopen request, mirroring the real store's rule.
+func (s *stubStore) findReopen(id string) *domain.ReopenRequest {
+	for _, r := range s.reopenRequests {
+		if r.RequestID == id {
+			cp := *r
+			return &cp
+		}
+	}
+	return nil
+}
+
+func (s *stubStore) CreateReopenRequestClaimed(ctx context.Context, req *domain.ReopenRequest, correlationID, actorID, key, hash string) (bool, error) {
+	if s.reopenClaims == nil {
+		s.reopenClaims = map[string][2]string{}
+	}
+	if c, ok := s.reopenClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*req = *s.findReopen(c[1])
+		return true, nil
+	}
+	if err := s.CreateReopenRequest(ctx, req, correlationID, actorID); err != nil {
+		return false, err
+	}
+	s.reopenClaims[key] = [2]string{hash, req.RequestID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayReopenRequest(_ context.Context, key, hash string) (*domain.ReopenRequest, error) {
+	c, ok := s.reopenClaims[key]
+	if !ok {
+		return nil, nil
+	}
+	if c[0] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	return s.findReopen(c[1]), nil
+}
+
+// Tracker ID-01: the claimed snapshot creates, mirroring the real store's rule (command + request must both match).
+func snapCmd(tb bool) string {
+	if tb {
+		return "tb"
+	}
+	return "plain"
+}
+
+func (s *stubStore) CreateFinancialSnapshotClaimed(ctx context.Context, snap *domain.FinancialSnapshot, tb bool, key, hash string) (bool, error) {
+	if s.snapshotClaims == nil {
+		s.snapshotClaims = map[string][3]string{}
+	}
+	if c, ok := s.snapshotClaims[key]; ok {
+		if c[0] != snapCmd(tb) || c[1] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*snap = *s.snapshots[c[2]]
+		return true, nil
+	}
+	if err := s.CreateFinancialSnapshot(ctx, snap); err != nil {
+		return false, err
+	}
+	s.snapshotClaims[key] = [3]string{snapCmd(tb), hash, snap.SnapshotID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayFinancialSnapshot(_ context.Context, tb bool, key, hash string) (*domain.FinancialSnapshot, error) {
+	c, ok := s.snapshotClaims[key]
+	if !ok {
+		return nil, nil
+	}
+	if c[0] != snapCmd(tb) || c[1] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	cp := *s.snapshots[c[2]]
+	return &cp, nil
+}
+
+// stubExpectedVersion mirrors the real store's expected_version check (tracker ID-01): no If-Match is 428, another version is 412.
+// A stub schedule with no version set is at version 1, as a freshly created real one is.
+func stubVersionOf(v int64) int64 {
+	if v == 0 {
+		return 1
+	}
+	return v
+}
+
+func stubExpectedVersion(ctx context.Context, have int64) error {
+	want, ok := domain.ExpectedVersion(ctx)
+	if !ok {
+		return domain.ErrExpectedVersionRequired
+	}
+	if want != stubVersionOf(have) {
+		return domain.ErrStaleVersion
+	}
+	return nil
+}
+
+// doReqIfMatch is doReqKeyed with an explicit If-Match (tracker ID-01 expected_version).
+func doReqIfMatch(r chi.Router, method, path string, body any, principalID, tenantID, idempotencyKey, ifMatch string) *httptest.ResponseRecorder {
+	var buf bytes.Buffer
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Principal-Id", principalID)
+	req.Header.Set("X-Tenant-Id", tenantID)
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	if ifMatch != "" {
+		req.Header.Set("If-Match", ifMatch)
+	}
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	return rr
 }

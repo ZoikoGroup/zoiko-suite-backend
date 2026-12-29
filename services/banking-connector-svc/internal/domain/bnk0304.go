@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"zoiko.io/banking-connector-svc/internal/exact"
+
 	"errors"
 	"time"
 )
@@ -37,17 +39,21 @@ var ErrStatementBalanceMismatch = errors.New("statement opening balance plus lin
 // StatementLine is one immutable evidence row within an ingested statement
 // — see migration 004's reject_statement_line_mutation.
 type StatementLine struct {
-	LineID       string    `json:"line_id"`
-	StatementID  string    `json:"statement_id"`
-	TenantID     string    `json:"tenant_id"`
-	LineSeq      int       `json:"line_seq"`
-	PostedDate   time.Time `json:"posted_date"`
-	Amount       float64   `json:"amount"`
-	Currency     string    `json:"currency"`
-	Description  string    `json:"description"`
-	RawReference string    `json:"raw_reference"`
-	BankCode     string    `json:"bank_code"`
-	CreatedAt    time.Time `json:"created_at"`
+	LineID       string        `json:"line_id"`
+	StatementID  string        `json:"statement_id"`
+	TenantID     string        `json:"tenant_id"`
+	LineSeq      int           `json:"line_seq"`
+	PostedDate   time.Time     `json:"posted_date"`
+	Amount       exact.Decimal `json:"amount"`
+	Currency     string        `json:"currency"`
+	Description  string        `json:"description"`
+	RawReference string        `json:"raw_reference"`
+	BankCode     string        `json:"bank_code"`
+	CreatedAt    time.Time     `json:"created_at"`
+
+	// ValueDate is the bank's value date of the line, YYYY-MM-DD (TR-05c1); absent when the bank gave none.
+	// PostedDate is the booking date. Neither is ever derived from the other.
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 type IngestStatementLinesRequest struct {
@@ -57,8 +63,8 @@ type IngestStatementLinesRequest struct {
 	ContentHash     string            `json:"content_hash"`
 	SourceID        string            `json:"source_id"`
 	ImportBatchID   string            `json:"import_batch_id"`
-	OpeningBalance  float64           `json:"opening_balance"`
-	ClosingBalance  float64           `json:"closing_balance"`
+	OpeningBalance  exact.Decimal     `json:"opening_balance"`
+	ClosingBalance  exact.Decimal     `json:"closing_balance"`
 	Lines           []StatementLineIn `json:"lines"`
 
 	// RawFileContentBase64/RawFileContentType/RawFileName carry the
@@ -80,12 +86,16 @@ type IngestStatementLinesRequest struct {
 }
 
 type StatementLineIn struct {
-	PostedDate   time.Time `json:"posted_date"`
-	Amount       float64   `json:"amount"`
-	Currency     string    `json:"currency"`
-	Description  string    `json:"description"`
-	RawReference string    `json:"raw_reference"`
-	BankCode     string    `json:"bank_code"`
+	PostedDate   time.Time     `json:"posted_date"`
+	Amount       exact.Decimal `json:"amount"`
+	Currency     string        `json:"currency"`
+	Description  string        `json:"description"`
+	RawReference string        `json:"raw_reference"`
+	BankCode     string        `json:"bank_code"`
+
+	// ValueDate is the bank's value date, YYYY-MM-DD, optional (TR-05c1). Omit it when the statement gives none:
+	// it is then unknown, and posted_date (the booking date) is never used in its place.
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 type IngestStatementResult struct {
@@ -102,16 +112,41 @@ type IngestStatementResult struct {
 // StatementDate, because freshness must be judged against when the SOURCE
 // data is from, not when the event happened to be processed.
 type BankStatementAcceptedEvent struct {
-	StatementID    string    `json:"statement_id"`
-	ConnectionID   string    `json:"connection_id"`
-	TenantID       string    `json:"tenant_id"`
-	LegalEntityID  string    `json:"legal_entity_id"`
-	BankAccountID  string    `json:"bank_account_id"`
-	ClosingBalance float64   `json:"closing_balance"`
-	OpeningBalance float64   `json:"opening_balance"`
-	Currency       string    `json:"currency"`
-	StatementDate  time.Time `json:"statement_date"`
-	AcceptedAt     time.Time `json:"accepted_at"`
+	StatementID    string        `json:"statement_id"`
+	ConnectionID   string        `json:"connection_id"`
+	TenantID       string        `json:"tenant_id"`
+	LegalEntityID  string        `json:"legal_entity_id"`
+	BankAccountID  string        `json:"bank_account_id"`
+	ClosingBalance exact.Decimal `json:"closing_balance"`
+	OpeningBalance exact.Decimal `json:"opening_balance"`
+	Currency       string        `json:"currency"`
+	StatementDate  time.Time     `json:"statement_date"`
+	AcceptedAt     time.Time     `json:"accepted_at"`
+}
+
+// CanonicalTransactionConfirmedEvent announces that a NORMALIZED canonical transaction sits on an
+// ACCEPTED statement: the point at which it is bank evidence other services may act on (tracker PY-06).
+// payment-status-svc (BNK-07) checks it against the payment it claims to settle. It is enqueued once
+// per transaction, at whichever of NormalizeTransaction or AcceptStatement completes the pair, so a
+// consumer never has to watch both. Amount is the exact signed text: negative is money out of the
+// account, positive is money in (the same convention inbound settlement uses).
+type CanonicalTransactionConfirmedEvent struct {
+	TransactionID   string    `json:"transaction_id"`
+	TenantID        string    `json:"tenant_id"`
+	LegalEntityID   string    `json:"legal_entity_id"`
+	StatementID     string    `json:"statement_id"`
+	StatementLineID string    `json:"statement_line_id"`
+	ConnectionID    string    `json:"connection_id"`
+	BankAccountID   string    `json:"bank_account_id"`
+	TransactionDate time.Time `json:"transaction_date"`
+	Amount          string    `json:"amount"`
+	Currency        string    `json:"currency"`
+	RawReference    string    `json:"raw_reference"`
+	MappingVersion  int       `json:"mapping_version"`
+
+	// ValueDate is the statement line's value date (TR-05c1); absent when the bank gave none. TransactionDate is
+	// the booking date.
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 // BankStatementQuarantinedEvent is BNK-03's BankStatementQuarantined event
@@ -119,11 +154,11 @@ type BankStatementAcceptedEvent struct {
 // to QUARANTINED (the balance-mismatch auto-quarantine in ValidateStatement
 // and the explicit QuarantineStatement command).
 type BankStatementQuarantinedEvent struct {
-	StatementID    string `json:"statement_id"`
-	ConnectionID   string `json:"connection_id"`
-	TenantID       string `json:"tenant_id"`
-	LegalEntityID  string `json:"legal_entity_id"`
-	BankAccountID  string `json:"bank_account_id"`
+	StatementID      string `json:"statement_id"`
+	ConnectionID     string `json:"connection_id"`
+	TenantID         string `json:"tenant_id"`
+	LegalEntityID    string `json:"legal_entity_id"`
+	BankAccountID    string `json:"bank_account_id"`
 	QuarantineReason string `json:"quarantine_reason"`
 }
 
@@ -143,19 +178,23 @@ var (
 )
 
 type CanonicalTransaction struct {
-	TransactionID        string    `json:"transaction_id"`
-	TenantID             string    `json:"tenant_id"`
-	StatementLineID      string    `json:"statement_line_id"`
-	MappingVersion       int       `json:"mapping_version"`
-	TransactionDate      time.Time `json:"transaction_date"`
-	Amount               float64   `json:"amount"`
-	Currency             string    `json:"currency"`
-	Category             string    `json:"category"`
-	Counterparty         string    `json:"counterparty"`
-	Status               string    `json:"status"`
-	SupersededBy         string    `json:"superseded_by,omitempty"`
-	CreatedByPrincipalID string    `json:"-"`
-	CreatedAt            time.Time `json:"created_at"`
+	TransactionID        string        `json:"transaction_id"`
+	TenantID             string        `json:"tenant_id"`
+	StatementLineID      string        `json:"statement_line_id"`
+	MappingVersion       int           `json:"mapping_version"`
+	TransactionDate      time.Time     `json:"transaction_date"`
+	Amount               exact.Decimal `json:"amount"`
+	Currency             string        `json:"currency"`
+	Category             string        `json:"category"`
+	Counterparty         string        `json:"counterparty"`
+	Status               string        `json:"status"`
+	SupersededBy         string        `json:"superseded_by,omitempty"`
+	CreatedByPrincipalID string        `json:"-"`
+	CreatedAt            time.Time     `json:"created_at"`
+
+	// ValueDate is copied from the statement line at normalization and can't differ from it (migration 015's
+	// insert guard); absent when the bank gave none (TR-05c1). TransactionDate is the booking date.
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 // NormalizeTransactionParams no longer carries a required caller-supplied
@@ -173,7 +212,7 @@ type CanonicalTransaction struct {
 type NormalizeTransactionParams struct {
 	TenantID, StatementLineID, Counterparty string
 	TransactionDate                         *time.Time
-	Amount                                  *float64
+	Amount                                  *exact.Decimal
 	Currency                                string
 	ActorPrincipalID                        string
 	CorrelationID                           string
@@ -223,7 +262,7 @@ var ErrMappingAlreadyExists = errors.New("a mapping for this bank_code already e
 type ReNormalizeTransactionParams struct {
 	TenantID, PriorTransactionID, Category, Counterparty string
 	TransactionDate                                      *time.Time
-	Amount                                               *float64
+	Amount                                               *exact.Decimal
 	Currency                                             string
 	ActorPrincipalID                                     string
 	CorrelationID                                        string
@@ -244,7 +283,7 @@ type QuarantineTransactionParams struct {
 type ApproveMappingExceptionParams struct {
 	TenantID, ExceptionID, Category, Counterparty string
 	TransactionDate                               *time.Time
-	Amount                                        *float64
+	Amount                                        *exact.Decimal
 	Currency                                      string
 	ApproverPrincipalID                           string
 	CorrelationID                                 string
@@ -291,7 +330,7 @@ type ListTransactionsQuery struct {
 
 // CanonicalTransactionListItem is one ListTransactions row. It is a separate
 // type from CanonicalTransaction on purpose: Amount is the exact
-// NUMERIC(18,4) value as a decimal string with four places, never a float64
+// value as a decimal string (at least four places), never a binary float
 // (ZS-DATA-001 D06), and BankAccountID / ConnectionID say which account the
 // transaction belongs to without a second lookup.
 type CanonicalTransactionListItem struct {
@@ -311,6 +350,9 @@ type CanonicalTransactionListItem struct {
 	Category        string    `json:"category"`
 	Counterparty    string    `json:"counterparty"`
 	Status          string    `json:"status"`
+
+	// ValueDate is the bank's value date, absent when the bank gave none (TR-05c1).
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 // CanonicalTransactionPage is one keyset page of ListTransactions. A non-empty
@@ -349,6 +391,9 @@ type RawLineage struct {
 	ConnectionID         string  `json:"connection_id"`
 	LegalEntityID        string  `json:"legal_entity_id"`
 	BankAccountID        *string `json:"bank_account_id,omitempty"`
+
+	// ValueDate is the statement line's value date, absent when the bank gave none (TR-05c1).
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 // NormalizationVersion is GetNormalizationVersion's response. Caveat carries

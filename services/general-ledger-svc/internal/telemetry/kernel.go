@@ -43,6 +43,18 @@ func NewKernelMetrics(serviceName string) *KernelMetrics {
 	return m
 }
 
+// LegacyPostings registers gl_legacy_posting_requests_total and returns the observer the handler counts the
+// deprecated /v1/postings write routes with, by route and caller source channel: the list of callers still to move
+// to the accounting kernel.
+func LegacyPostings(serviceName string) func(route, sourceChannel string) {
+	c := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gl_legacy_posting_requests_total", ConstLabels: prometheus.Labels{"service": serviceName},
+		Help: "Requests to the deprecated /v1/postings write routes by route and caller source channel (callers still to move to the accounting kernel).",
+	}, []string{"route", "source_channel"})
+	prometheus.MustRegister(c)
+	return func(route, sourceChannel string) { c.WithLabelValues(route, sourceChannel).Inc() }
+}
+
 // Command implements kernel.Observer.
 func (m *KernelMetrics) Command(name, outcome string, d time.Duration) {
 	m.commands.WithLabelValues(name, outcome).Inc()

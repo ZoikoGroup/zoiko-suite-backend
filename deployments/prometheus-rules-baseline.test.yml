@@ -1,0 +1,67 @@
+# promtool unit tests for the observability-baseline group of prometheus-rules.yml.
+# Run from the repo root:
+#   promtool test rules deployments/prometheus-rules-baseline.test.yml
+#
+# They test the gap ServiceDown closes: a service Prometheus cannot scrape records no readiness_up, so ReadinessProbeFailing stays
+# silent for it, and only ServiceDown pages. A scraped service whose DB is down still pages through ReadinessProbeFailing, not ServiceDown.
+rule_files:
+  - prometheus-rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # policy-svc stops answering at t=0: up is 0 and readiness_up is absent. It pages once the 2 minute hold has passed, labelled with
+  # the job, which is how the Domain Health console finds the service's domain.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="policy-svc",instance="policy-svc:8085"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: policy-svc
+              instance: policy-svc:8085
+            exp_annotations:
+              summary: "policy-svc is down: Prometheus cannot scrape it"
+              description: "Every scrape of policy-svc:8085 has failed for 2m, so the service is not running or cannot be reached, and its readiness cannot be read."
+      - eval_time: 3m
+        alertname: ReadinessProbeFailing
+        exp_alerts: []
+
+  # A service that comes back before the hold ends does not page.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="workflow-svc",instance="workflow-svc:8090"}'
+        values: '0 0 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ServiceDown
+        exp_alerts: []
+
+  # A scraped service with its DB down: up is 1, readiness_up is 0. ReadinessProbeFailing pages; ServiceDown does not.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="obligations-svc",instance="obligations-svc:8088"}'
+        values: '1x10'
+      - series: 'readiness_up{job="obligations-svc",instance="obligations-svc:8088",service="obligations-svc"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ReadinessProbeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: obligations-svc
+              instance: obligations-svc:8088
+              service: obligations-svc
+            exp_annotations:
+              summary: "obligations-svc readiness probe reports DB unreachable for 2m"

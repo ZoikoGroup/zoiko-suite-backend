@@ -316,6 +316,36 @@ func TestWFC05_Supersede_KeepsTheOldClockAndLinksBothWays(t *testing.T) {
 	}
 }
 
+// jurisdiction-rules-svc answers an end-of-day due instant with nanoseconds
+// (23:59:59.999999999Z) and Postgres keeps microseconds, so the stored due_at
+// never equalled a fresh answer: every recalculation and every calendar
+// event superseded the clock with an identical successor (live test 17 Dec 2026).
+func TestWFC05_Supersede_SameEndOfDayAnswerKeepsTheClock(t *testing.T) {
+	e := newClockEnv(t)
+	d := time.Now().UTC().AddDate(0, 1, 0)
+	due := time.Date(d.Year(), d.Month(), d.Day(), 23, 59, 59, 999999999, time.UTC)
+	c := e.start(t, "k1", due, domain.ClockClassHardLegal)
+	reason := "CHECK"
+	old, next, superseded, err := e.s.SupersedeClock(e.ctx, c.ClockID, c.RowVersion, domain.StartClockParams{ClockKey: "recalc-1", RequestHash: "r",
+		Calc: calcAt(due, 1, "cv-1"), SupersessionReason: &reason, Actor: "maker-1", CorrelationID: "corr"})
+	if err != nil || superseded || next != nil {
+		t.Fatalf("an unchanged end-of-day answer superseded the clock: superseded=%v next=%v err=%v", superseded, next, err)
+	}
+	if old.StoredState == domain.ClockStateSuperseded {
+		t.Fatalf("old clock: %+v", old)
+	}
+	if n := e.count(t, `SELECT COUNT(*) FROM event_outbox WHERE event_type = 'obligation.clock.superseded'`); n != 0 {
+		t.Fatalf("%d superseded events", n)
+	}
+	// A real change one day later still supersedes.
+	later := due.AddDate(0, 0, 1)
+	_, _, superseded, err = e.s.SupersedeClock(e.ctx, c.ClockID, c.RowVersion, domain.StartClockParams{ClockKey: "recalc-2", RequestHash: "r2",
+		Calc: calcAt(later, 1, "cv-1"), SupersessionReason: &reason, Actor: "maker-1", CorrelationID: "corr"})
+	if err != nil || !superseded {
+		t.Fatalf("a changed answer did not supersede: %v %v", superseded, err)
+	}
+}
+
 // s7.4 / R-INV-19: a milestone fires once and escalation never changes the
 // clock's state or due_at. OPEN_CASE queues a workflow case in the outbox.
 func TestWFC05_MilestoneFiresOnce_EscalationNeverChangesTheClock(t *testing.T) {

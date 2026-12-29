@@ -11,7 +11,11 @@
 // caller-supplied journal_id, verified deterministically.
 package domain
 
-import "time"
+import (
+	"time"
+
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
+)
 
 // StatementLineStatus is the reconciliation lifecycle for one ingested bank
 // statement line: UNMATCHED -> MATCHED, UNMATCHED -> EXCEPTION, and
@@ -50,7 +54,7 @@ type StatementLine struct {
 	LegalEntityID   string              `json:"legal_entity_id"`
 	BankAccountID   string              `json:"bank_account_id"`
 	StatementDate   time.Time           `json:"statement_date"`
-	Amount          float64             `json:"amount"`
+	Amount          exact.Decimal       `json:"amount"`
 	CurrencyCode    string              `json:"currency_code"`
 	BankReference   string              `json:"bank_reference"`
 	Status          StatementLineStatus `json:"status"`
@@ -86,6 +90,9 @@ type StatementLine struct {
 	ProposedByPrincipalID *string    `json:"proposed_by_principal_id,omitempty"`
 	ProposedAt            *time.Time `json:"proposed_at,omitempty"`
 
+	// Version is the optimistic-concurrency counter (migration 000034), the ETag of the line.
+	Version int64 `json:"version"`
+
 	// ProposedJournalIDs is ProposedJournalID's many-to-one form (A2b part
 	// 2): set instead of it while the line is PENDING_CONFIRMATION against
 	// two or more journals together. The two fields are mutually exclusive.
@@ -114,6 +121,20 @@ type ReconciliationCertificate struct {
 	RunID             *string `json:"run_id,omitempty"`
 	PopulationID      *string `json:"population_id,omitempty"`
 	PopulationVersion int     `json:"population_version,omitempty"`
+	// BR-02c: the approved reconciling items (timing differences) this
+	// certificate relied on, and their exact total. Zero on older certificates.
+	ApprovedReconcilingItemCount  int           `json:"approved_reconciling_item_count"`
+	ApprovedReconcilingItemAmount exact.Decimal `json:"approved_reconciling_item_amount"`
+	// BR-02b: the balance proof the certificate relied on (closing balance =
+	// book balance +/- open approved reconciling items, exactly). Nil on
+	// certificates issued before the proof existed.
+	BalanceResult             *BalanceResult `json:"balance_result,omitempty"`
+	BalanceCurrency           *string        `json:"balance_currency,omitempty"`
+	StatementClosingBalance   *exact.Decimal `json:"statement_closing_balance,omitempty"`
+	BookBalance               *exact.Decimal `json:"book_balance,omitempty"`
+	OpenReconcilingItemCount  *int           `json:"open_reconciling_item_count,omitempty"`
+	OpenReconcilingItemAmount *exact.Decimal `json:"open_reconciling_item_amount,omitempty"`
+	UnexplainedDifference     *exact.Decimal `json:"unexplained_difference,omitempty"`
 }
 
 // EvidenceConflict records a discrepancy between bank-reconciliation-svc's
@@ -176,13 +197,13 @@ type ResolveEvidenceConflictRequest struct {
 // than silently having the header substituted, which would hide a real bug in
 // the caller. See handler.CreateStatementLine.
 type CreateStatementLineRequest struct {
-	TenantID      string    `json:"tenant_id"`
-	LegalEntityID string    `json:"legal_entity_id"`
-	BankAccountID string    `json:"bank_account_id"`
-	StatementDate time.Time `json:"statement_date"`
-	Amount        float64   `json:"amount"`
-	CurrencyCode  string    `json:"currency_code"`
-	BankReference string    `json:"bank_reference"`
+	TenantID      string        `json:"tenant_id"`
+	LegalEntityID string        `json:"legal_entity_id"`
+	BankAccountID string        `json:"bank_account_id"`
+	StatementDate time.Time     `json:"statement_date"`
+	Amount        exact.Decimal `json:"amount"`
+	CurrencyCode  string        `json:"currency_code"`
+	BankReference string        `json:"bank_reference"`
 	// GLCashAccountCode is required: without it the direction of any future
 	// match against this line is unverifiable. See migration 000003.
 	GLCashAccountCode string `json:"gl_cash_account_code"`
@@ -260,14 +281,14 @@ const MaxMatchJournals = 10
 
 // JournalAllocation is one journal's verified contribution to a many-to-one
 // match (A2b part 2): its own signed net cash movement on the statement
-// line's cash account, in the line's currency's minor units. Computed and
+// line's cash account, exact, in the line's currency (BR-01). Computed and
 // verified once (every journal's own net, summed, must equal the line's
 // amount exactly) and then recorded in statement_line_matched_journals as
 // the "explicit allocation" evidence ZS-CONTROL-001 section 10 requires —
 // never the caller's own claim.
 type JournalAllocation struct {
 	JournalID string
-	NetCents  int64
+	NetAmount exact.Decimal
 }
 
 // ── errors ───────────────────────────────────────────────────────────────────
@@ -305,7 +326,7 @@ var (
 
 	// ErrStatementIncomplete means at least one line for the given bank
 	// account + statement date is still UNMATCHED.
-	ErrStatementIncomplete = errorString("statement has unresolved (UNMATCHED) lines")
+	ErrStatementIncomplete = errorString("statement has unresolved (UNMATCHED or PENDING_CONFIRMATION) lines")
 
 	// ErrTenantScopeMissing is returned when a request carries no verified
 	// tenant scope. Distinguished from "not found" so it answers 401 rather

@@ -276,6 +276,8 @@ func main() {
 	// from a request that has long since been answered.
 	defer siemClient.Close()
 	h := handler.New(authzStore, publisher, jurisdictionValidator, siemClient, cfg.PlatformScopeEntityID, cfg.EnforceTenantOnAuthorize, log)
+	h.SetProbeWorkloads(cfg.ProbeWorkloads)
+	log.Info("probe checks honoured from", zap.Strings("workloads", cfg.ProbeWorkloads))
 	// Decision events go through the transactional outbox (migration 000020):
 	// written with the decision, published by the relay below, so a Kafka
 	// outage delays authorization.denied and sod.violation.detected rather than
@@ -359,6 +361,8 @@ func main() {
 	go decisionledger.RunSampler(relayCtx, ledgerQueue, ledgerMetrics, 15*time.Second, cfg.LedgerRetention, log)
 	if cfg.LedgerPrincipalID != "" {
 		pgStore.SetDecisionLedger(ledger.Builder(cfg.LedgerPrincipalID, cfg.PlatformScopeEntityID))
+		pgStore.SetDenyCollapseWindow(cfg.LedgerDenyCollapseWindow)
+		log.Info("ledger: identical denials collapse per window", zap.Duration("window", cfg.LedgerDenyCollapseWindow))
 	} else {
 		log.Warn("LEDGER_PRINCIPAL_ID unset — denials are not relayed to the governance decision log")
 	}

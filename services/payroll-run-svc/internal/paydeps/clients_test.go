@@ -174,7 +174,7 @@ func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
 func handoffReq() HandoffRequest {
 	return HandoffRequest{
 		TenantID: "t-1", PrincipalID: "p-9", CorrelationID: "corr", InstructionID: "i-1", LegalEntityID: "le-1", Fingerprint: "sha256:approved",
-		PayerAccountRef: "acct-1", PayeeRef: "payee-1", Amount: 2400.4, Currency: "GBP", ValueDate: time.Date(2026, 9, 30, 0, 0, 0, 0, time.UTC), Reference: "Payroll 2026-09",
+		PayerAccountRef: "acct-1", PayeeRef: "payee-1", Amount: "99999999999999.9999", Currency: "GBP", ValueDate: time.Date(2026, 9, 30, 0, 0, 0, 0, time.UTC), Reference: "Payroll 2026-09",
 	}
 }
 
@@ -204,7 +204,7 @@ func TestHandoffPreparesIdempotentlyAndSubmits(t *testing.T) {
 	assert.Equal(t, "sha256:approved", prepared["AuthorizationFingerprint"], "the APPROVED fingerprint is what Banking re-verifies")
 	assert.Equal(t, "wfp-payroll-instruction:i-1", prepared["IdempotencyKey"], "deterministic: a retry reuses the attempt")
 	assert.Equal(t, "i-1", prepared["SourceReference"], "Banking keeps the instruction as the payment's source reference")
-	assert.Equal(t, 2400.4, prepared["Amount"])
+	assert.Equal(t, "99999999999999.9999", prepared["Amount"], "the exact text as a JSON string: this value has no float64 (PY-07)")
 	assert.Equal(t, "payee-1", prepared["PayeeRef"])
 	assert.NotContains(t, prepared, "AccountIdentifier")
 }

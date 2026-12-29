@@ -15,6 +15,8 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/general-ledger-svc/internal/domain"
+	svcenvelope "zoiko.io/general-ledger-svc/internal/envelope"
+	"zoiko.io/general-ledger-svc/internal/kernel"
 )
 
 // Manual-journal controls of the accounting kernel (standard §9). Manual journals are the high-risk path, so each control
@@ -40,17 +42,18 @@ type JournalControlStore interface {
 // ManualJournalPolicy is the configured evidence rule of §9: evidence is mandatory above a threshold, or for designated
 // journal types. The zero value requires nothing.
 type ManualJournalPolicy struct {
-	// EvidenceThresholdCents is the journal total above which a manual journal must carry evidence; 0 disables it.
-	EvidenceThresholdCents int64
+	// EvidenceThreshold is the journal total above which a manual journal must carry evidence; zero disables it.
+	// Compared exactly: a total in any currency's precision, never rounded to cents first.
+	EvidenceThreshold domain.Amount
 	// EvidenceTypes are the journal types that always need evidence.
 	EvidenceTypes map[domain.JournalType]bool
 }
 
-func (p ManualJournalPolicy) evidenceRequired(h *domain.JournalHeader, totalCents int64) bool {
+func (p ManualJournalPolicy) evidenceRequired(h *domain.JournalHeader, total domain.Amount) bool {
 	if len(h.EvidenceRefs) > 0 || h.SourceEventID != nil || h.SourceAccountingEventID != nil {
 		return false
 	}
-	return (p.EvidenceThresholdCents > 0 && totalCents > p.EvidenceThresholdCents) || p.EvidenceTypes[h.JournalType]
+	return (!p.EvidenceThreshold.IsZero() && total.Rat().Cmp(p.EvidenceThreshold.Rat()) > 0) || p.EvidenceTypes[h.JournalType]
 }
 
 // WithJournalControls wires the manual-journal controls. Without it the withdraw and recurring routes answer 501 and the
@@ -76,8 +79,8 @@ func (h *Handler) controls(w http.ResponseWriter) bool {
 }
 
 // requireEvidence applies the configured evidence rule to a manual journal about to be submitted for approval.
-func (h *Handler) requireEvidence(w http.ResponseWriter, header *domain.JournalHeader, totalCents int64) bool {
-	if h.policy.evidenceRequired(header, totalCents) {
+func (h *Handler) requireEvidence(w http.ResponseWriter, header *domain.JournalHeader, total domain.Amount) bool {
+	if h.policy.evidenceRequired(header, total) {
 		writeError(w, http.StatusUnprocessableEntity, "evidence_required",
 			"this manual journal needs evidence (a document or reference) before it can be submitted for approval")
 		return false
@@ -233,7 +236,46 @@ func (h *Handler) CopyJournal(w http.ResponseWriter, r *http.Request) {
 	if cr.JournalType == domain.JournalTypeAdjustment && cr.JournalPurpose == "" {
 		cr.JournalPurpose = "OTHER"
 	}
-	h.createJournal(w, r, cr, &journalID)
+	h.createJournal(w, r, cr, &journalID, copyIntent(req))
+}
+
+// journalRequestHash fingerprints a create or copy request (tracker ID-15): the command, the journal copied, what the caller
+// sent, and the envelope values that shape the journal (book, reporting basis, evidence), so a repeat that would have produced
+// another journal is not mistaken for a retry. A copy is hashed over its own body, not the journal it copies: a draft source
+// amended between a copy and its retry must not turn the retry into a conflict.
+func journalRequestHash(r *http.Request, copyOf *string, intent any) string {
+	env := svcenvelope.MustFromContext(r.Context())
+	command := "CREATE_JOURNAL"
+	if copyOf != nil {
+		command = "COPY_JOURNAL"
+	}
+	return kernel.RequestHash(struct {
+		Command        string   `json:"command"`
+		CopyOf         *string  `json:"copy_of"`
+		Request        any      `json:"request"`
+		BookID         string   `json:"book_id"`
+		ReportingBasis string   `json:"reporting_basis"`
+		EvidenceRefs   []string `json:"evidence_refs"`
+	}{command, copyOf, intent, env.BookID, env.ReportingBasis, env.EvidenceRefs})
+}
+
+// createIntent and copyIntent are what a create or copy request asks for, without the overrides that only decide whether the
+// journal is admitted now. A caller derives those from the period's state at the time it sends (financial-close-svc sets the
+// soft-close override while the period is in SOFT_CLOSE and not once it is in CLOSE_REVIEW), so a retry across a period
+// transition carries different flags for the same journal: it is still the same request.
+func createIntent(req domain.CreateJournalRequest) domain.CreateJournalRequest {
+	req.OverrideControlAccountRestriction, req.OverrideSoftClose, req.SoftCloseOverrideReason = false, false, ""
+	return req
+}
+
+func copyIntent(req copyRequest) copyRequest {
+	req.OverrideControlAccountRestriction, req.OverrideSoftClose, req.SoftCloseOverrideReason = false, false, ""
+	return req
+}
+
+func writeJournalKeyConflict(w http.ResponseWriter) {
+	writeError(w, http.StatusConflict, "idempotency_key_conflict",
+		"correlation_id was already used for a different journal request; a retry must repeat the request exactly, a new journal needs a new correlation_id")
 }
 
 // ── recurring templates ─────────────────────────────────────────────────────────
@@ -283,17 +325,25 @@ func (h *Handler) CreateRecurringTemplate(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "no_lines", domain.ErrNoLines.Error())
 		return
 	}
-	var debit, credit int64
+	debit, credit := new(big.Rat), new(big.Rat)
 	for _, l := range req.Lines {
 		if !exactlyOneNonZero(l.DebitAmount, l.CreditAmount) {
 			writeError(w, http.StatusBadRequest, "invalid_line", domain.ErrInvalidLine.Error())
 			return
 		}
-		debit += int64(l.DebitAmount*100 + 0.5)
-		credit += int64(l.CreditAmount*100 + 0.5)
+		// Exact: rounding each line to cents first was wrong for every currency without two decimals.
+		debit.Add(debit, l.DebitAmount.Rat())
+		credit.Add(credit, l.CreditAmount.Rat())
 	}
-	if debit != credit {
+	if debit.Cmp(credit) != 0 {
 		writeError(w, http.StatusUnprocessableEntity, "unbalanced_journal", domain.ErrUnbalancedJournal.Error())
+		return
+	}
+	tplAmounts := make([]domain.Amount, 0, 2*len(req.Lines))
+	for _, l := range req.Lines {
+		tplAmounts = append(tplAmounts, l.DebitAmount, l.CreditAmount)
+	}
+	if !h.amountsFitCurrency(w, r, req.CurrencyCode, req.FirstRunDate.Time, tplAmounts...) {
 		return
 	}
 	if !h.controls(w) {
@@ -484,12 +534,11 @@ func (h *Handler) writeTemplateErr(w http.ResponseWriter, err error) {
 func ParseManualJournalPolicy(threshold, types string) (ManualJournalPolicy, error) {
 	var p ManualJournalPolicy
 	if t := strings.TrimSpace(threshold); t != "" {
-		r, ok := new(big.Rat).SetString(t)
-		if !ok || r.Sign() < 0 {
-			return p, fmt.Errorf("MANUAL_JOURNAL_EVIDENCE_THRESHOLD %q is not a non-negative amount", threshold)
+		a, err := domain.ParseAmount(t)
+		if err != nil {
+			return p, fmt.Errorf("MANUAL_JOURNAL_EVIDENCE_THRESHOLD %q is not a non-negative amount: %w", threshold, err)
 		}
-		cents := new(big.Rat).Mul(r, big.NewRat(100, 1))
-		p.EvidenceThresholdCents = new(big.Int).Quo(cents.Num(), cents.Denom()).Int64()
+		p.EvidenceThreshold = a
 	}
 	for _, s := range strings.Split(types, ",") {
 		s = strings.ToUpper(strings.TrimSpace(s))

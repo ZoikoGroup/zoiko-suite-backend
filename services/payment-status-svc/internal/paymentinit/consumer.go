@@ -40,6 +40,7 @@ import (
 // Store is the slice of store.Store the handler needs.
 type Store interface {
 	ApplySubmissionEvent(ctx context.Context, tenantID, sourceReference string, toStatus domain.ExecutionStatus, providerRef, actorPrincipalID, correlationID string) (state *domain.PaymentExecutionState, applied bool, err error)
+	RecordAttemptSubject(ctx context.Context, sub domain.AttemptSubject) error
 }
 
 // Outcome labels for Handler.Handle, exported for the metric.
@@ -52,11 +53,17 @@ const (
 	OutcomeNoop      = "noop"
 	OutcomeIgnored   = "ignored"
 	OutcomeMalformed = "malformed"
+	// OutcomeSubjectOnly: a rejected attempt; its subject was kept, no status changed.
+	OutcomeSubjectOnly = "subject_only"
 )
 
 const (
 	eventTypeSubmitted = "PAYMENT_SUBMITTED"
 	eventTypeAmbiguous = "PAYMENT_SUBMISSION_AMBIGUOUS"
+	// eventTypeRejected changes no status here (BNK-06's refusal before anything reached the bank is
+	// not BNK-07's to mirror), but its subject is kept: a statement debit carrying a rejected
+	// attempt's reference is exactly the contradiction PY-06 must raise.
+	eventTypeRejected = "PAYMENT_SUBMISSION_REJECTED"
 	// actorPrincipalID stamped on the status_event and outbox event this
 	// consumer writes: there is no human or upstream principal to attribute
 	// it to, so it names the consumer itself, the same way a system-driven
@@ -98,6 +105,24 @@ type envelope struct {
 type payload struct {
 	SourceReference string `json:"source_reference"`
 	ProviderRef     string `json:"provider_ref"`
+	// The payment subject (tracker PY-06), carried by BNK-06 since its B13. An event without it (from
+	// an adapter build before that) still moves the status; it only cannot be statement-checked.
+	AttemptID       string `json:"attempt_id"`
+	Amount          string `json:"amount"`
+	Currency        string `json:"currency"`
+	PayerAccountRef string `json:"payer_account_ref"`
+	EndToEndID      string `json:"end_to_end_id"`
+}
+
+// subject returns the attempt's subject when the event carries a complete one.
+func (p payload) subject(tenantID, legalEntityID string) (domain.AttemptSubject, bool) {
+	s := domain.AttemptSubject{
+		TenantID: tenantID, AttemptID: p.AttemptID, LegalEntityID: legalEntityID, SourceReference: p.SourceReference,
+		EndToEndID: p.EndToEndID, ProviderRef: p.ProviderRef, Amount: p.Amount, Currency: p.Currency, PayerAccountRef: p.PayerAccountRef,
+	}
+	complete := s.AttemptID != "" && s.LegalEntityID != "" && s.Amount != "" && s.Currency != "" && s.PayerAccountRef != "" &&
+		(s.EndToEndID != "" || s.ProviderRef != "")
+	return s, complete
 }
 
 // Handle processes one message. A non-nil error is transient and the message
@@ -114,6 +139,7 @@ func (h *Handler) Handle(ctx context.Context, value []byte) (string, error) {
 		toStatus = domain.StatusSubmitted
 	case eventTypeAmbiguous:
 		toStatus = domain.StatusPendingUnknown
+	case eventTypeRejected:
 	default:
 		return OutcomeIgnored, nil
 	}
@@ -122,6 +148,33 @@ func (h *Handler) Handle(ctx context.Context, value []byte) (string, error) {
 		return OutcomeMalformed, nil
 	}
 	ctx = svcmiddleware.WithTenant(ctx, env.TenantID)
+
+	// The subject first, in its own transaction: it is keyed by the attempt, so it is kept even when
+	// the status change below has to wait for the caller's RecordPaymentStatus, or never applies.
+	sub, hasSubject := p.subject(env.TenantID, env.LegalEntityID)
+	subjectKept := false
+	if hasSubject {
+		if err := h.store.RecordAttemptSubject(ctx, sub); err != nil {
+			if h.transient(err) {
+				return "", err
+			}
+			h.log.Warn("BNK-06 event subject refused", zap.String("event_id", env.EventID), zap.String("attempt_id", p.AttemptID), zap.Error(err))
+		} else {
+			subjectKept = true
+		}
+	}
+	if toStatus == "" {
+		// A rejection only matters here for its subject: without one (a pre-B13 adapter) it is
+		// ignored, as before; with one this service refused, it is malformed.
+		switch {
+		case subjectKept:
+			return OutcomeSubjectOnly, nil
+		case hasSubject:
+			return OutcomeMalformed, nil
+		default:
+			return OutcomeIgnored, nil
+		}
+	}
 
 	_, applied, err := h.store.ApplySubmissionEvent(ctx, env.TenantID, p.SourceReference, toStatus, p.ProviderRef, actorPrincipalID, "bnk06-event-"+env.EventID)
 	switch {

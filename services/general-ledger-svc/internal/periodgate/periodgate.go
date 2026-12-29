@@ -1,10 +1,12 @@
-// Package periodgate is the REF-05 SHADOW period gate for general-ledger-svc.
+// Package periodgate is the REF-05 period gate for general-ledger-svc.
 //
-// PHASE 2 CONTRACT: the gate is consulted and COMPARED against the legacy
-// financial-close-svc check, and its result is only ever counted and logged.
-// It must never change the outcome (or the timing beyond the legacy call) of
-// any GL operation. Enforcement is phase 4 and is deliberately not implemented
-// here; config rejects PERIOD_GATE_MODE=enforce at startup.
+// PHASE 2 (PERIOD_GATE_MODE=shadow, shadow.go): the gate is consulted and
+// COMPARED against the legacy financial-close-svc check; its result is only
+// ever counted and logged and never changes the outcome of a GL operation.
+//
+// PHASE 4 (PERIOD_GATE_MODE=enforce, enforce.go): the gate's answer is binding.
+// A posting is refused unless accounting-period-svc allows the date, and the
+// stricter of the two answers wins. See SPEC_DEVIATIONS_REF05.md.
 package periodgate
 
 import (
@@ -52,7 +54,9 @@ func ClassifyLegacy(err error) LegacyOutcome {
 	switch {
 	case err == nil:
 		return LegacyAllowed
-	case errors.Is(err, domain.ErrPeriodLocked):
+	case errors.Is(err, domain.ErrPeriodLocked), errors.Is(err, domain.ErrPeriodHardClosed),
+		errors.Is(err, domain.ErrCloseJournalsOnly), errors.Is(err, domain.ErrSoftCloseOverrideRequired):
+		// Every refusal of an ordinary posting is "locked"; only a failed check is "unavailable".
 		return LegacyLocked
 	default:
 		return LegacyUnavailable
@@ -73,7 +77,8 @@ func Compare(l LegacyOutcome, g GateOutcome) string {
 // Resolution is the classified result of one resolve call.
 type Resolution struct {
 	Outcome GateOutcome
-	State   string // gate state when 200 (log only)
+	State   string // gate state when 200
+	Reason  string // gate posting reason when 200 (e.g. REOPEN_WINDOW_EXPIRED)
 	Code    string // gate error code, or a local code (TIMEOUT, TRANSPORT, BAD_JSON, ...)
 	Skipped bool   // true when the local breaker suppressed the call (no request sent)
 }
@@ -113,6 +118,7 @@ func NewClient(baseURL string, timeout time.Duration) *Client {
 type resolveBody struct {
 	State          string `json:"state"`
 	PostingAllowed *bool  `json:"posting_allowed"`
+	Reason         string `json:"reason"`
 	Code           string `json:"code"`
 }
 
@@ -170,9 +176,9 @@ func (c *Client) do(ctx context.Context, tenantID, legalEntityID, date string) R
 			return Resolution{Outcome: GateError, Code: "BAD_JSON"}
 		}
 		if *body.PostingAllowed {
-			return Resolution{Outcome: GateAllowed, State: boundedStr(body.State)}
+			return Resolution{Outcome: GateAllowed, State: boundedStr(body.State), Reason: boundedStr(body.Reason)}
 		}
-		return Resolution{Outcome: GateBlocked, State: boundedStr(body.State)}
+		return Resolution{Outcome: GateBlocked, State: boundedStr(body.State), Reason: boundedStr(body.Reason)}
 	case http.StatusNotFound:
 		return Resolution{Outcome: GateNotFound, Code: codeOr(body.Code, decodeErr, "PERIOD_NOT_FOUND")}
 	case http.StatusConflict:

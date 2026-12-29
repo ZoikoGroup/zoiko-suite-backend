@@ -46,7 +46,7 @@ func (s *PgStore) ListPrincipalsPage(ctx context.Context, tenantID string, f Pri
 		where = append(where, fmt.Sprintf("(principal_id ILIKE $%d OR email ILIKE $%d OR display_name ILIKE $%d)", n, n, n))
 	}
 	args = append(args, offset, limit)
-	query := `SELECT ` + principalDetailCols + `, record_version FROM principals WHERE ` + strings.Join(where, " AND ") +
+	query := `SELECT ` + principalDetailCols + `, record_version, ` + hasSecondFactor + `, ` + passwordLocked + ` FROM principals p WHERE ` + strings.Join(where, " AND ") +
 		fmt.Sprintf(` ORDER BY created_at DESC, principal_id DESC OFFSET $%d LIMIT $%d`, len(args)-1, len(args))
 
 	out := []PrincipalDetail{}
@@ -58,11 +58,14 @@ func (s *PgStore) ListPrincipalsPage(ctx context.Context, tenantID string, f Pri
 		defer rows.Close()
 		for rows.Next() {
 			var p PrincipalDetail
+			var held, locked bool
 			if err := rows.Scan(&p.PrincipalID, &p.TenantID, &p.PrincipalType, &p.IdentityProviderSubject, &p.Email,
 				&p.DisplayName, &p.Status, &p.CreatedAt, &p.DataClassification, &p.ExternalID, &p.Source,
-				&p.InvitedAt, &p.ActivatedAt, &p.DisabledAt, &p.UpdatedAt, &p.RecordVersion); err != nil {
+				&p.InvitedAt, &p.ActivatedAt, &p.DisabledAt, &p.UpdatedAt, &p.RecordVersion, &held, &locked); err != nil {
 				return err
 			}
+			p.HasSecondFactor = &held
+			p.PasswordLocked = &locked
 			out = append(out, p)
 		}
 		return rows.Err()
@@ -393,6 +396,14 @@ const hasSecondFactor = `(EXISTS (SELECT 1 FROM principal_credentials c
 	 OR EXISTS (SELECT 1 FROM webauthn_credentials w
 	    WHERE w.principal_id = p.principal_id AND w.tenant_id = p.tenant_id AND w.status = 'ACTIVE'))`
 
+// passwordLocked is a SQL predicate on alias p: the ACTIVE password holds a
+// live lock (too many wrong tries; lifted by an administrator's unlock, or by
+// time when AUTH_LOCK_UNTIL_UNLOCKED is off).
+const passwordLocked = `(EXISTS (SELECT 1 FROM principal_credentials c
+	    WHERE c.principal_id = p.principal_id AND c.tenant_id = p.tenant_id
+	      AND c.credential_type = 'PASSWORD' AND c.status = 'ACTIVE'
+	      AND c.locked_until IS NOT NULL AND c.locked_until > NOW()))`
+
 // assignmentNotSuspended is notSuspended on alias a: a suspended assignment
 // stays in the projection (000016) but holds nothing until it is resumed.
 const assignmentNotSuspended = `
@@ -468,7 +479,9 @@ func (s *PgStore) GetIdentitySummary(ctx context.Context, tenantID string) (*Ide
 			     ON p.principal_id = w.principal_id AND p.tenant_id = w.tenant_id
 			   WHERE w.tenant_id = $1 AND p.status = 'ACTIVE' AND w.status = 'ACTIVE'),
 			  (SELECT COUNT(DISTINCT x.principal_id) FROM (
-			       SELECT principal_id, tenant_id FROM federation_links WHERE tenant_id = $1 AND status = 'ACTIVE'
+			       SELECT fl.principal_id, fl.tenant_id FROM federation_links fl
+			         JOIN federation_connections fc ON fc.connection_id = fl.connection_id
+			        WHERE fl.tenant_id = $1 AND fl.status = 'ACTIVE' AND fc.status IN ('ACTIVE','DEGRADED')
 			       UNION SELECT principal_id, tenant_id FROM federated_identities WHERE tenant_id = $1) x
 			     JOIN principals p ON p.principal_id = x.principal_id AND p.tenant_id = x.tenant_id
 			   WHERE p.status = 'ACTIVE')`, tenantID).Scan(&password, &totp, &passkey, &federated); err != nil {

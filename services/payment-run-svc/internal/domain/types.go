@@ -146,7 +146,11 @@ type RunInstruction struct {
 	AuthorizationFingerprint string
 	PayeeRef                 string
 	NetAmount                float64
-	Currency                 string
+	// NetAmountText is the exact net amount, as the NUMERIC(18,2) column
+	// stores it ("1250.40"). It is the only form sent to Banking (tracker
+	// PY-07); NetAmount is kept for the existing JSON shape.
+	NetAmountText string `json:"-"`
+	Currency      string
 
 	Status           InstructionStatus
 	StatusReason     string
@@ -277,6 +281,8 @@ const (
 	ErrAuthorizationConsumeFailed      = sentinel("failed to consume one or more authorizations; run moved to EXCEPTION")
 	ErrIdempotencyKeyMismatch          = sentinel("run already submitted with a different idempotency key")
 	ErrIdempotencyKeyRequired          = sentinel("idempotency_key is required")
+	ErrIdempotencyKeyConflict          = sentinel("Idempotency-Key was already used for a different command or request body")
+	ErrTenantRequired                  = sentinel("a verified tenant is required for this command")
 	ErrProviderEventAlreadyApplied     = sentinel("this provider event has already been applied")
 	ErrStoreUnavailable                = sentinel("store unavailable")
 	ErrProviderAdapterUnavailable      = sentinel("payment-initiation-adapter-svc unavailable")

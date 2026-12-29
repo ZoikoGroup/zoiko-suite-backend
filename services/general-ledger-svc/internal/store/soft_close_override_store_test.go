@@ -48,8 +48,8 @@ func TestPgStore_SoftCloseOverrideReason_RoundTripsThroughGetJournal(t *testing.
 		SoftCloseOverrideReason: &reason,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100},
-		{AccountCode: "4000", CreditAmount: 100},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 	}
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal: %v", err)
@@ -109,8 +109,8 @@ func TestPgStore_SoftCloseOverrideReason_AbsentReadsBackAsNil(t *testing.T) {
 		ApprovalStatus: domain.ApprovalStatusDraft,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 50},
-		{AccountCode: "4000", CreditAmount: 50},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("50")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("50")},
 	}
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal: %v", err)

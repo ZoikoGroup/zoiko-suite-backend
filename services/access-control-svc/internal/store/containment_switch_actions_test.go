@@ -10,12 +10,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000091 registers the five containment switch actions enforced by board-resolutions-svc and
+// Migration 000105 registers the five containment switch actions enforced by board-resolutions-svc and
 // contract-lifecycle-svc. They are deny-by-default and each duty has its own template.
 
 var containmentActions = []string{"CONTAINMENT_SWITCH_REQUEST", "CONTAINMENT_SWITCH_APPROVE", "CONTAINMENT_SWITCH_REVIEW", "CONTAINMENT_SWITCH_RESTORE", "CONTAINMENT_SWITCH_READ"}
 
-func TestMigration000091_ContainmentSwitchActionsDenyByDefaultAndSplit(t *testing.T) {
+func TestMigration000105_ContainmentSwitchActionsDenyByDefaultAndSplit(t *testing.T) {
 	ctx := context.Background()
 	var n int
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name = ANY($1) AND active_flag`, containmentActions).Scan(&n))
@@ -36,9 +36,9 @@ func TestMigration000091_ContainmentSwitchActionsDenyByDefaultAndSplit(t *testin
 	require.Equal(t, 4, n)
 }
 
-func TestMigration000091_DownRemovesOnlyItsOwn(t *testing.T) {
+func TestMigration000105_DownRemovesOnlyItsOwn(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000091_register_containment_switch_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000105_register_containment_switch_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)

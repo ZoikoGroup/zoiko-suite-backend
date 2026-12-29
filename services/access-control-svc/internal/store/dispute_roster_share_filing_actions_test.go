@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000083 registers the actions obligation-tracking-svc, board-resolutions-svc and corporate-actions-svc
+// Migration 000097 registers the actions obligation-tracking-svc, board-resolutions-svc and corporate-actions-svc
 // enforce for obligation disputes, voter roster sync, register evidence and share filings, and publishes one template per
 // duty so that raising and resolving a dispute, and recording and acknowledging a share filing, are held by different people.
 
@@ -34,7 +34,7 @@ func templateActions(t *testing.T, code string, version int) []string {
 	return got
 }
 
-func TestMigration000083_ActionsRegistered(t *testing.T) {
+func TestMigration000097_ActionsRegistered(t *testing.T) {
 	ctx := context.Background()
 	for action, risk := range disputeRosterFilingActions {
 		var gotRisk string
@@ -43,7 +43,7 @@ func TestMigration000083_ActionsRegistered(t *testing.T) {
 	}
 }
 
-func TestMigration000083_TemplateContents(t *testing.T) {
+func TestMigration000097_TemplateContents(t *testing.T) {
 	ctx := context.Background()
 	require.ElementsMatch(t, []string{"RESOLUTION_PROPOSE", "RESOLUTION_AMEND_TEXT", "RESOLUTION_ROSTER_SYNC"}, templateActions(t, "RESOLUTION_ADMINISTRATOR", 2))
 	require.ElementsMatch(t, []string{"RESOLUTION_PROPOSE", "RESOLUTION_AMEND_TEXT"}, templateActions(t, "RESOLUTION_ADMINISTRATOR", 1), "version 1 is untouched")
@@ -65,7 +65,7 @@ func TestMigration000083_TemplateContents(t *testing.T) {
 	}
 }
 
-func TestMigration000083_SeparationOfDuties(t *testing.T) {
+func TestMigration000097_SeparationOfDuties(t *testing.T) {
 	ctx := context.Background()
 	var n int
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM role_template_versions
@@ -76,9 +76,9 @@ func TestMigration000083_SeparationOfDuties(t *testing.T) {
 	require.Equal(t, 0, n, "no template holds both record and acknowledge")
 }
 
-func TestMigration000083_DownRemovesOwnActionsAndTemplates(t *testing.T) {
+func TestMigration000097_DownRemovesOwnActionsAndTemplates(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000083_register_dispute_roster_and_share_filing_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000097_register_dispute_roster_and_share_filing_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -90,12 +90,12 @@ func TestMigration000083_DownRemovesOwnActionsAndTemplates(t *testing.T) {
 		require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name = $1`, action).Scan(&n))
 		require.Equal(t, 0, n, action)
 	}
-	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000083'`).Scan(&n))
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000097'`).Scan(&n))
 	require.Equal(t, 0, n)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_templates WHERE template_code IN ('OBLIGATION_DISPUTE_RAISER','OBLIGATION_DISPUTE_REVIEWER','SHARE_FILING_CLERK','SHARE_FILING_ACKNOWLEDGER')`).Scan(&n))
 	require.Equal(t, 0, n)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE template_code = 'RESOLUTION_ADMINISTRATOR' AND template_version = 1`).Scan(&n))
-	require.Equal(t, 1, n, "version 1 from 000081 is untouched")
+	require.Equal(t, 1, n, "version 1 from 000095 is untouched")
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE template_code = 'CORPORATE_SECRETARY' AND template_version = 3`).Scan(&n))
-	require.Equal(t, 1, n, "version 3 from 000079 is untouched")
+	require.Equal(t, 1, n, "version 3 from 000093 is untouched")
 }

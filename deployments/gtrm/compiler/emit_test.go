@@ -168,13 +168,15 @@ func TestEmit_EnvelopeSanitation_SplitPolicy(t *testing.T) {
 		"X-Principal-Id", "X-Tenant-Id", "X-Legal-Entity-Id", "X-Correlation-Id",
 		"X-Jurisdiction-Context", "X-Timezone", "X-Residency-Policy-Id", "X-Tenant-Context-Stale",
 		"X-Source-Channel", "X-Source-Channel-Basis", "X-Assurance-Level", "X-Support-Context-Id",
+		"X-Authn-Age-Seconds", "X-Identity-Envelope", "X-Token-Audience", "X-Commercial-Plan", "X-Org-Unit-Id",
 	} {
 		if !overwritten[h] {
 			t.Errorf("%s is set by gateway-auth but not in authResponseHeaders — client copy passes through", h)
 		}
 	}
 	for _, h := range []string{"X-Workload-Id", "X-Support-Context-Id", "X-Assurance-Level", "X-Authn-Age-Seconds",
-		"X-Audience", "X-Token-Audience", "X-Initiating-Subject-Id", "X-On-Behalf-Of", "X-Source-Channel-Basis"} {
+		"X-Audience", "X-Token-Audience", "X-Initiating-Subject-Id", "X-On-Behalf-Of", "X-Source-Channel-Basis",
+		"X-Commercial-Plan", "X-Org-Unit-Id"} {
 		if _, ok := strip[h]; !ok || !overwritten[h] {
 			t.Errorf("%s must be stripped at the edge and by ForwardAuth", h)
 		}

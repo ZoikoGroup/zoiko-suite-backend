@@ -29,8 +29,8 @@ func migBatch(lines []MigrationLineInput, src MigrationTotals) (*MigrationBatch,
 func migTotals(ls []MigrationLine) (string, string) {
 	dr, cr := new(big.Rat), new(big.Rat)
 	for _, l := range ls {
-		d, _ := amount2(l.Debit)
-		c, _ := amount2(l.Credit)
+		d, _ := migAmount(l.Debit)
+		c, _ := migAmount(l.Credit)
 		dr.Add(dr, d)
 		cr.Add(cr, c)
 	}
@@ -64,7 +64,7 @@ func TestAStagedExtractIsCheckedForShapeBeforeAnythingIsKept(t *testing.T) {
 	req := StageRequest{Lines: []MigrationLineInput{
 		migLine("a", "1000", "100.00", ""),
 		migLine("a", "3000", "", "100.00"),                                           // duplicate source ref
-		migLine("c", "3000", "10.005", ""),                                           // a third decimal
+		migLine("c", "3000", "1e3", ""),                                              // not a plain decimal
 		migLine("d", "3000", "5.00", "5.00"),                                         // both sides
 		migLine("e", "3000", "", ""),                                                 // neither side
 		migLine("", "3000", "1.00", ""),                                              // no source ref

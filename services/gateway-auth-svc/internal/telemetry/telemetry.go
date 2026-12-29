@@ -118,6 +118,12 @@ type Metrics struct {
 	// A failure results in a 503 response (fail closed) so the request is not
 	// forwarded with the wrong audience.
 	ExchangeFailuresTotal *prometheus.CounterVec
+
+	// DependencyBreakerState is 1 for the current circuit-breaker state of each
+	// optional dependency (carta-svc, commercial-account-svc) and 0 for the
+	// others. "open" means the gateway is skipping that dependency: alert on it,
+	// because while carta-svc is open every material write is refused.
+	DependencyBreakerState *prometheus.GaugeVec
 }
 
 func NewMetrics(serviceName string) *Metrics {
@@ -163,12 +169,17 @@ func NewMetrics(serviceName string) *Metrics {
 			Help:        "Token exchange failures, by target audience.",
 			ConstLabels: prometheus.Labels{"service": serviceName},
 		}, []string{"audience"}),
+		DependencyBreakerState: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name:        "gateway_auth_dependency_breaker_state",
+			Help:        "Circuit-breaker state of an optional dependency: 1 for the current state.",
+			ConstLabels: prometheus.Labels{"service": serviceName},
+		}, []string{"dependency", "state"}),
 	}
 	prometheus.MustRegister(
 		m.HTTPRequestsTotal, m.HTTPRequestDuration, m.ReadinessUp,
 		m.VerifyDecisionsTotal, m.JWKSErrorsTotal,
 		m.TenantContextTotal, m.CartaDecisionsTotal,
-		m.ExchangeFailuresTotal,
+		m.ExchangeFailuresTotal, m.DependencyBreakerState,
 	)
 	// Counters are invisible in Prometheus until first incremented, so an alert
 	// written against rate(...) over a label that has never been hit evaluates
@@ -186,6 +197,7 @@ func NewMetrics(serviceName string) *Metrics {
 		OutcomeSessionRevoked, OutcomeSessionStatusUnavailable, OutcomeStepUpRequired, OutcomeCartaUnavailable,
 		OutcomeRateLimited, OutcomeOverloaded, OutcomeRequestTooLarge, OutcomeRequestEncodingRefused,
 		OutcomeMalformedRequest, OutcomeVersionUnsupported, OutcomeResidencyDenied, OutcomeResidencyUnresolved,
+		OutcomeTokenExchangeUnavailable,
 	} {
 		m.VerifyDecisionsTotal.WithLabelValues(outcome)
 	}
@@ -197,6 +209,9 @@ func NewMetrics(serviceName string) *Metrics {
 	}
 	for _, d := range []string{"ALLOW", "STEP_UP_MFA", "ISOLATE", "DENY"} {
 		m.CartaDecisionsTotal.WithLabelValues(d)
+	}
+	for _, dep := range []string{"carta-svc", "commercial-account-svc"} {
+		m.BreakerState(dep, "closed")
 	}
 	return m
 }
@@ -262,6 +277,11 @@ const (
 	// OutcomeResidencyUnresolved — the residency policy could not be resolved
 	// (registry unreachable) on a material write.
 	OutcomeResidencyUnresolved = "residency_unresolved"
+	// OutcomeTokenExchangeUnavailable — the route needs a per-service audience
+	// (GW-5) and the exchange failed or is not configured, so nothing was
+	// forwarded. Was reported as "overloaded" until 15 Dec 2026, which sent an
+	// operator looking for load that was not there.
+	OutcomeTokenExchangeUnavailable = "token_exchange_unavailable"
 )
 
 // ── handler.DomainMetrics implementation ─────────────────────────────────────
@@ -288,6 +308,18 @@ func (m *Metrics) CartaDecision(decision string) {
 
 func (m *Metrics) ExchangeFailure(audience string) {
 	m.ExchangeFailuresTotal.WithLabelValues(audience).Inc()
+}
+
+// BreakerState records a dependency's circuit-breaker state (1 for the
+// current state, 0 for the other two).
+func (m *Metrics) BreakerState(dependency, state string) {
+	for _, s := range []string{"closed", "open", "half_open"} {
+		v := 0.0
+		if s == state {
+			v = 1
+		}
+		m.DependencyBreakerState.WithLabelValues(dependency, s).Set(v)
+	}
 }
 
 type statusRecorder struct {

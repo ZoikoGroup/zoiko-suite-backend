@@ -32,12 +32,22 @@ type Config struct {
 	VaultServiceURL    string
 	TreasuryServiceURL string
 
+	// JurisdictionRulesURL is jurisdiction-rules-svc, whose REF-10 holiday
+	// calendar version a rail calendar profile pins (TR-15b4a, B19).
+	JurisdictionRulesURL string
+
 	// DocumentVaultServiceURL is BNK-03's raw-statement-file store
 	// (internal/documentvault, SPEC_DEVIATIONS.md A10). Empty disables raw
 	// file storage entirely — IngestStatement behaves exactly as it did
 	// before this client existed, which keeps a caller that sends no raw
 	// file (every pre-existing caller) unaffected.
 	DocumentVaultServiceURL string
+
+	// CurrencyRegistryURL is currency-registry-svc (REF-02): BNK-03 statement
+	// validation reads the account currency's ISO 4217 minor units on the
+	// statement date from it (BR-01b). Fail closed: unreachable means the
+	// statement is not validated (503), never guessed.
+	CurrencyRegistryURL string
 
 	// TokenizationEnforced/TokenizationServiceURL turn on tokenization of
 	// bank account numbers at write time (Security Standard §14, S3
@@ -89,7 +99,10 @@ func Load() *Config {
 		VaultServiceURL:    getEnv("VAULT_SERVICE_URL", "http://secret-vault-integration-svc:8087"),
 		TreasuryServiceURL: getEnv("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
 
+		JurisdictionRulesURL: getEnv("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8082"),
+
 		DocumentVaultServiceURL: getEnv("DOCUMENT_VAULT_SERVICE_URL", "http://document-vault-svc:8094"),
+		CurrencyRegistryURL:     getEnv("CURRENCY_REGISTRY_URL", "http://currency-registry-svc:8172"),
 
 		TokenizationEnforced:    os.Getenv("TOKENIZATION_ENFORCED") == "true",
 		TokenizationServiceURL:  getEnv("TOKENIZATION_SERVICE_URL", "http://key-management-svc:8143"),

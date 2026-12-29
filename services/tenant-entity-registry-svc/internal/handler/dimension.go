@@ -49,17 +49,17 @@ func registerDimensionRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/dimension-types", h.CreateDimensionType)
-	r.Get("/dimension-types", h.ListDimensionTypes)
-	r.Get("/dimension-types/{typeCode}/hierarchy", h.GetHierarchyAsOf)
-	r.Get("/dimension-types/{typeCode}/posting-eligible-values", h.ListPostingEligibleValues)
+	r.With(h.masterDataReadGate).Get("/dimension-types", h.ListDimensionTypes)
+	r.With(h.masterDataReadGate).Get("/dimension-types/{typeCode}/hierarchy", h.GetHierarchyAsOf)
+	r.With(h.masterDataReadGate).Get("/dimension-types/{typeCode}/posting-eligible-values", h.ListPostingEligibleValues)
 	r.Post("/dimension-values", h.CreateDimensionValue)
-	r.Get("/dimension-values/{valueID}", h.GetDimensionValue)
+	r.With(h.masterDataReadGate).Get("/dimension-values/{valueID}", h.GetDimensionValue)
 	r.Post("/dimension-values/{valueID}/hierarchy", h.ReparentDimensionValue)
 	r.Post("/dimension-values/{valueID}/hierarchy/{versionNo}:approve", h.ApproveDimensionHierarchy)
 	r.Post("/dimension-values/{valueID}:activate", h.dimensionStatus(domain.DimActive))
 	r.Post("/dimension-values/{valueID}:deactivate", h.dimensionStatus(domain.DimInactive))
 	r.Post("/dimension-values/{valueID}/source-mappings", h.MapSourceObject)
-	r.Get("/dimensions:resolve", h.ResolveDimension)
+	r.With(h.masterDataReadGate).Get("/dimensions:resolve", h.ResolveDimension)
 }
 
 func (h *Handler) dimensions() DimensionService {

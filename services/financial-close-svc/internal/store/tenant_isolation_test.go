@@ -107,6 +107,7 @@ func TestMain(m *testing.M) {
 	}
 
 	_, _ = testPool.Exec(ctx, `DROP TABLE IF EXISTS
+		period_reperform_grants,
 		close_workflow_refs, close_evidences, fiscal_periods, period_reopen_events,
 		period_reopen_requests, period_state_transitions,
 		control_exceptions, subledger_control_runs,
@@ -117,8 +118,8 @@ func TestMain(m *testing.M) {
 		fx_revaluation_items, fx_revaluation_runs,
 		migration_crosswalk_entries, migration_batches,
 		financial_snapshots,
-		lineage_edges, lineage_projection_status, lineage_trace_verifications, lineage_quarantined_gaps,
-		eventing_outbox, command_idempotency
+		lineage_edges, lineage_projection_status, lineage_trace_verifications, lineage_quarantined_gaps, lineage_gap_detections,
+		eventing_outbox, command_idempotency, schedule_amendments, close_gate_modes
 		CASCADE;`)
 
 	migrations, err := filepath.Glob("../../deployments/migrations/*.up.sql")

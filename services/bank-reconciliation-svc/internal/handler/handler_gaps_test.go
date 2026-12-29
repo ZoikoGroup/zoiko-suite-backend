@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 	"zoiko.io/bank-reconciliation-svc/internal/ledger"
 )
 
@@ -91,10 +92,10 @@ func TestMatchStatementLine_OppositeDirection_Refused(t *testing.T) {
 	s := newStubStore()
 	s.lines["l1"] = &domain.StatementLine{
 		StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1",
-		Amount: -1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct(),
+		Amount: exact.Must("-1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct(),
 	}
 	// finalizedJournal(+1000) debits cash: money in.
-	l := &stubLedger{journal: finalizedJournal("e1", 1000)}
+	l := &stubLedger{journal: finalizedJournal("e1", exact.Must("1000"))}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, l)
 
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "j1"}, "principal-1")
@@ -110,10 +111,10 @@ func TestMatchStatementLine_SameDirection_Succeeds(t *testing.T) {
 	s := newStubStore()
 	s.lines["l1"] = &domain.StatementLine{
 		StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1",
-		Amount: -1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct(),
+		Amount: exact.Must("-1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct(),
 	}
 	// finalizedJournal(-1000) credits cash: money out, matching the line.
-	l := &stubLedger{journal: finalizedJournal("e1", -1000)}
+	l := &stubLedger{journal: finalizedJournal("e1", exact.Must("-1000"))}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, l)
 
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "j1"}, "principal-1")
@@ -128,13 +129,13 @@ func TestMatchStatementLine_JournalNeverTouchesCashAccount_Refused(t *testing.T)
 	s := newStubStore()
 	s.lines["l1"] = &domain.StatementLine{
 		StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1",
-		Amount: 1000, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct(),
+		Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct(),
 	}
 	l := &stubLedger{journal: &ledger.Journal{
 		JournalID: "j1", LegalEntityID: "e1", Status: "FINALIZED",
 		Lines: []ledger.JournalLine{
-			{AccountCode: "5000", DebitAmount: 1000},
-			{AccountCode: "4000", CreditAmount: 1000},
+			{AccountCode: "5000", DebitAmount: exact.Must("1000")},
+			{AccountCode: "4000", CreditAmount: exact.Must("1000")},
 		},
 	}}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, l)
@@ -153,9 +154,9 @@ func TestMatchStatementLine_NoCashAccountCode_RefusedNotWeakened(t *testing.T) {
 	s := newStubStore()
 	s.lines["l1"] = &domain.StatementLine{
 		StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1",
-		Amount: 1000, Status: domain.StatementLineStatusUnmatched, // no GLCashAccountCode
+		Amount: exact.Must("1000"), Status: domain.StatementLineStatusUnmatched, // no GLCashAccountCode
 	}
-	l := &stubLedger{journal: finalizedJournal("e1", 1000)}
+	l := &stubLedger{journal: finalizedJournal("e1", exact.Must("1000"))}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, l)
 
 	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/match", domain.MatchStatementLineRequest{JournalID: "j1"}, "principal-1")
@@ -173,15 +174,15 @@ func TestMatchStatementLine_MultiLineCashMovementIsExactCents(t *testing.T) {
 	s := newStubStore()
 	s.lines["l1"] = &domain.StatementLine{
 		StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1",
-		Amount: 100.30, Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct(),
+		Amount: exact.Must("100.30"), Status: domain.StatementLineStatusUnmatched, GLCashAccountCode: cashAcct(),
 	}
 	// 60.10 + 40.20 == 100.30 is false in binary floating point.
 	l := &stubLedger{journal: &ledger.Journal{
 		JournalID: "j1", LegalEntityID: "e1", Status: "FINALIZED",
 		Lines: []ledger.JournalLine{
-			{AccountCode: "1000", DebitAmount: 60.10},
-			{AccountCode: "1000", DebitAmount: 40.20},
-			{AccountCode: "4000", CreditAmount: 100.30},
+			{AccountCode: "1000", DebitAmount: exact.Must("60.10")},
+			{AccountCode: "1000", DebitAmount: exact.Must("40.20")},
+			{AccountCode: "4000", CreditAmount: exact.Must("100.30")},
 		},
 	}}
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, l)

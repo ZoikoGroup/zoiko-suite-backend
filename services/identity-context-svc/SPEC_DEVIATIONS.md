@@ -34,3 +34,34 @@ authenticator's make or model. That is the WebAuthn default for consumer and wor
 passkeys carry no attestation). An allow-list of authenticator models (AAGUIDs) for administrators is a
 Security decision; the library supports one (a metadata provider and AAGUID filtering) for `internal/webauthn`'s
 config to pass through once it is made.
+
+## ZS-IAM-001 §16: tenant-scoped workload envelopes (TR-05d4a, 2026-12-23)
+
+IAM §16 issues a workload its own envelope by client credentials, scoped to the tenant the client is registered
+for (or `platform`). CTO directive ZS-FIN-CTO-003 Q12 asks for a platform service that acts in every tenant
+(treasury-svc posting its return corrections to general-ledger-svc and intercompany-accounting-svc) to use short-lived
+workload credentials, restricted by audience and scope, verified independently by the receiving service, with no
+forwarding of a person's token and with cross-tenant calls rejected. Neither existing shape fits: one registration per
+tenant would be a manual step for every new tenant, and a `platform` envelope names no tenant at all.
+
+A workload client can now be registered `tenant_scoped`. It asks for `client_credentials` with `tenant_id`, and gets an
+envelope for that tenant only while the tenant holds an ACTIVE `SERVICE_ACCOUNT` subject with external_id
+`workload:<client_id>`, the tenant's own enrolment of the workload (`internal/oidc/workload_tenant.go`):
+
+| Rule | Where |
+|---|---|
+| Registration: workload client, `tls_client_auth_subject` and no secret, no fixed `tenant_id`, `client_credentials` only (no token exchange: Q12 forbids human token forwarding), each audience named (no `*`) | `validTenantScoped`, refused when the clients file loads |
+| Issuance: the client authenticated by its certificate over mTLS; the envelope is bound to that certificate (`cnf.x5t#S256`) | `workloadSubject` |
+| Principal: the tenant's enrolment subject (its own principal id), type `SERVICE_ACCOUNT`, `azp` = client id, session `wl:<client_id>:<jti>`; lifetime `ENVELOPE_JWT_TTL_SECONDS` (300 s) | `grantClientCredentials` |
+| Refusals: no enrolment, a disabled or pending one, or one that is not a service account: `unauthorized_client`, logged, SIEM `security.workload.unenrolled_tenant` (high); an enrolment lookup outage: 503 `temporarily_unavailable` | `workloadSubject` |
+| Revocation (AU-01): session status follows the enrolment; disabling the subject ends every live envelope at the next relying-party check; a re-created enrolment is a new subject and does not revive old envelopes | `workloadSessionStatus` |
+| A pinned client asking for another tenant: `invalid_request` | `workloadSubject` |
+
+The receiving service still decides what the workload may do: the envelope only proves which workload is calling, for
+which tenant and audience. Authorization in that tenant (authorization-svc workload binding and grants) applies to the
+enrolment subject like to any principal. Tests: `internal/oidc/workload_tenant_test.go` (registration, issuance,
+every refusal, the outage, the pinned client, revocation, a non-workload session), `internal/store/pg_workload_enrollment_test.go`
+(real Postgres: per-tenant lookup and the unique enrolment). Mutation checks: 19 of 21 caught; the two left are
+equivalent (a non-workload client already cannot use client_credentials; a tenant-scoped client is authenticated only by
+the certificate it names, so the second peer check in `workloadSubject` is defence in depth). Owner review: Identity
+(Shashi).

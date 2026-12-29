@@ -69,8 +69,14 @@ func (s *PgStore) QueryMigrationBatchTieout(ctx context.Context, tenantID string
 			FROM migration_batches
 			WHERE tenant_id = $1::uuid AND legal_entity_id = $2::uuid AND batch_id = $3::uuid
 		), x AS (
-			SELECT COALESCE(SUM(debit_amount), 0)::numeric(18,2) AS d,
-			       COALESCE(SUM(credit_amount), 0)::numeric(18,2) AS c,
+			-- Two-decimal sums render exactly as before ("100.00"); a sum with more decimals is
+			-- shown in full, never rounded into agreement with the expected total.
+			SELECT CASE WHEN scale(trim_scale(COALESCE(SUM(debit_amount), 0))) <= 2
+			            THEN round(COALESCE(SUM(debit_amount), 0), 2)
+			            ELSE trim_scale(COALESCE(SUM(debit_amount), 0)) END AS d,
+			       CASE WHEN scale(trim_scale(COALESCE(SUM(credit_amount), 0))) <= 2
+			            THEN round(COALESCE(SUM(credit_amount), 0), 2)
+			            ELSE trim_scale(COALESCE(SUM(credit_amount), 0)) END AS c,
 			       COUNT(*) AS n
 			FROM migration_batch_lines
 			WHERE tenant_id = $1::uuid AND batch_id = $3::uuid

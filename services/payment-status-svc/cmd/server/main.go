@@ -16,10 +16,11 @@ import (
 	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
-	"zoiko.io/eventing/kafkaout"
 	"zoiko.io/eventing/integration"
+	"zoiko.io/eventing/kafkaout"
 	"zoiko.io/eventing/outbox"
 	"zoiko.io/eventing/signature"
+	"zoiko.io/identity-envelope/apicontract"
 	"zoiko.io/payment-status-svc/internal/authz"
 	"zoiko.io/payment-status-svc/internal/callbacks"
 	"zoiko.io/payment-status-svc/internal/config"
@@ -27,6 +28,8 @@ import (
 	"zoiko.io/payment-status-svc/internal/health"
 	"zoiko.io/payment-status-svc/internal/middleware"
 	"zoiko.io/payment-status-svc/internal/paymentinit"
+	"zoiko.io/payment-status-svc/internal/problem"
+	"zoiko.io/payment-status-svc/internal/statementevidence"
 	"zoiko.io/payment-status-svc/internal/store"
 )
 
@@ -127,6 +130,25 @@ func main() {
 	})
 	logger.Info("BNK-06 event consumer on", zap.Strings("topics", cfg.BNK06EventTopics), zap.String("group_id", cfg.BNK06EventGroupID))
 
+	// Statement evidence consumer (tracker PY-06): BNK-07's "eventual statement confirmation". Always
+	// on, like the BNK-06 consumer: without it a statement never confirms or contradicts a payment.
+	// Its own group, so a stalled statement line never holds up the BNK-06 events.
+	stmtReader := kafka.NewReader(kafka.ReaderConfig{
+		Brokers:     brokers,
+		GroupID:     cfg.StatementEventGroupID,
+		GroupTopics: cfg.StatementEventTopics,
+		StartOffset: kafka.FirstOffset,
+		ErrorLogger: kafka.LoggerFunc(func(msg string, args ...interface{}) {
+			logger.Warn(fmt.Sprintf("statement-evidence reader: "+msg, args...))
+		}),
+	})
+	defer func() { _ = stmtReader.Close() }()
+	stmtHandler := statementevidence.NewHandler(pgStore, logger)
+	go statementevidence.Run(relayCtx, stmtReader, stmtHandler, logger, func(outcome string) {
+		logger.Info("bank transaction event processed", zap.String("outcome", outcome))
+	})
+	logger.Info("statement evidence consumer on", zap.Strings("topics", cfg.StatementEventTopics), zap.String("group_id", cfg.StatementEventGroupID))
+
 	authzClient := authz.NewClient(cfg.AuthzServiceURL)
 
 	h := handler.New(pgStore, authzClient, cfg.WebhookSharedSecret, logger)
@@ -147,9 +169,19 @@ func main() {
 	}
 
 	r := chi.NewRouter()
+	// Zoiko-Request-Id / X-Request-Id: a caller's valid id is kept, otherwise one
+	// is minted; every problem document carries it as request_id (TR-18b2d, B16).
+	r.Use(apicontract.RequestID)
 	r.Use(chimiddleware.RequestID)
 	r.Use(chimiddleware.RealIP)
 	r.Use(chimiddleware.Recoverer)
+	// So handlers' error writers find the request (request_id, correlation_id).
+	// Top level, not inside a group: the provider webhooks sit outside the
+	// tenant-context group and answer in problem+json too (B16).
+	r.Use(apicontract.CaptureRequest)
+	// Unknown routes and methods answer in problem+json too (B16).
+	r.NotFound(problem.NotFound)
+	r.MethodNotAllowed(problem.MethodNotAllowed)
 
 	r.Get("/healthz", health.HealthzHandler)
 	r.Get("/readyz", health.ReadyzHandler(pool))

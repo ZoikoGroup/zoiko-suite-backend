@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
 
 func TestConfigBodyIgnoresProvenanceAndLineEndings(t *testing.T) {
 	body := "http:\n  routers:\n    r1:\n      rule: Host(`a.example`)\n"
@@ -16,5 +21,33 @@ func TestConfigBodyIgnoresProvenanceAndLineEndings(t *testing.T) {
 	}
 	if configBody(withHeaderLF) == configBody(body+"# hand edit\n") {
 		t.Fatal("a real content change must still be detected as drift")
+	}
+}
+
+// The committed artefact is what Traefik enforces, so it must be exactly what
+// the compiler makes of the committed map. GW-5 added X-Identity-Envelope to
+// the compiler on 4 Nov and nobody recompiled: the edge ran the 13 Oct lists
+// for six weeks and let a client's copy through. The --check flag existed but
+// nothing ran it; this test does, on every go test.
+func TestCompiledArtefactMatchesTheMap(t *testing.T) {
+	cat, err := loadRegions("../regions.yaml")
+	if err != nil {
+		t.Fatalf("load regions: %v", err)
+	}
+	m, err := loadRoutingMap("../routing-map.yaml")
+	if err != nil {
+		t.Fatalf("load routing map: %v", err)
+	}
+	body, err := yaml.Marshal(Emit(m, cat))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	existing, err := os.ReadFile("../compiled-traefik.yml")
+	if err != nil {
+		t.Fatalf("read artefact: %v", err)
+	}
+	if configBody(string(existing)) != string(body) {
+		t.Fatal("deployments/gtrm/compiled-traefik.yml is stale: recompile with " +
+			"`go run . --map ../routing-map.yaml --regions ../regions.yaml --out ../compiled-traefik.yml --commit <sha>`")
 	}
 }

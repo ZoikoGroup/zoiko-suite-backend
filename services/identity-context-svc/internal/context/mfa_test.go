@@ -32,6 +32,8 @@ type fakeMFAStore struct {
 	created    []string // factor ids in creation order
 	decisions  []string // action:outcome:basis
 	events     []outbox.Record
+	// lockedPasswords holds the principals whose password is locked.
+	lockedPasswords map[string]bool
 }
 
 func newFakeMFAStore() *fakeMFAStore {

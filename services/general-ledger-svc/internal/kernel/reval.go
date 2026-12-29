@@ -229,8 +229,8 @@ func (s *RevalService) Run(ctx context.Context, tenant string, a Actor, req Reva
 		return nil, exc(FamExt, "CURRENCY_UNAVAILABLE", "the precision of %s could not be read: %v", bk.FunctionalCurrency, err)
 	}
 
-	if scale > 2 {
-		return nil, exc(FamData, "LEDGER_PRECISION", "the ledger stores two decimals and %s has %d", bk.FunctionalCurrency, scale)
+	if scale > LedgerScale {
+		return nil, exc(FamData, "LEDGER_PRECISION", "the ledger stores %d decimals and %s has %d", LedgerScale, bk.FunctionalCurrency, scale)
 	}
 	pop := RevalPopulation{FunctionalCurrency: bk.FunctionalCurrency, Items: []RevalItem{}}
 	for _, c := range ccys {

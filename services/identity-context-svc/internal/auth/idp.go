@@ -67,6 +67,17 @@ func (i *IdPTokenIssuer) Issue(subject, tenantID string, mfaDone bool) (string, 
 	return i.IssueGrant(domain.TokenGrant{Subject: subject, TenantID: tenantID, MFADone: mfaDone, AMR: amr})
 }
 
+// IssueFederated mints the token for a login a tenant's identity provider proved. Its methods say so: "fed",
+// plus "mfa" only when the IdP asserted an approved second factor. Labelling it "pwd"/"otp" claimed a
+// password and code this service never checked (14 Dec 2026).
+func (i *IdPTokenIssuer) IssueFederated(subject, tenantID string, mfaDone bool) (string, error) {
+	amr := []string{domain.AMRFederated}
+	if mfaDone {
+		amr = append(amr, domain.AMRMFA)
+	}
+	return i.IssueGrant(domain.TokenGrant{Subject: subject, TenantID: tenantID, MFADone: mfaDone, AMR: amr})
+}
+
 // IssueGrant mints a token carrying everything g asserts.
 //
 // auth_time is the moment of authentication, which is NOT iat once a token is

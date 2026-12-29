@@ -13,6 +13,10 @@
     "legal_entity_id": {
       "type": "string"
     },
+    "previous_account_status": {
+      "description": "Status before this verification (TR-11): DRAFT or PENDING_VERIFICATION means this verification made the account ACTIVE. Absent from events emitted before TR-11.",
+      "type": "string"
+    },
     "tenant_id": {
       "type": "string"
     },

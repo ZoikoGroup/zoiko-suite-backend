@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +29,8 @@ type Store interface {
 	CreateCloseRequirement(ctx context.Context, cr *domain.CloseRequirement) (created bool, err error)
 	GetCloseRequirement(ctx context.Context, requirementID string) (*domain.CloseRequirement, error)
 	ListCloseRequirements(ctx context.Context, legalEntityID string) ([]domain.CloseRequirement, error)
+	// ListRemovedSubledgerControls returns the entity's removed SUBLEDGER_CONTROL requirements, latest removal first.
+	ListRemovedSubledgerControls(ctx context.Context, legalEntityID string) ([]domain.CloseRequirement, error)
 	RemoveCloseRequirement(ctx context.Context, requirementID, principalID, reason string, at time.Time) (*domain.CloseRequirement, error)
 	CreateFiscalPeriod(ctx context.Context, fp *domain.FiscalPeriod) (created bool, err error)
 	GetFiscalPeriod(ctx context.Context, id string) (*domain.FiscalPeriod, error)
@@ -46,6 +49,9 @@ type Store interface {
 	StartSoftCloseTransition(ctx context.Context, id string, u domain.PeriodUpdate, fact, legacyType, correlationID, actorID, idempotencyKey, requestHash string) (*domain.FiscalPeriod, bool, error)
 	EnterCloseReviewTransition(ctx context.Context, id string, u domain.PeriodUpdate, fact, legacyType, correlationID, actorID, idempotencyKey, requestHash string) (*domain.FiscalPeriod, bool, error)
 	CreateReopenRequest(ctx context.Context, req *domain.ReopenRequest, correlationID, actorID string) error
+	// Tracker ID-01: the claimed reopen request and its pre-validation replay lookup.
+	CreateReopenRequestClaimed(ctx context.Context, req *domain.ReopenRequest, correlationID, actorID, idempotencyKey, requestHash string) (bool, error)
+	ReplayReopenRequest(ctx context.Context, idempotencyKey, requestHash string) (*domain.ReopenRequest, error)
 	GetReopenRequest(ctx context.Context, requestID string) (*domain.ReopenRequest, error)
 	ApproveReopenRequest(ctx context.Context, requestID, approverID, reason string, at time.Time, correlationID, actorID string) (*domain.ReopenRequest, *domain.FiscalPeriod, error)
 	RejectReopenRequest(ctx context.Context, requestID, deciderID, reason string, at time.Time, correlationID, actorID string) (*domain.ReopenRequest, error)
@@ -54,12 +60,26 @@ type Store interface {
 	// into toState (SPEC_DEVIATIONS A6: the close certifier must differ from
 	// this preparer).
 	GetLatestTransitionPrincipal(ctx context.Context, fiscalPeriodID, toState string) (string, error)
+	// GetCurrentReopenRequester answers who requested the reopen behind the
+	// period's latest move into AUTHORIZED_REOPEN (tracker PC-02), or "" when
+	// that transition or its request is not on record.
+	GetCurrentReopenRequester(ctx context.Context, fiscalPeriodID string) (string, error)
 	CreateCloseEvidence(ctx context.Context, evidence *domain.CloseEvidence, correlationID, actorID string, periodName, legalEntityID string) error
 	ListCloseEvidence(ctx context.Context, fiscalPeriodID string) ([]domain.CloseEvidence, error)
 	// CreateControlRun persists one ACC-06 subledger-to-GL reconciliation
 	// result — append-only, see migration 000004's doc comment.
 	// If the run's status is EXCEPTION, enqueues a period.subledger_control_exception event.
 	CreateControlRun(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID string) error
+	// Tracker ID-01: the claimed variant RunSubledgerControl uses, and the pre-computation replay lookup.
+	CreateControlRunClaimed(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID, idempotencyKey, requestHash string) (bool, error)
+	ReplayControlRun(ctx context.Context, idempotencyKey, requestHash string) (*domain.SubledgerControlRun, error)
+	// Tracker PC-04: the ACC-06 lifecycle after a break. ControlStartBlocker / ControlReperformBlocker answer, before anything is
+	// measured, whether a start / a reperformance of controlRunID would be refused; ReperformControlRunClaimed records run as the
+	// claimed reperformance of priorID and ReplayControlReperformance is its pre-computation replay lookup.
+	ControlStartBlocker(ctx context.Context, legalEntityID, fiscalPeriod, subledger, bookID string) error
+	ControlReperformBlocker(ctx context.Context, controlRunID string) error
+	ReperformControlRunClaimed(ctx context.Context, priorID string, run *domain.SubledgerControlRun, correlationID, actorID, idempotencyKey, requestHash string) (bool, error)
+	ReplayControlReperformance(ctx context.Context, idempotencyKey, requestHash string) (*domain.SubledgerControlRun, error)
 	ListControlRuns(ctx context.Context, legalEntityID, fiscalPeriod string) ([]domain.SubledgerControlRun, error)
 
 	// ACC-06 governance (migration 000025, SPEC_DEVIATIONS A1): the
@@ -96,7 +116,6 @@ type Store interface {
 	ActivateAccrualSchedule(ctx context.Context, scheduleID string) error
 	CompleteAccrualSchedule(ctx context.Context, scheduleID string) error
 	CancelAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, principalID, idempotencyKey, requestHash string, at time.Time) (replay bool, err error)
-	AmendAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error)
 	CreateRecognitionInstance(ctx context.Context, inst *domain.RecognitionInstance) (created bool, err error)
 	ListRecognitionInstances(ctx context.Context, scheduleID string) ([]domain.RecognitionInstance, error)
 	GetRecognitionInstanceByPeriod(ctx context.Context, scheduleID, fiscalPeriod string) (*domain.RecognitionInstance, error)
@@ -112,11 +131,28 @@ type Store interface {
 	// way the ACC-07 accrual lifecycle does (SPEC_DEVIATIONS A11).
 	ApprovePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, principalID, idempotencyKey, requestHash string, at time.Time) (replay bool, err error)
 	ActivatePrepaymentSchedule(ctx context.Context, scheduleID string) error
-	CompletePrepaymentSchedule(ctx context.Context, scheduleID string) error
+	CompletePrepaymentSchedule(ctx context.Context, scheduleID, principalID string) error
 	TerminatePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, principalID, reason, treatment, idempotencyKey, requestHash string, at time.Time) (replay bool, err error)
-	ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error)
 	CreatePrepaymentRecognition(ctx context.Context, inst *domain.PrepaymentRecognitionInstance) (created bool, err error)
 	ListPrepaymentRecognitions(ctx context.Context, scheduleID string) ([]domain.PrepaymentRecognitionInstance, error)
+
+	// ACC-07 AmendFutureSchedule / ACC-08 ModifyFutureSchedule (tracker PC-06): a requested change of a schedule's terms waits
+	// for an independent approver; kind is domain.ScheduleKindAccrual or domain.ScheduleKindPrepayment.
+	RequestScheduleAmendment(ctx context.Context, a *domain.ScheduleAmendment, idempotencyKey, requestHash string) (replay bool, err error)
+	ApproveScheduleAmendment(ctx context.Context, kind, scheduleID, amendmentID, principalID, note string, now time.Time, a *domain.ScheduleAmendment, idempotencyKey, requestHash string) (replay bool, err error)
+	RejectScheduleAmendment(ctx context.Context, kind, scheduleID, amendmentID, principalID, reason string, now time.Time, a *domain.ScheduleAmendment, idempotencyKey, requestHash string) (replay bool, err error)
+	ListScheduleAmendments(ctx context.Context, kind, scheduleID string) ([]domain.ScheduleAmendment, error)
+	ScheduleRecognitionBlocker(ctx context.Context, kind, scheduleID, fiscalPeriod string) error
+	// ScheduleSpreadBasis is the approved re-spread a schedule at scheduleVersion recognizes by; nil for the even spread (PC-06a).
+	ScheduleSpreadBasis(ctx context.Context, kind, scheduleID string, scheduleVersion int) (*domain.SpreadBasis, error)
+
+	// Close gate modes by legal entity and book (tracker PC-05b, ZS-FIN-CTO-002 D4).
+	RequestCloseGateMode(ctx context.Context, m *domain.GateModeSetting, idempotencyKey, requestHash string) (replay bool, err error)
+	ApproveCloseGateMode(ctx context.Context, modeID, principalID, note string, now time.Time, m *domain.GateModeSetting, idempotencyKey, requestHash string) (replay bool, err error)
+	RejectCloseGateMode(ctx context.Context, modeID, principalID, reason string, now time.Time, m *domain.GateModeSetting, idempotencyKey, requestHash string) (replay bool, err error)
+	GetCloseGateMode(ctx context.Context, modeID string) (*domain.GateModeSetting, error)
+	ListCloseGateModes(ctx context.Context, legalEntityID string) ([]domain.GateModeSetting, error)
+	ApprovedCloseGateModes(ctx context.Context, legalEntityID, gate string) ([]domain.GateModeSetting, error)
 
 	// ACC-09 (Allocation Engine) — see domain.AllocationRule/AllocationRun's
 	// doc comments for the authority boundary these implement.
@@ -131,15 +167,15 @@ type Store interface {
 	// SupersedeAllocationRule is ACC-09's own SupersedeAllocationRule
 	// command — see its own doc comment in internal/store.
 	SupersedeAllocationRule(ctx context.Context, ruleID string, newVersion *domain.AllocationRule, supersededAt time.Time, idempotencyKey, requestHash string) (replay bool, err error)
-	ActivateAllocationRule(ctx context.Context, ruleVersionID string) error
+	ActivateAllocationRule(ctx context.Context, ruleVersionID, correlationID, actorID string) error
 	CreateAllocationRun(ctx context.Context, run *domain.AllocationRun) error
 	GetAllocationRunByRuleAndPeriod(ctx context.Context, ruleID, fiscalPeriod string) (*domain.AllocationRun, error)
 	GetAllocationRun(ctx context.Context, runID string) (*domain.AllocationRun, error)
-	MarkAllocationRunCalculated(ctx context.Context, runID string, sourceAmount float64, at time.Time) error
+	MarkAllocationRunCalculated(ctx context.Context, runID string, sourceAmount float64, at time.Time, correlationID, actorID string) error
 	// MarkAllocationRunPosted also enqueues ACC-09's AllocationPosted event
 	// (SPEC_DEVIATIONS A12) in the same transaction.
 	MarkAllocationRunPosted(ctx context.Context, run *domain.AllocationRun, journalID string, at time.Time, correlationID, actorID string) error
-	MarkAllocationRunFailed(ctx context.Context, runID, reason string) error
+	MarkAllocationRunFailed(ctx context.Context, runID, reason, correlationID, actorID string) error
 	CreateAllocationResultLines(ctx context.Context, runID string, lines []domain.AllocationResultLine) error
 	ListAllocationExceptions(ctx context.Context, legalEntityID string) ([]domain.AllocationRun, error)
 
@@ -166,12 +202,18 @@ type Store interface {
 	// by migration-integrity-svc.
 
 	// ACC-16 (Signed Financial Snapshot) — see domain.FinancialSnapshot's
-	// doc comment for the authority boundary these implement.
-	CreateFinancialSnapshot(ctx context.Context, snap *domain.FinancialSnapshot) error
+	// doc comment for the authority boundary these implement. Every snapshot is minted
+	// under a claimed key (ID-01, PC-03h); the store's unclaimed CreateFinancialSnapshot
+	// is not reachable from the API.
+	// Tracker ID-01: the claimed snapshot creates and their pre-computation replay lookup.
+	CreateFinancialSnapshotClaimed(ctx context.Context, snap *domain.FinancialSnapshot, fromTrialBalance bool, idempotencyKey, requestHash string) (bool, error)
+	ReplayFinancialSnapshot(ctx context.Context, fromTrialBalance bool, idempotencyKey, requestHash string) (*domain.FinancialSnapshot, error)
 	GetFinancialSnapshot(ctx context.Context, snapshotID string) (*domain.FinancialSnapshot, error)
-	SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature string, at time.Time) error
+	SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID, principalID string, at time.Time) error
 	CertifyFinancialSnapshot(ctx context.Context, snapshotID, principalID, reason string, at time.Time) error
-	SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID string, at time.Time) error
+	// SupersedeFinancialSnapshotClaimed creates the replacement and supersedes the prior in one claimed transaction
+	// (tracker PC-03h).
+	SupersedeFinancialSnapshotClaimed(ctx context.Context, priorID string, next *domain.FinancialSnapshot, principalID, idempotencyKey, requestHash string, at time.Time) (bool, error)
 	ListSnapshotSupersession(ctx context.Context, legalEntityID, purpose string) ([]domain.FinancialSnapshot, error)
 	// RecordSnapshotIntegrityFailure enqueues SnapshotIntegrityFailed to the
 	// outbox; it never changes the snapshot row itself.
@@ -187,6 +229,8 @@ type Store interface {
 	// own doc comments in internal/store.
 	ListLineageEdgesToAsOf(ctx context.Context, toType, toID string, asOf time.Time) ([]domain.LineageEdge, error)
 	CreateTracePathVerification(ctx context.Context, v *domain.TracePathVerification) error
+	// Tracker ID-01: the claimed variant VerifyTracePath uses.
+	CreateTracePathVerificationClaimed(ctx context.Context, v *domain.TracePathVerification, idempotencyKey, requestHash string) (bool, error)
 	CreateQuarantinedLineageGap(ctx context.Context, g *domain.QuarantinedLineageGap) error
 	ListQuarantinedLineageGaps(ctx context.Context, legalEntityID string) ([]domain.QuarantinedLineageGap, error)
 	ListPostedJournalRefs(ctx context.Context, legalEntityID string) ([]domain.PostedJournalRef, error)
@@ -196,6 +240,8 @@ type Store interface {
 	ListPostedJournalLineage(ctx context.Context, legalEntityID string) ([]domain.PostedJournalLineage, error)
 	GetLineageProjectionStatus(ctx context.Context, legalEntityID string) (*domain.LineageProjectionStatus, error)
 	UpsertLineageProjectionStatus(ctx context.Context, legalEntityID, status string, degradedReason *string, at *time.Time) error
+	// CompleteLineageRebuild records a rebuild's final status with its gap-detected and rebuilt events (tracker PC-03g).
+	CompleteLineageRebuild(ctx context.Context, res *domain.LineageRebuildResult, principalID string) error
 }
 
 type AuthZClient interface {
@@ -213,6 +259,8 @@ type Clients interface {
 	GetUnpostedJournalsCount(ctx context.Context, tenantID, legalEntityID, fiscalPeriod string) (int, error)
 	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (map[string]float64, error)
 	CompileTrialBalanceDecimal(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (*clients.TrialBalanceForSnapshot, error)
+	// CompileValidatedTrialBalance compiles and validates (ACC-15) the trial balance a close certifies.
+	CompileValidatedTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (map[string]float64, error)
 	ListChartOfAccounts(ctx context.Context, tenantID, principalID string) ([]clients.ChartOfAccountsEntry, error)
 	// The AP/AR counts take the period bounds: an unsettled invoice only blocks
 	// the period it belongs to. Without them a single outstanding invoice
@@ -243,6 +291,11 @@ type Clients interface {
 	// GetCloseGate is financial-control-svc's period-end close gate — see its
 	// doc comment in internal/clients. Only consulted when the gate is enforced.
 	GetCloseGate(ctx context.Context, tenantID, principalID, legalEntityID, periodID string) (*domain.CloseGateResponse, error)
+	// Tracker PC-05a: the ZS-CONTROL engine's AP and AR runs — see internal/clients/pc05a_engine.go.
+	EngineControlDefinitionID(ctx context.Context, tenantID, principalID, controlCode string) (string, error)
+	FindCurrentEngineRun(ctx context.Context, tenantID, principalID, defID, legalEntityID, periodID string) (*domain.EngineRun, error)
+	GetEngineRun(ctx context.Context, tenantID, principalID, runID string) (*domain.EngineRun, error)
+	GetEnginePopulations(ctx context.Context, tenantID, principalID, runID string) ([]domain.EnginePopulation, error)
 	// GetInventoryValueTotal is ACC-06's INVENTORY_VALUE source — see its
 	// doc comment in internal/clients.
 	GetInventoryValueTotal(ctx context.Context, tenantID, legalEntityID string) (float64, error)
@@ -389,9 +442,11 @@ type Handler struct {
 	authz    AuthZClient
 	clients  Clients
 	evidence EvidenceChecker
-	// signingKey is the HMAC secret for close evidence. See signEvidence.
-	signingKey []byte
-	log        *zap.Logger
+	// signer signs close evidence and ACC-16 snapshots (see signEvidence); nil refuses to sign. legacyKid names the key
+	// that signed evidence recorded without a key id (before migration 000026).
+	signer    EvidenceSigner
+	legacyKid string
+	log       *zap.Logger
 	// enforceCloseGate makes period close depend on financial-control-svc's
 	// close gate. Off by default; see SetCloseGateEnforced.
 	enforceCloseGate bool
@@ -416,14 +471,25 @@ type Handler struct {
 	kernelSeal         bool
 	kernelRequire      []string
 	mirror             PeriodMirror
+	// grants: ACC-14 reperform grants for BNK-05 (SetReperformGrants); nil = off.
+	grants ReperformGrantStore
 	workflowRefs       WorkflowRefReader
 	workflowRefCallers map[string]struct{}
+
+	// gateModes (tracker PC-05b, SetCloseGateModes): the close reads each gate's mode per legal entity from
+	// close_gate_modes. nil keeps the deployment-wide settings alone (behaviour before PC-05b).
+	gateModes *gateModeSettings
+
+	// treasuryGate (tracker TR-05c4, SetTreasuryTransferGate): treasury's close blockers as the TREASURY_TRANSFER gate.
+	// nil: the gate does not exist (behaviour before TR-05c4).
+	treasuryGate *treasuryGateSettings
 }
 
 // KernelClose is what the period close asks of the accounting kernel.
 type KernelClose interface {
 	GetKernelCloseEvidence(ctx context.Context, tenantID, principalID, legalEntityID, fiscalPeriod string, require []string) (*domain.KernelCloseEvidence, error)
-	ApplyKernelPeriodSeal(ctx context.Context, tenantID, principalID, legalEntityID, fiscalPeriod, action, authorityRef, reason string) (changed bool, err error)
+	// idempotencyKey names the one command: a resend of it with the same key changes nothing in the kernel (tracker ID-14).
+	ApplyKernelPeriodSeal(ctx context.Context, tenantID, principalID, legalEntityID, fiscalPeriod, action, authorityRef, reason, idempotencyKey string) (changed bool, err error)
 }
 
 // SetKernelClose wires the accounting kernel into the close. gate makes the kernel's close evidence a readiness input (open
@@ -468,7 +534,8 @@ func New(store Store, authz AuthZClient, clients Clients, signingKey []byte, log
 		store:               store,
 		authz:               authz,
 		clients:             clients,
-		signingKey:          signingKey,
+		signer:              legacyHMACSigner(signingKey),
+		legacyKid:           LegacySigningKid,
 		log:                 log,
 		bankReconCutoffDays: defaultBankReconCutoffDays,
 	}
@@ -513,9 +580,17 @@ func evidenceRefsFromHeader(raw string) []string {
 }
 
 func RegisterRoutes(r chi.Router, h *Handler) {
+	registerReperformGrantRoutes(r, h)
 	r.Route("/v1/close/reopen-requests", func(r chi.Router) {
 		r.Post("/{request_id}/approve", h.ApproveReopen)
 		r.Post("/{request_id}/reject", h.RejectReopen)
+	})
+	r.Route("/v1/close/gate-modes", func(r chi.Router) {
+		r.Get("/", h.ListCloseGateModes)
+		r.Post("/", h.RequestCloseGateMode)
+		r.Get("/effective", h.GetEffectiveCloseGateModes)
+		r.Post("/{mode_id}/approve", h.ApproveCloseGateMode)
+		r.Post("/{mode_id}/reject", h.RejectCloseGateMode)
 	})
 	r.Route("/v1/close/requirements", func(r chi.Router) {
 		r.Get("/", h.GetCloseChecklist)
@@ -537,6 +612,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/lock", h.HardClosePeriod)
 		r.Post("/{id}/reclose", h.ReclosePeriod)
 		r.Post("/{id}/reopen-requests", h.RequestReopen)
+		r.Post("/{id}/reperform-grants", h.IssueReperformGrant)
 		r.Post("/{id}/reopen", h.RetiredReopen)
 		r.Get("/{id}/history", h.GetCloseHistory)
 		r.Get("/{id}/available-actions", h.GetAvailableCloseActions)
@@ -550,6 +626,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{id}/variance", h.ExplainVariance)
 		r.Post("/{id}/certify", h.CertifyControl)
 		r.Post("/{id}/reject", h.RejectControl)
+		r.Post("/{id}/reperform", h.ReperformControl)
 	})
 	r.Route("/v1/subledger-control/exceptions", func(r chi.Router) {
 		r.Get("/", h.ListOpenExceptions)
@@ -564,6 +641,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/submit", h.SubmitAccrual)
 		r.Post("/{id}/approve", h.ApproveAccrual)
 		r.Post("/{id}/amend", h.AmendFutureSchedule)
+		r.Get("/{id}/amendments", h.ListAccrualAmendments)
+		r.Post("/{id}/amendments/{amendment_id}/approve", h.ApproveAccrualAmendment)
+		r.Post("/{id}/amendments/{amendment_id}/reject", h.RejectAccrualAmendment)
 		r.Post("/{id}/cancel", h.CancelFutureAccrual)
 		r.Post("/{id}/recognize", h.RunAccrualRecognition)
 		r.Get("/{id}/recognitions", h.ListRecognitions)
@@ -576,6 +656,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{id}/remaining-balance", h.GetPrepaymentRemainingBalance)
 		r.Post("/{id}/approve", h.ApprovePrepayment)
 		r.Post("/{id}/modify", h.ModifyPrepayment)
+		r.Get("/{id}/amendments", h.ListPrepaymentAmendments)
+		r.Post("/{id}/amendments/{amendment_id}/approve", h.ApprovePrepaymentAmendment)
+		r.Post("/{id}/amendments/{amendment_id}/reject", h.RejectPrepaymentAmendment)
 		r.Post("/{id}/recognize", h.RunPrepaymentRecognition)
 		r.Post("/{id}/terminate", h.TerminatePrepayment)
 		r.Get("/{id}/recognitions", h.ListPrepaymentRecognitions)
@@ -982,21 +1065,17 @@ func (h *Handler) GetPeriodStatus(w http.ResponseWriter, r *http.Request) {
 
 	fp, err := h.store.GetFiscalPeriodByName(r.Context(), legalEntityID, periodName)
 	if errors.Is(err, domain.ErrFiscalPeriodNotFound) {
-		// A period nobody registered is open. That is the intended default —
-		// this service does not own the calendar, and refusing to post to any
-		// period until someone had registered it would make the ledger
-		// unusable rather than safe.
+		// A period nobody registered is not open. It used to be answered OPEN, the one place in the estate that
+		// failed open on a security-relevant question: a typo'd period, an old year or the wrong entity posted
+		// freely. REF-05: posting reads authoritative state with no silent fallback; accounting-period-svc answers
+		// an unknown period 404 PERIOD_NOT_FOUND. Here it is a distinct, explicit answer (200, so callers that
+		// read it are not confused with a misrouted call): UNREGISTERED in every field. general-ledger-svc
+		// refuses it as period_not_registered, and every caller that does not know the value fails closed.
 		//
-		// It is also why the tenant scope above is mandatory. This is the ONE
-		// place in the estate that answers a security-relevant question by
-		// failing OPEN, and general-ledger-svc fails CLOSED on everything else
-		// specifically so that a locked period cannot be posted into. A missing
-		// or wrong tenant scope makes any period look unregistered, so without
-		// that check the whole period lock could be stepped around by omitting
-		// a header — the caller would be told OPEN and the ledger would believe
-		// it.
+		// The tenant scope above stays mandatory: a missing or wrong scope makes any period look unregistered.
 		writeJSON(w, http.StatusOK, domain.PeriodStatusView{
-			PeriodName: periodName, CloseStatus: "OPEN", PeriodState: domain.PeriodOpen, PostingPolicy: domain.PostingOpen,
+			PeriodName: periodName, CloseStatus: domain.PeriodUnregistered, PeriodState: domain.PeriodUnregistered,
+			PostingPolicy: domain.PostingUnregistered,
 		})
 		return
 	}
@@ -1046,6 +1125,88 @@ func (h *Handler) ReclosePeriod(w http.ResponseWriter, r *http.Request) {
 	h.closeWithEvidence(w, r, recloseMode)
 }
 
+// certifierIndependent enforces ACC-14 §17 "close certifier independent from
+// preparers" (SPEC_DEVIATIONS A6, tracker PC-02). The preparers are:
+//   - for a hard close, who soft-closed and who entered close review
+//     (REF-05 refuses a HARD_CLOSE by the soft-close requester too);
+//   - for a reclose, who approved the current reopen and who requested it:
+//     the requester asked for the corrections the reclose certifies.
+//
+// A preparer that is not on record is refused (409), not skipped: without it
+// independence cannot be shown. It writes the refusal and reports false.
+func (h *Handler) certifierIndependent(w http.ResponseWriter, r *http.Request, fiscalPeriodID, principalID string, mode closeMode) bool {
+	preparers := make([]string, 0, 2)
+	states := []string{mode.from}
+	if !mode.reperform {
+		states = append(states, domain.PeriodSoftClose)
+	}
+	for _, state := range states {
+		p, err := h.store.GetLatestTransitionPrincipal(r.Context(), fiscalPeriodID, state)
+		if err != nil {
+			h.writeStoreErr(w, err, "period_not_found")
+			return false
+		}
+		preparers = append(preparers, p)
+	}
+	if mode.reperform {
+		requester, err := h.store.GetCurrentReopenRequester(r.Context(), fiscalPeriodID)
+		if err != nil {
+			h.writeStoreErr(w, err, "period_not_found")
+			return false
+		}
+		preparers = append(preparers, requester)
+	}
+	for _, p := range preparers {
+		if strings.TrimSpace(p) == "" {
+			writeError(w, http.StatusConflict, "preparer_not_recorded", string(domain.ErrPreparerNotRecorded))
+			return false
+		}
+	}
+	for _, p := range preparers {
+		if p == principalID {
+			writeError(w, http.StatusForbidden, "certifier_not_independent", string(domain.ErrCertifierNotIndependent))
+			return false
+		}
+	}
+	return true
+}
+
+// certifierApprovedNoWaiver applies CTO directive ZS-FIN-CTO-002 C1(a) (tracker PC-02b): the close certifier differs
+// from "anybody approving relied-upon exclusion or checklist removal". The waivers are the ones this close's reliance
+// rests on: each bank account it does not require a reconciliation for because the checklist excludes it, and each
+// subledger control it does not require because someone removed it and it was not required again. Fails closed: a
+// waiver whose approver is not on record is 409 preparer_not_recorded. Runs before the kernel seal, like
+// certifierIndependent.
+func certifierApprovedNoWaiver(w http.ResponseWriter, reliance *domain.CloseReliance, principalID string) bool {
+	type waiver struct{ requirementID, approver string }
+	var waivers []waiver
+	for _, x := range reliance.ExcludedBankAccounts {
+		waivers = append(waivers, waiver{x.RequirementID, x.ApprovedByPrincipalID})
+	}
+	for _, x := range reliance.RemovedSubledgerControls {
+		waivers = append(waivers, waiver{x.RequirementID, x.RemovedByPrincipalID})
+	}
+	for _, x := range waivers {
+		if strings.TrimSpace(x.approver) == "" {
+			writeError(w, http.StatusConflict, "preparer_not_recorded",
+				fmt.Sprintf("%s: the approver of waiver %s is not on record", domain.ErrPreparerNotRecorded, x.requirementID))
+			return false
+		}
+	}
+	var own []string
+	for _, x := range waivers {
+		if x.approver == principalID {
+			own = append(own, x.requirementID)
+		}
+	}
+	if len(own) > 0 {
+		writeError(w, http.StatusForbidden, "certifier_approved_waiver",
+			fmt.Sprintf("%s (checklist requirements %s)", domain.ErrCertifierApprovedWaiver, strings.Join(own, ", ")))
+		return false
+	}
+	return true
+}
+
 func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode closeMode) {
 	id := chi.URLParam(r, "id")
 	correlationID := r.Header.Get("X-Correlation-ID")
@@ -1093,16 +1254,7 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 		return
 	}
 
-	// A6: the certifier must be independent from the preparer — the
-	// principal who most recently brought the period into mode.from
-	// (CLOSE_REVIEW for a hard close, AUTHORIZED_REOPEN for a reclose).
-	preparerID, err := h.store.GetLatestTransitionPrincipal(r.Context(), fp.FiscalPeriodID, mode.from)
-	if err != nil {
-		h.writeStoreErr(w, err, "period_not_found")
-		return
-	}
-	if preparerID == principalID {
-		writeError(w, http.StatusForbidden, "certifier_not_independent", string(domain.ErrCertifierNotIndependent))
+	if !h.certifierIndependent(w, r, fp.FiscalPeriodID, principalID, mode) {
 		return
 	}
 
@@ -1115,6 +1267,9 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	blockingIssues, reliance, err := h.checkReadiness(r.Context(), tenantID, principalID, fp, notBefore)
 	if err != nil {
 		h.writeReadinessErr(w, err)
+		return
+	}
+	if !certifierApprovedNoWaiver(w, reliance, principalID) {
 		return
 	}
 
@@ -1130,13 +1285,22 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	// Seal the period in the accounting kernel before anything is compiled from it: from here no posting can reach the period, so the
 	// trial balance taken next is of a ledger that can no longer move under it. A seal that cannot be taken stops the close (fail
 	// closed). If a later step fails, the seal this request took is lifted again, under an authority that says why.
-	sealedHere, closed := false, false
+	//
+	// The seal and its lifting are keyed by this attempt, not by the correlation ID: a caller that retries a failed close under the
+	// same correlation must seal again, and a key bound to the correlation would only replay the earlier attempt's outcome (a RESEAL
+	// replayed after that attempt's own seal was lifted answers REOPENED, and the retry could never close).
+	//
+	// The seal also stays once the period authority (REF-05) has accepted the close, even if a later local step fails: the
+	// authority then says the period is closed, and lifting the seal would leave GL open to postings for a period its
+	// authority has closed (tracker PC-01). A retry of the same command completes the close locally.
+	sealedHere, closed, authorityClosed := false, false, false
+	attempt := uuid.NewString()
 	if h.kernel != nil && h.kernelSeal {
 		action := "SEAL"
 		if mode.reperform {
 			action = "RESEAL"
 		}
-		changed, err := h.kernel.ApplyKernelPeriodSeal(r.Context(), tenantID, principalID, fp.LegalEntityID, fp.PeriodName, action, "", "")
+		changed, err := h.kernel.ApplyKernelPeriodSeal(r.Context(), tenantID, principalID, fp.LegalEntityID, fp.PeriodName, action, "", "", "period-close:"+attempt+":"+action)
 		if err != nil {
 			h.log.Error("failed to seal the period in the accounting kernel", zap.String("period_id", id), zap.Error(err))
 			writeError(w, http.StatusServiceUnavailable, "close_failed", "cannot seal the period in the accounting kernel: "+err.Error())
@@ -1145,10 +1309,15 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 		sealedHere = changed
 	}
 	defer func() {
+		if sealedHere && !closed && authorityClosed {
+			h.log.Error("the period authority closed the period but the local close did not complete: the kernel seal stays, retry the close to finish it",
+				zap.String("period_id", id))
+			return
+		}
 		if sealedHere && !closed {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if _, err := h.kernel.ApplyKernelPeriodSeal(ctx, tenantID, principalID, fp.LegalEntityID, fp.PeriodName, "REOPEN", "close-aborted:"+correlationID, "the close did not complete"); err != nil {
+			if _, err := h.kernel.ApplyKernelPeriodSeal(ctx, tenantID, principalID, fp.LegalEntityID, fp.PeriodName, "REOPEN", "close-aborted:"+correlationID, "the close did not complete", "close-aborted:"+attempt); err != nil {
 				h.log.Error("the close failed and the kernel seal it took could not be lifted: the period is sealed in the kernel but not closed here",
 					zap.String("period_id", id), zap.Error(err))
 			}
@@ -1156,7 +1325,16 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	}()
 
 	// Step 2: Compile Trial Balance & Generate Evidence (FAIL CLOSED on error)
-	balances, err := h.clients.CompileTrialBalance(r.Context(), tenantID, fp.LegalEntityID, fp.PeriodName, principalID)
+	// The trial balance a close certifies is validated against the ledger first (ACC-15 negative path 4).
+	balances, err := h.clients.CompileValidatedTrialBalance(r.Context(), tenantID, fp.LegalEntityID, fp.PeriodName, principalID)
+	if errors.Is(err, domain.ErrGLAccessDenied) {
+		writeError(w, http.StatusForbidden, "ledger_access_denied", "cannot compile trial balance: "+err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrTrialBalanceMismatch) {
+		writeError(w, http.StatusUnprocessableEntity, "trial_balance_mismatch", err.Error())
+		return
+	}
 	if err != nil {
 		h.log.Error("failed to compile trial balance", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "close_failed", "cannot compile trial balance: "+err.Error())
@@ -1189,9 +1367,26 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 
 	hashBytes := sha256.Sum256(buf.Bytes())
 	trialBalanceHash := hex.EncodeToString(hashBytes[:])
-	signature := h.signEvidence(hashBytes[:])
+	signature, signingKid, err := h.signEvidence(r.Context(), hashBytes[:])
+	if err != nil {
+		h.log.Error("the close evidence could not be signed; the period is not closed", zap.String("period_id", id), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "the close evidence could not be signed: "+err.Error())
+		return
+	}
 
 	now := time.Now().UTC()
+
+	// REF-05 phase 3: the period authority decides first. A refusal returns before anything is written
+	// here, and the deferred block lifts any kernel seal this request took. A local failure after REF-05
+	// accepted is repaired by retrying the same command: REF-05 then reports the step already in place.
+	if h.periodAuthority() {
+		if err := h.authorityLock(r.Context(), tenantID, correlationID, principalID, fp, docID, blockingIssues); err != nil {
+			h.log.Warn("period authority did not accept the close", zap.String("period_id", id), zap.Error(err))
+			writeAuthorityErr(w, err)
+			return
+		}
+		authorityClosed = true
+	}
 
 	// Update DB record lock state. The transition re-checks the state under a
 	// row lock, so a concurrent transition between the check above and here
@@ -1247,6 +1442,7 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 		FiscalPeriodID:   id,
 		TrialBalanceHash: trialBalanceHash,
 		Signature:        signature,
+		SigningKeyID:     signingKid,
 		GeneratedAt:      now,
 	}
 	// What the close relied on, pinned to it and signed (ZS-CONTROL-001 §22).
@@ -1260,7 +1456,15 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	manifestHash := sha256.Sum256(manifest)
 	evidence.RelianceManifest = string(manifest)
 	evidence.RelianceHash = hex.EncodeToString(manifestHash[:])
-	evidence.RelianceSignature = h.signEvidence(manifestHash[:])
+	relianceSig, relianceKid, err := h.signEvidence(r.Context(), manifestHash[:])
+	if err != nil || relianceKid != signingKid {
+		h.log.Error("period locked but the reliance manifest could not be signed", zap.String("period_id", id), zap.Error(err),
+			zap.String("evidence_kid", signingKid), zap.String("reliance_kid", relianceKid))
+		writeError(w, http.StatusInternalServerError, "evidence_not_recorded",
+			string(domain.ErrEvidenceNotRecorded)+" — the period IS locked, but what it relied on could not be signed. Do not treat this close as evidenced.")
+		return
+	}
+	evidence.RelianceSignature = relianceSig
 	if err := h.store.CreateCloseEvidence(r.Context(), evidence, correlationID, principalID, fp.PeriodName, fp.LegalEntityID); err != nil {
 		h.log.Error("period locked but close evidence could not be recorded",
 			zap.String("period_id", id), zap.Error(err))
@@ -1341,8 +1545,12 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 	// checks, not GL balance comparisons (see writeup below) — neither
 	// ever resolves a control account or compiles a trial balance, so no
 	// mapping key applies to either.
+	engineCode, fromEngine, ok := engineProjectionRequested(w, req)
+	if !ok {
+		return
+	}
 	isCompletenessType := req.Subledger == "DEPRECIATION_COMPLETENESS" || req.Subledger == "INVENTORY_QUANTITY" || req.Subledger == "STOCK_COUNT"
-	if !isCompletenessType && req.ControlAccountMappingKey == "" {
+	if !isCompletenessType && !fromEngine && req.ControlAccountMappingKey == "" {
 		writeError(w, http.StatusBadRequest, "missing_fields", "control_account_mapping_key is required")
 		return
 	}
@@ -1361,6 +1569,50 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tracker ID-01 (A11): a retry with the same Idempotency-Key and request returns the run the first attempt recorded, before
+	// anything is recomputed, so it neither appends a second run nor depends on the ledger/subledger services answering again.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(req)
+	if prior, err := h.store.ReplayControlRun(r.Context(), idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			h.log.Error("RunSubledgerControl: claim lookup failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
+		return
+	}
+	// Tracker PC-05a (ZS-FIN-CTO-002 D1/D2): AP and AR mirror the engine's run; ACC-06 measures nothing itself.
+	if fromEngine {
+		h.recordEngineProjection(w, r, idemKey, idemFP, correlationID, principalID, tenantID, engineCode, req)
+		return
+	}
+
+	// Tracker PC-04 (A1): a control whose latest run broke is not run again on its own; the break must be resolved and the
+	// control reperformed (POST /{id}/reperform). Checked before measuring so a refused start neither calls the subledger and
+	// ledger services nor compiles a trial balance; the store checks again under the control's lock.
+	if err := h.store.ControlStartBlocker(r.Context(), req.LegalEntityID, req.FiscalPeriod, req.Subledger, assetBook(req)); err != nil {
+		if !h.writeControlGovernanceErr(w, err) {
+			h.log.Error("RunSubledgerControl: start check failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	}
+	controlAccountCode, subledgerTotal, glBalance, ok := h.measureControl(w, r, tenantID, principalID, req, "")
+	if !ok {
+		return
+	}
+	h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "", controlAccountCode, subledgerTotal, glBalance)
+}
+
+// measureControl takes one measurement of req's control: the subledger side, the ledger side and the control account
+// compared. On failure it has written the response and ok is false. frozenCode, when set, is the control account to compare
+// instead of resolving req's mapping key (a reperformance).
+func (h *Handler) measureControl(w http.ResponseWriter, r *http.Request, tenantID, principalID string, req domain.RunSubledgerControlRequest, frozenCode string) (controlAccountCode string, subledgerTotal, glBalance float64, ok bool) {
 	// DEPRECIATION_COMPLETENESS repurposes this run's own generic
 	// "actual total vs expected total, MATCHED/EXCEPTION" shape for a
 	// coverage check rather than a GL balance tie-out — the AST/INV/PRJ
@@ -1376,10 +1628,9 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		covered, eligible, err := h.clients.GetAssetDepreciationCompleteness(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "asset-management-svc")
-			return
+			return "", 0, 0, false
 		}
-		h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, "N/A (completeness check — no GL account)", float64(covered), float64(eligible))
-		return
+		return "N/A (completeness check — no GL account)", float64(covered), float64(eligible), true
 	}
 
 	// INVENTORY_QUANTITY is the AST/INV/PRJ domain spec's own §9
@@ -1397,10 +1648,9 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		negativeCount, err := h.clients.GetInventoryNegativeOnHandCount(r.Context(), tenantID, req.LegalEntityID)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "inventory-management-svc")
-			return
+			return "", 0, 0, false
 		}
-		h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(negativeCount), 0)
-		return
+		return "N/A (integrity check — no GL account)", float64(negativeCount), 0, true
 	}
 
 	// STOCK_COUNT is the AST/INV/PRJ domain spec's own §9 "Stock count"
@@ -1411,72 +1661,76 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		unapprovedCount, err := h.clients.GetInventoryUnapprovedVarianceCount(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "inventory-management-svc")
-			return
+			return "", 0, 0, false
 		}
-		h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(unapprovedCount), 0)
-		return
+		return "N/A (integrity check — no GL account)", float64(unapprovedCount), 0, true
 	}
 
-	controlAccountCode, err := h.clients.GetControlAccountCode(r.Context(), tenantID, req.ControlAccountMappingKey)
-	if err != nil {
-		h.writeSubledgerControlErr(w, err, "general-ledger-svc")
-		return
+	// A reperformance measures the control account its prior run measured (frozenCode), so a mapping changed since then
+	// cannot make the reperformance compare a different account and call that the same control.
+	controlAccountCode, err := frozenCode, error(nil)
+	if controlAccountCode == "" {
+		controlAccountCode, err = h.clients.GetControlAccountCode(r.Context(), tenantID, req.ControlAccountMappingKey)
+		if err != nil {
+			h.writeSubledgerControlErr(w, err, "general-ledger-svc")
+			return "", 0, 0, false
+		}
 	}
 
-	var subledgerTotal float64
 	switch req.Subledger {
 	case "AP":
 		subledgerTotal, err = h.clients.GetAPSubledgerTotal(r.Context(), tenantID, req.LegalEntityID)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "accounts-payable-svc")
-			return
+			return "", 0, 0, false
 		}
 	case "AR":
 		subledgerTotal, err = h.clients.GetARSubledgerTotal(r.Context(), tenantID, req.LegalEntityID)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "accounts-receivable-svc")
-			return
+			return "", 0, 0, false
 		}
 	case "ASSETS":
 		subledgerTotal, err = h.clients.GetAssetNetBookValueTotal(r.Context(), tenantID, req.LegalEntityID, req.BookID)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "asset-management-svc")
-			return
+			return "", 0, 0, false
 		}
 	case "INVENTORY_VALUE":
 		subledgerTotal, err = h.clients.GetInventoryValueTotal(r.Context(), tenantID, req.LegalEntityID)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "inventory-management-svc")
-			return
+			return "", 0, 0, false
 		}
 	case "PROJECT_REVENUE":
 		subledgerTotal, err = h.clients.GetProjectPostedRevenueTotal(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "project-accounting-svc")
-			return
+			return "", 0, 0, false
 		}
 	}
 
 	balances, err := h.clients.CompileTrialBalance(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, principalID)
 	if err != nil {
 		h.writeSubledgerControlErr(w, err, "general-ledger-svc")
-		return
+		return "", 0, 0, false
 	}
 	glBalance, found := balances[controlAccountCode]
 	if !found {
 		writeError(w, http.StatusUnprocessableEntity, "control_account_balance_not_found", string(domain.ErrControlAccountBalanceNotFound))
-		return
+		return "", 0, 0, false
 	}
 
-	h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, controlAccountCode, subledgerTotal, glBalance)
+	return controlAccountCode, subledgerTotal, glBalance, true
 }
 
 // recordAndRespondControlRun is the shared tail every subledger type
 // reaches: diff, threshold, persist (append-only evidence), publish an
 // exception if one occurred, respond. Factored out once
 // DEPRECIATION_COMPLETENESS needed to reach this same tail without the
-// GL-comparison steps above it.
-func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Request, correlationID, principalID, tenantID string, req domain.RunSubledgerControlRequest, controlAccountCode string, subledgerTotal, glBalance float64) {
+// GL-comparison steps above it. priorID, when set, records the run as
+// that run's reperformance (tracker PC-04).
+func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Request, idemKey, idemFP, correlationID, principalID, tenantID string, req domain.RunSubledgerControlRequest, priorID, controlAccountCode string, subledgerTotal, glBalance float64) {
 	difference := subledgerTotal - glBalance
 	status := "MATCHED"
 	if difference > matchToleranceAmount || difference < -matchToleranceAmount {
@@ -1497,15 +1751,102 @@ func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Requ
 		Status:                 status,
 		RunAt:                  time.Now().UTC(),
 		RunByPrincipalID:       principalID,
+		// Tracker PC-05 D3: every measurement above reads live totals or counts, never an asserted cut-off population.
+		PopulationAssertion: domain.PopulationNotAsserted,
 	}
 
-	if err := h.store.CreateControlRun(r.Context(), run, correlationID, principalID); err != nil {
+	var replay bool
+	var err error
+	if priorID == "" {
+		replay, err = h.store.CreateControlRunClaimed(r.Context(), run, correlationID, principalID, idemKey, idemFP)
+	} else {
+		replay, err = h.store.ReperformControlRunClaimed(r.Context(), priorID, run, correlationID, principalID, idemKey, idemFP)
+	}
+	if err != nil {
+		if writeClaimErr(w, err) || h.writeControlGovernanceErr(w, err) {
+			return
+		}
 		h.log.Error("failed to record subledger control run", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, run)
+	writeCreateResult(w, replay, run)
+}
+
+// ── POST /v1/subledger-control/runs/{id}/reperform ───────────────────────────────
+
+// ReperformControl is ACC-06's ReperformControl command (tracker PC-04, SPEC_DEVIATIONS A1/B40): it measures run {id}'s control
+// again and records the result as {id}'s reperformance, the only way past a break once it is resolved. {id} must be its control's
+// latest run, not certified, not already reperformed, and its exception, if it broke, RESOLVED. The new run measures the same
+// control account {id} measured. Idempotency-Key is required: a retry returns the first reperformance (200) instead of a second.
+func (h *Handler) ReperformControl(w http.ResponseWriter, r *http.Request) {
+	correlationID := r.Header.Get("X-Correlation-ID")
+	if correlationID == "" {
+		correlationID = uuid.NewString()
+	}
+	priorID := chi.URLParam(r, "id")
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	prior, err := h.store.GetControlRun(r.Context(), priorID)
+	if err != nil {
+		if !h.writeControlGovernanceErr(w, err) {
+			h.log.Error("ReperformControl: store unavailable", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, prior.LegalEntityID, actionSubledgerControlRun); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	// Tracker PC-05a: the engine reperforms its own runs (the store refuses it too).
+	if prior.Engine != nil {
+		h.writeControlGovernanceErr(w, domain.ErrControlEngineOwnsLifecycle)
+		return
+	}
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(struct {
+		Command      string `json:"command"`
+		ControlRunID string `json:"control_run_id"`
+	}{"ReperformControl", priorID})
+	if first, err := h.store.ReplayControlReperformance(r.Context(), idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			h.log.Error("ReperformControl: claim lookup failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if first != nil {
+		writeCreateResult(w, true, first)
+		return
+	}
+	if err := h.store.ControlReperformBlocker(r.Context(), priorID); err != nil {
+		if !h.writeControlGovernanceErr(w, err) {
+			h.log.Error("ReperformControl: reperform check failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	}
+	req := domain.RunSubledgerControlRequest{
+		LegalEntityID: prior.LegalEntityID,
+		FiscalPeriod:  prior.FiscalPeriod,
+		Subledger:     prior.Subledger,
+		BookID:        prior.BookID,
+	}
+	controlAccountCode, subledgerTotal, glBalance, ok := h.measureControl(w, r, tenantID, principalID, req, prior.ControlAccountCode)
+	if !ok {
+		return
+	}
+	h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, priorID, controlAccountCode, subledgerTotal, glBalance)
 }
 
 // ── GET /v1/subledger-control/runs ────────────────────────────────────────────────
@@ -1560,6 +1901,18 @@ func (h *Handler) writeControlGovernanceErr(w http.ResponseWriter, err error) bo
 		writeError(w, http.StatusForbidden, "control_self_certification", err.Error())
 	case errors.Is(err, domain.ErrControlAlreadyCertified):
 		writeError(w, http.StatusConflict, "control_already_certified", err.Error())
+	case errors.Is(err, domain.ErrControlExceptionNotCertifiable):
+		writeError(w, http.StatusConflict, "exception_requires_reperformance", err.Error())
+	case errors.Is(err, domain.ErrControlRequiresReperformance):
+		writeError(w, http.StatusConflict, "control_requires_reperformance", err.Error())
+	case errors.Is(err, domain.ErrControlAlreadyReperformed):
+		writeError(w, http.StatusConflict, "control_already_reperformed", err.Error())
+	case errors.Is(err, domain.ErrControlRunNotLatest):
+		writeError(w, http.StatusConflict, "control_run_not_latest", err.Error())
+	case errors.Is(err, domain.ErrControlPopulationNotAsserted):
+		writeError(w, http.StatusConflict, "population_not_asserted", err.Error())
+	case errors.Is(err, domain.ErrControlEngineOwnsLifecycle):
+		writeError(w, http.StatusConflict, "engine_owns_control_lifecycle", err.Error())
 	default:
 		return false
 	}
@@ -1726,6 +2079,18 @@ func (h *Handler) GetCloseBlockingControls(w http.ResponseWriter, r *http.Reques
 	out := []domain.CloseBlockingControl{}
 	for _, finding := range controlFindings(required, runs, fiscalPeriod, notBefore) {
 		if finding.Kind == controlFindingMatched {
+			// Tracker PC-05a: a control mirroring an engine run blocks unless the engine confirms it now.
+			if finding.Run.Engine == nil {
+				continue
+			}
+			issue, _ := h.engineRelianceIssue(r.Context(), svcmiddleware.TenantFromContext(r.Context()), principalID, *finding.Run)
+			if issue == "" {
+				continue
+			}
+			finding.Issue = issue
+			out = append(out, domain.CloseBlockingControl{LegalEntityID: legalEntityID, Subledger: finding.Key.Subledger, BookID: finding.Key.BookID,
+				Baseline: baseline[finding.Key.Subledger] && requirementByKey[finding.Key].RequirementID == "", RequirementID: requirementByKey[finding.Key].RequirementID,
+				Issue: issue, LatestRun: finding.Run, BlockingReason: domain.CloseBlockingReasonEngineNotReliable})
 			continue
 		}
 		item := domain.CloseBlockingControl{
@@ -1745,6 +2110,8 @@ func (h *Handler) GetCloseBlockingControls(w http.ResponseWriter, r *http.Reques
 			item.BlockingReason = domain.CloseBlockingReasonNoRun
 		case controlFindingStale:
 			item.BlockingReason = domain.CloseBlockingReasonNotReperformed
+		case controlFindingNotAsserted:
+			item.BlockingReason = domain.CloseBlockingReasonPopulationNotAsserted
 		case controlFindingException:
 			exc, err := h.store.GetControlExceptionByRun(r.Context(), finding.Run.ControlRunID)
 			if err != nil && !errors.Is(err, domain.ErrControlExceptionNotFound) {
@@ -1923,6 +2290,11 @@ func (h *Handler) certifyOrReject(w http.ResponseWriter, r *http.Request, contro
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, actionSubledgerControlCertify); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	// Tracker PC-05a: an engine-mirrored run is certified or rejected in the engine (the store refuses it too).
+	if run.Engine != nil {
+		h.writeControlGovernanceErr(w, domain.ErrControlEngineOwnsLifecycle)
 		return
 	}
 	updated, err := h.store.CertifyControlRun(r.Context(), controlRunID, certificationStatus, note, principalID, principalID, r.Header.Get("X-Correlation-ID"))
@@ -2164,7 +2536,7 @@ func (h *Handler) CreateAccrual(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:            time.Now().UTC(),
 		CreatedByPrincipalID: principalID,
 	}
-	replay, err := h.store.CreateAccrualSchedule(r.Context(), sch, idempotencyKey, requestFingerprint(req))
+	replay, err := h.store.CreateAccrualSchedule(correlated(r, ""), sch, idempotencyKey, requestFingerprint(req))
 	if err != nil {
 		if writeClaimErr(w, err) {
 			return
@@ -2291,67 +2663,7 @@ func (h *Handler) ApproveAccrual(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	requestHash := requestFingerprint(struct{ ScheduleID string }{id})
-	if _, err := h.store.ApproveAccrualSchedule(r.Context(), sch, principalID, idempotencyKey, requestHash, now); err != nil {
-		h.writeAccrualStoreErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, sch)
-}
-
-// AmendFutureSchedule changes an APPROVED/ACTIVE schedule's total_amount
-// and period_count going FORWARD only — periods already recognized are
-// permanent evidence (migration 000005) and are never invalidated by a
-// later amendment, the spec's own negative-path requirement ("Accrual
-// changed after some periods recognized" must not produce an unauthorized
-// or duplicate accounting consequence).
-func (h *Handler) AmendFutureSchedule(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	idempotencyKey, ok := requireIdempotencyKey(w, r)
-	if !ok {
-		return
-	}
-	var req domain.AmendFutureScheduleRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if req.TotalAmount <= 0 || req.PeriodCount < 1 {
-		writeError(w, http.StatusBadRequest, "invalid_amount", string(domain.ErrInvalidAccrualAmount))
-		return
-	}
-
-	principalID, ok := h.requirePrincipal(w, r)
-	if !ok {
-		return
-	}
-	if _, ok := h.requireTenant(w, r); !ok {
-		return
-	}
-	sch, err := h.store.GetAccrualSchedule(r.Context(), id)
-	if err != nil {
-		h.writeAccrualStoreErr(w, err)
-		return
-	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, sch.LegalEntityID, actionAccrualAmend); err != nil {
-		h.writeAuthzErr(w, err)
-		return
-	}
-
-	recognized, err := h.store.ListRecognitionInstances(r.Context(), id)
-	if err != nil {
-		h.log.Error("AmendFutureSchedule: failed to count recognized periods", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
-		return
-	}
-	if req.PeriodCount < len(recognized) {
-		writeError(w, http.StatusUnprocessableEntity, "would_drop_recognized_periods", string(domain.ErrAmendWouldDropRecognizedPeriods))
-		return
-	}
-
-	requestHash := requestFingerprint(struct {
-		ScheduleID string
-		Req        domain.AmendFutureScheduleRequest
-	}{id, req})
-	if _, err := h.store.AmendAccrualSchedule(r.Context(), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
+	if _, err := h.store.ApproveAccrualSchedule(correlated(r, ""), sch, principalID, idempotencyKey, requestHash, now); err != nil {
 		h.writeAccrualStoreErr(w, err)
 		return
 	}
@@ -2387,7 +2699,7 @@ func (h *Handler) CancelFutureAccrual(w http.ResponseWriter, r *http.Request) {
 	// claim lookup ever runs.
 	now := time.Now().UTC()
 	requestHash := requestFingerprint(struct{ ScheduleID string }{id})
-	if _, err := h.store.CancelAccrualSchedule(r.Context(), sch, principalID, idempotencyKey, requestHash, now); err != nil {
+	if _, err := h.store.CancelAccrualSchedule(withIfMatch(r), sch, principalID, idempotencyKey, requestHash, now); err != nil {
 		h.writeAccrualStoreErr(w, err)
 		return
 	}
@@ -2440,6 +2752,11 @@ func (h *Handler) RunAccrualRecognition(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusUnprocessableEntity, "period_out_of_range", string(domain.ErrRecognitionPeriodOutOfRange))
 		return
 	}
+	// Not while an amendment awaits a decision, nor after a period was recognized under replaced terms (tracker PC-06).
+	if err := h.store.ScheduleRecognitionBlocker(r.Context(), domain.ScheduleKindAccrual, id, req.FiscalPeriod); err != nil {
+		h.writeScheduleAmendmentErr(w, err, h.writeAccrualStoreErr)
+		return
+	}
 
 	// A period nobody registered with financial-close-svc is treated as
 	// OPEN — same doctrine as GetPeriodStatus, since this service does not
@@ -2464,7 +2781,12 @@ func (h *Handler) RunAccrualRecognition(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	amount := recognitionAmountFor(sch, index)
+	amount, completeAt, err := h.recognitionAmount(r.Context(), domain.ScheduleKindAccrual, id, sch.ScheduleVersion, sch.PeriodCount,
+		req.FiscalPeriod, func() float64 { return recognitionAmountFor(sch, index) }, h.recordedAccrualAmount(r.Context(), id, req.FiscalPeriod))
+	if err != nil {
+		h.writeRecognitionAmountErr(w, err, string(domain.ErrRecognitionPeriodOutOfRange))
+		return
+	}
 	correlationID := sch.ScheduleID + ":" + req.FiscalPeriod
 	description := sch.Description + " — recognition " + req.FiscalPeriod
 
@@ -2484,8 +2806,9 @@ func (h *Handler) RunAccrualRecognition(w http.ResponseWriter, r *http.Request) 
 		JournalID:               journalID,
 		RecognizedAt:            time.Now().UTC(),
 		RecognizedByPrincipalID: principalID,
+		ScheduleVersion:         sch.ScheduleVersion,
 	}
-	created, err := h.store.CreateRecognitionInstance(r.Context(), inst)
+	created, err := h.store.CreateRecognitionInstance(correlated(r, correlationID), inst)
 	if err != nil {
 		h.log.Error("accrual recognized on the ledger but the evidence row could not be recorded",
 			zap.String("schedule_id", id), zap.String("journal_id", journalID), zap.Error(err))
@@ -2499,7 +2822,7 @@ func (h *Handler) RunAccrualRecognition(w http.ResponseWriter, r *http.Request) 
 	if err := h.store.ActivateAccrualSchedule(r.Context(), id); err != nil {
 		h.log.Error("failed to activate accrual schedule after first recognition", zap.String("schedule_id", id), zap.Error(err))
 	}
-	if all, err := h.store.ListRecognitionInstances(r.Context(), id); err == nil && len(all) >= sch.PeriodCount {
+	if all, err := h.store.ListRecognitionInstances(r.Context(), id); err == nil && len(all) >= completeAt {
 		if err := h.store.CompleteAccrualSchedule(r.Context(), id); err != nil {
 			h.log.Error("failed to mark accrual schedule COMPLETED", zap.String("schedule_id", id), zap.Error(err))
 		}
@@ -2646,7 +2969,7 @@ func (h *Handler) ReverseAccrualRecognition(w http.ResponseWriter, r *http.Reque
 		ReversedAt:            time.Now().UTC(),
 		ReversedByPrincipalID: principalID,
 	}
-	created, err := h.store.CreateRecognitionReversal(r.Context(), rev)
+	created, err := h.store.CreateRecognitionReversal(correlated(r, reverseCorrelationID), rev)
 	if err != nil {
 		h.log.Error("accrual recognition reversed on the ledger but the evidence row could not be recorded",
 			zap.String("schedule_id", id), zap.String("reversing_journal_id", reversingJournalID), zap.Error(err))
@@ -2670,6 +2993,10 @@ func (h *Handler) ReverseAccrualRecognition(w http.ResponseWriter, r *http.Reque
 // a store outage), everything else is 503.
 func (h *Handler) writeAccrualStoreErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", string(domain.ErrStaleVersion))
+	case errors.Is(err, domain.ErrExpectedVersionRequired):
+		writeError(w, http.StatusPreconditionRequired, "expected_version_required", string(domain.ErrExpectedVersionRequired))
 	case errors.Is(err, domain.ErrAccrualNotFound):
 		writeError(w, http.StatusNotFound, "accrual_not_found", "")
 	case errors.Is(err, domain.ErrInvalidAccrualTransition):
@@ -2752,7 +3079,7 @@ func (h *Handler) CreatePrepayment(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:            time.Now().UTC(),
 		CreatedByPrincipalID: principalID,
 	}
-	replay, err := h.store.CreatePrepaymentSchedule(r.Context(), sch, idempotencyKey, requestFingerprint(req))
+	replay, err := h.store.CreatePrepaymentSchedule(correlated(r, ""), sch, idempotencyKey, requestFingerprint(req))
 	if err != nil {
 		if writeClaimErr(w, err) {
 			return
@@ -2852,65 +3179,6 @@ func (h *Handler) ApprovePrepayment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sch)
 }
 
-// ModifyPrepayment implements ACC-08's ModifyFutureSchedule command — the
-// spec's own negative path, "Backdate schedule change over recognized
-// periods," is blocked the same way as ACC-07's AmendFutureSchedule: a
-// period_count that would drop below the number already recognized is
-// refused, since recognized history is permanent evidence.
-func (h *Handler) ModifyPrepayment(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	idempotencyKey, ok := requireIdempotencyKey(w, r)
-	if !ok {
-		return
-	}
-	var req domain.ModifyFutureScheduleRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if req.TotalAmount <= 0 || req.PeriodCount < 1 {
-		writeError(w, http.StatusBadRequest, "invalid_amount", string(domain.ErrInvalidPrepaymentAmount))
-		return
-	}
-
-	principalID, ok := h.requirePrincipal(w, r)
-	if !ok {
-		return
-	}
-	if _, ok := h.requireTenant(w, r); !ok {
-		return
-	}
-	sch, err := h.store.GetPrepaymentSchedule(r.Context(), id)
-	if err != nil {
-		h.writePrepaymentStoreErr(w, err)
-		return
-	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, sch.LegalEntityID, actionPrepaymentModify); err != nil {
-		h.writeAuthzErr(w, err)
-		return
-	}
-
-	recognized, err := h.store.ListPrepaymentRecognitions(r.Context(), id)
-	if err != nil {
-		h.log.Error("ModifyPrepayment: failed to count recognized periods", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
-		return
-	}
-	if req.PeriodCount < len(recognized) {
-		writeError(w, http.StatusUnprocessableEntity, "would_drop_recognized_periods", string(domain.ErrModifyWouldDropRecognizedPeriods))
-		return
-	}
-
-	requestHash := requestFingerprint(struct {
-		ScheduleID string
-		Req        domain.ModifyFutureScheduleRequest
-	}{id, req})
-	if _, err := h.store.ModifyFuturePrepaymentSchedule(r.Context(), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
-		h.writePrepaymentStoreErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, sch)
-}
-
 // RunPrepaymentRecognition mirrors ACC-07's RunAccrualRecognition. See
 // that handler's doc comment for the shared idempotency and
 // hard-closed-period reasoning — identical here.
@@ -2953,6 +3221,11 @@ func (h *Handler) RunPrepaymentRecognition(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusUnprocessableEntity, "period_out_of_range", string(domain.ErrPrepaymentPeriodOutOfRange))
 		return
 	}
+	// Not while an amendment awaits a decision, nor after a period was recognized under replaced terms (tracker PC-06).
+	if err := h.store.ScheduleRecognitionBlocker(r.Context(), domain.ScheduleKindPrepayment, id, req.FiscalPeriod); err != nil {
+		h.writeScheduleAmendmentErr(w, err, h.writePrepaymentStoreErr)
+		return
+	}
 
 	fp, err := h.store.GetFiscalPeriodByName(r.Context(), sch.LegalEntityID, req.FiscalPeriod)
 	if err != nil && !errors.Is(err, domain.ErrFiscalPeriodNotFound) {
@@ -2971,7 +3244,12 @@ func (h *Handler) RunPrepaymentRecognition(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	amount := prepaymentRecognitionAmountFor(sch, index)
+	amount, completeAt, err := h.recognitionAmount(r.Context(), domain.ScheduleKindPrepayment, id, sch.ScheduleVersion, sch.PeriodCount,
+		req.FiscalPeriod, func() float64 { return prepaymentRecognitionAmountFor(sch, index) }, h.recordedPrepaymentAmount(r.Context(), id, req.FiscalPeriod))
+	if err != nil {
+		h.writeRecognitionAmountErr(w, err, string(domain.ErrPrepaymentPeriodOutOfRange))
+		return
+	}
 	correlationID := sch.ScheduleID + ":" + req.FiscalPeriod
 	description := sch.Description + " — recognition " + req.FiscalPeriod
 
@@ -2991,8 +3269,10 @@ func (h *Handler) RunPrepaymentRecognition(w http.ResponseWriter, r *http.Reques
 		JournalID:               journalID,
 		RecognizedAt:            time.Now().UTC(),
 		RecognizedByPrincipalID: principalID,
+		ScheduleVersion:         sch.ScheduleVersion,
 	}
-	created, err := h.store.CreatePrepaymentRecognition(r.Context(), inst)
+	recognizeCtx := correlated(r, correlationID)
+	created, err := h.store.CreatePrepaymentRecognition(recognizeCtx, inst)
 	if err != nil {
 		h.log.Error("prepayment recognized on the ledger but the evidence row could not be recorded",
 			zap.String("schedule_id", id), zap.String("journal_id", journalID), zap.Error(err))
@@ -3006,8 +3286,8 @@ func (h *Handler) RunPrepaymentRecognition(w http.ResponseWriter, r *http.Reques
 	if err := h.store.ActivatePrepaymentSchedule(r.Context(), id); err != nil {
 		h.log.Error("failed to activate prepayment schedule after first recognition", zap.String("schedule_id", id), zap.Error(err))
 	}
-	if all, err := h.store.ListPrepaymentRecognitions(r.Context(), id); err == nil && len(all) >= sch.PeriodCount {
-		if err := h.store.CompletePrepaymentSchedule(r.Context(), id); err != nil {
+	if all, err := h.store.ListPrepaymentRecognitions(r.Context(), id); err == nil && len(all) >= completeAt {
+		if err := h.store.CompletePrepaymentSchedule(recognizeCtx, id, principalID); err != nil {
 			h.log.Error("failed to mark prepayment schedule COMPLETED", zap.String("schedule_id", id), zap.Error(err))
 		}
 	}
@@ -3163,6 +3443,9 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 	// schedule:period correlation id, and CreatePrepaymentRecognition dedups
 	// on its own (schedule_id, fiscal_period) constraint, so re-running it
 	// re-reads the existing journal/evidence rather than duplicating them.
+	// The settlement journal, its evidence row and the termination share one correlation id: the caller's, else the
+	// settlement's business key, so a retried terminate carries the same id.
+	settlementCorrelationID := id + ":" + domain.TerminationPseudoPeriod
 	if req.FinalBalanceTreatment == domain.TerminationTreatmentRecognizeRemaining {
 		recognized, err := h.store.ListPrepaymentRecognitions(r.Context(), id)
 		if err != nil {
@@ -3197,7 +3480,7 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 			}
 
 			journalID, err := h.clients.PostAccrualRecognitionJournal(r.Context(), tenantID, sch.LegalEntityID, req.FiscalPeriod,
-				sch.ScheduleID+":"+domain.TerminationPseudoPeriod, principalID,
+				settlementCorrelationID, principalID,
 				sch.Description+" — termination final settlement", sch.DebitAccountCode, sch.CreditAccountCode, remaining, meta)
 			if err != nil {
 				h.log.Error("TerminatePrepayment: final settlement journal posting failed", zap.String("schedule_id", id), zap.Error(err))
@@ -3212,8 +3495,9 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 				JournalID:               journalID,
 				RecognizedAt:            time.Now().UTC(),
 				RecognizedByPrincipalID: principalID,
+				ScheduleVersion:         sch.ScheduleVersion,
 			}
-			if _, err := h.store.CreatePrepaymentRecognition(r.Context(), finalInst); err != nil {
+			if _, err := h.store.CreatePrepaymentRecognition(correlated(r, settlementCorrelationID), finalInst); err != nil {
 				h.log.Error("prepayment final settlement posted but the evidence row could not be recorded",
 					zap.String("schedule_id", id), zap.String("journal_id", journalID), zap.Error(err))
 				writeError(w, http.StatusInternalServerError, "recognition_not_recorded",
@@ -3229,7 +3513,7 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 		ScheduleID string
 		Req        domain.TerminatePrepaymentRequest
 	}{id, req})
-	if _, err := h.store.TerminatePrepaymentSchedule(r.Context(), sch, principalID, req.Reason, req.FinalBalanceTreatment, idempotencyKey, requestHash, now); err != nil {
+	if _, err := h.store.TerminatePrepaymentSchedule(correlatedFrom(withIfMatch(r), r, settlementCorrelationID), sch, principalID, req.Reason, req.FinalBalanceTreatment, idempotencyKey, requestHash, now); err != nil {
 		h.writePrepaymentStoreErr(w, err)
 		return
 	}
@@ -3238,6 +3522,10 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) writePrepaymentStoreErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", string(domain.ErrStaleVersion))
+	case errors.Is(err, domain.ErrExpectedVersionRequired):
+		writeError(w, http.StatusPreconditionRequired, "expected_version_required", string(domain.ErrExpectedVersionRequired))
 	case errors.Is(err, domain.ErrPrepaymentNotFound):
 		writeError(w, http.StatusNotFound, "prepayment_not_found", "")
 	case errors.Is(err, domain.ErrInvalidPrepaymentTransition):
@@ -3656,6 +3944,8 @@ func (h *Handler) ExecuteAllocation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now().UTC()
+	// One correlation id for every event this execution publishes (calculated, posted or failed, rule activated).
+	correlationID := correlationIDOf(r)
 	run := &domain.AllocationRun{
 		RunID:                uuid.NewString(),
 		LegalEntityID:        rule.LegalEntityID,
@@ -3684,7 +3974,7 @@ func (h *Handler) ExecuteAllocation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "result_lines_not_recorded", err.Error())
 		return
 	}
-	if err := h.store.MarkAllocationRunCalculated(r.Context(), run.RunID, sourceAmount, now); err != nil {
+	if err := h.store.MarkAllocationRunCalculated(r.Context(), run.RunID, sourceAmount, now, correlationID, principalID); err != nil {
 		h.log.Error("failed to mark allocation run CALCULATED", zap.String("run_id", run.RunID), zap.Error(err))
 	}
 
@@ -3693,18 +3983,18 @@ func (h *Handler) ExecuteAllocation(w http.ResponseWriter, r *http.Request) {
 		run.RunID, principalID, description, rule.SourceAccountCode, sourceAmount, debitLines, meta)
 	if err != nil {
 		h.log.Error("ExecuteAllocation: journal posting failed", zap.String("run_id", run.RunID), zap.Error(err))
-		if markErr := h.store.MarkAllocationRunFailed(r.Context(), run.RunID, err.Error()); markErr != nil {
+		if markErr := h.store.MarkAllocationRunFailed(r.Context(), run.RunID, err.Error(), correlationID, principalID); markErr != nil {
 			h.log.Error("failed to mark allocation run FAILED", zap.String("run_id", run.RunID), zap.Error(markErr))
 		}
 		writeError(w, http.StatusServiceUnavailable, "journal_posting_failed", err.Error())
 		return
 	}
-	if err := h.store.MarkAllocationRunPosted(r.Context(), run, journalID, time.Now().UTC(), correlationIDOf(r), principalID); err != nil {
+	if err := h.store.MarkAllocationRunPosted(r.Context(), run, journalID, time.Now().UTC(), correlationID, principalID); err != nil {
 		h.log.Error("allocation journal posted but the run could not be marked POSTED",
 			zap.String("run_id", run.RunID), zap.String("journal_id", journalID), zap.Error(err))
 	}
 	h.recordLineageEdge(r.Context(), rule.LegalEntityID, "allocation_run", run.RunID, "journal", journalID)
-	if err := h.store.ActivateAllocationRule(r.Context(), rule.RuleVersionID); err != nil {
+	if err := h.store.ActivateAllocationRule(r.Context(), rule.RuleVersionID, correlationID, principalID); err != nil {
 		h.log.Error("failed to activate allocation rule after first execution", zap.String("rule_version_id", rule.RuleVersionID), zap.Error(err))
 	}
 
@@ -3757,6 +4047,7 @@ func (h *Handler) ReprocessAllocationRun(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	correlationID := correlationIDOf(r)
 	debitLines := make([]domain.AllocationJournalLine, len(run.ResultLines))
 	for i, l := range run.ResultLines {
 		debitLines[i] = domain.AllocationJournalLine{AccountCode: l.RecipientAccountCode, Amount: l.AllocatedAmount}
@@ -3766,16 +4057,21 @@ func (h *Handler) ReprocessAllocationRun(w http.ResponseWriter, r *http.Request)
 		run.RunID, principalID, description, rule.SourceAccountCode, run.SourceAmount, debitLines, meta)
 	if err != nil {
 		h.log.Error("ReprocessAllocationRun: journal posting failed again", zap.String("run_id", run.RunID), zap.Error(err))
-		if markErr := h.store.MarkAllocationRunFailed(r.Context(), run.RunID, err.Error()); markErr != nil {
+		if markErr := h.store.MarkAllocationRunFailed(r.Context(), run.RunID, err.Error(), correlationID, principalID); markErr != nil {
 			h.log.Error("failed to re-mark allocation run FAILED", zap.String("run_id", run.RunID), zap.Error(markErr))
 		}
 		writeError(w, http.StatusServiceUnavailable, "journal_posting_failed", err.Error())
 		return
 	}
-	if err := h.store.MarkAllocationRunPosted(r.Context(), run, journalID, time.Now().UTC(), correlationIDOf(r), principalID); err != nil {
+	if err := h.store.MarkAllocationRunPosted(r.Context(), run, journalID, time.Now().UTC(), correlationID, principalID); err != nil {
 		h.log.Error("allocation journal posted but the run could not be marked POSTED", zap.String("run_id", run.RunID), zap.Error(err))
 	}
 	h.recordLineageEdge(r.Context(), rule.LegalEntityID, "allocation_run", run.RunID, "journal", journalID)
+	// A rule whose first execution failed becomes ACTIVE when its reprocess posts (tracker PC-03d); before, it stayed
+	// APPROVED and never published AllocationRuleActivated. A no-op for a rule already ACTIVE.
+	if err := h.store.ActivateAllocationRule(r.Context(), rule.RuleVersionID, correlationID, principalID); err != nil {
+		h.log.Error("failed to activate allocation rule after reprocess", zap.String("rule_version_id", rule.RuleVersionID), zap.Error(err))
+	}
 
 	full, err := h.store.GetAllocationRun(r.Context(), run.RunID)
 	if err != nil {
@@ -3964,7 +4260,7 @@ func (h *Handler) StartRevaluation(w http.ResponseWriter, r *http.Request) {
 		CreatedByPrincipalID:  principalID,
 		Items:                 items,
 	}
-	replay, err := h.store.CreateFXRevaluationRun(r.Context(), run, idempotencyKey, requestFingerprint(req))
+	replay, err := h.store.CreateFXRevaluationRun(correlated(r, ""), run, idempotencyKey, requestFingerprint(req))
 	if err != nil {
 		if writeClaimErr(w, err) {
 			return
@@ -4048,7 +4344,7 @@ func (h *Handler) ReversePriorRevaluation(w http.ResponseWriter, r *http.Request
 		CreatedByPrincipalID:  principalID,
 		Items:                 items,
 	}
-	replay, err := h.store.CreateFXReversalRun(r.Context(), run)
+	replay, err := h.store.CreateFXReversalRun(correlated(r, ""), run)
 	if err != nil {
 		h.log.Error("failed to create reversal FX revaluation run", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
@@ -4088,7 +4384,7 @@ func (h *Handler) ApproveRevaluation(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	requestHash := requestFingerprint(struct{ RunID string }{id})
-	if _, err := h.store.ApproveFXRevaluationRun(r.Context(), run, principalID, idempotencyKey, requestHash, now); err != nil {
+	if _, err := h.store.ApproveFXRevaluationRun(correlated(r, ""), run, principalID, idempotencyKey, requestHash, now); err != nil {
 		h.writeFXRevaluationErr(w, err)
 		return
 	}
@@ -4337,6 +4633,21 @@ func (h *Handler) CreateFinancialSnapshot(w http.ResponseWriter, r *http.Request
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// Tracker ID-01 (A11): a retry under the same Idempotency-Key returns the first DRAFT, before anything is recompiled.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(req)
+	if prior, err := h.store.ReplayFinancialSnapshot(r.Context(), false, idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
+		return
+	}
 
 	snap := &domain.FinancialSnapshot{
 		SnapshotID:              uuid.NewString(),
@@ -4350,12 +4661,16 @@ func (h *Handler) CreateFinancialSnapshot(w http.ResponseWriter, r *http.Request
 		CreatedAt:               time.Now().UTC(),
 		CreatedByPrincipalID:    principalID,
 	}
-	if err := h.store.CreateFinancialSnapshot(r.Context(), snap); err != nil {
+	replay, err := h.store.CreateFinancialSnapshotClaimed(correlated(r, ""), snap, false, idemKey, idemFP)
+	if err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("failed to create financial snapshot", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, snap)
+	writeCreateResult(w, replay, snap)
 }
 
 // CreateFinancialSnapshotFromTrialBalance is the ACC-15->ACC-16 glue command:
@@ -4386,8 +4701,31 @@ func (h *Handler) CreateFinancialSnapshotFromTrialBalance(w http.ResponseWriter,
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// Tracker ID-01 (A11): a retry under the same Idempotency-Key returns the first DRAFT, before anything is recompiled.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(req)
+	if prior, err := h.store.ReplayFinancialSnapshot(r.Context(), true, idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
+		return
+	}
 
 	tb, err := h.clients.CompileTrialBalanceDecimal(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, principalID)
+	if errors.Is(err, domain.ErrTrialBalanceMismatch) {
+		writeError(w, http.StatusUnprocessableEntity, "trial_balance_mismatch", err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrGLAccessDenied) {
+		writeError(w, http.StatusForbidden, "ledger_access_denied", err.Error())
+		return
+	}
 	if err != nil {
 		h.log.Error("CreateFinancialSnapshotFromTrialBalance: failed to compile trial balance", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "dependency_unavailable", err.Error())
@@ -4448,12 +4786,16 @@ func (h *Handler) CreateFinancialSnapshotFromTrialBalance(w http.ResponseWriter,
 		CreatedAt:            time.Now().UTC(),
 		CreatedByPrincipalID: principalID,
 	}
-	if err := h.store.CreateFinancialSnapshot(r.Context(), snap); err != nil {
+	replay, err := h.store.CreateFinancialSnapshotClaimed(correlated(r, ""), snap, true, idemKey, idemFP)
+	if err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("failed to create financial snapshot", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, snap)
+	writeCreateResult(w, replay, snap)
 }
 
 // SealSnapshot computes the content hash and HMAC signature over the
@@ -4480,7 +4822,7 @@ func (h *Handler) SealSnapshot(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
-	if len(h.signingKey) == 0 {
+	if h.signer == nil {
 		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", string(domain.ErrSigningKeyUnavailable))
 		return
 	}
@@ -4488,14 +4830,20 @@ func (h *Handler) SealSnapshot(w http.ResponseWriter, r *http.Request) {
 	manifest := snap.Purpose + "|" + snap.Content + "|" + snap.SourceReferences
 	hashBytes := sha256.Sum256([]byte(manifest))
 	contentHash := hex.EncodeToString(hashBytes[:])
-	signature := h.signEvidence(hashBytes[:])
+	signature, signingKid, err := h.signEvidence(r.Context(), hashBytes[:])
+	if err != nil {
+		h.log.Error("the snapshot could not be signed; it stays a draft", zap.String("snapshot_id", id), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "the snapshot could not be signed: "+err.Error())
+		return
+	}
 
 	now := time.Now().UTC()
-	if err := h.store.SealFinancialSnapshot(r.Context(), id, contentHash, signature, now); err != nil {
+	if err := h.store.SealFinancialSnapshot(correlated(r, ""), id, contentHash, signature, signingKid, principalID, now); err != nil {
 		h.writeSnapshotErr(w, err)
 		return
 	}
 	snap.Status, snap.ContentHash, snap.Signature, snap.SealedAt = domain.SnapshotStatusSealed, &contentHash, &signature, &now
+	snap.SigningKeyID = &signingKid
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -4536,7 +4884,7 @@ func (h *Handler) CertifySnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now().UTC()
-	if err := h.store.CertifyFinancialSnapshot(r.Context(), id, principalID, req.Reason, now); err != nil {
+	if err := h.store.CertifyFinancialSnapshot(correlated(r, ""), id, principalID, req.Reason, now); err != nil {
 		h.writeSnapshotErr(w, err)
 		return
 	}
@@ -4545,9 +4893,13 @@ func (h *Handler) CertifySnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 // SupersedeSnapshot creates a brand-new DRAFT snapshot and, in the same
-// request, marks the PRIOR snapshot SUPERSEDED pointing at it — the
+// transaction, marks the PRIOR snapshot SUPERSEDED pointing at it — the
 // supersession chain is a linked list of otherwise-independent snapshots,
-// never a destructive overwrite of the prior one's sealed content.
+// never a destructive overwrite of the prior one's sealed content. It claims
+// the caller's Idempotency-Key (tracker PC-03h): a retry returns the first
+// replacement. Whether the prior can be superseded (SEALED or CERTIFIED) is
+// decided by the store under a row lock, not here: a pre-check would turn
+// the retry of a successful supersession into 422.
 func (h *Handler) SupersedeSnapshot(w http.ResponseWriter, r *http.Request) {
 	priorID := chi.URLParam(r, "id")
 	var req domain.CreateFinancialSnapshotRequest
@@ -4576,8 +4928,8 @@ func (h *Handler) SupersedeSnapshot(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
-	if prior.Status != domain.SnapshotStatusSealed && prior.Status != domain.SnapshotStatusCertified {
-		writeError(w, http.StatusUnprocessableEntity, "invalid_transition", string(domain.ErrInvalidSnapshotTransition))
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
 		return
 	}
 
@@ -4593,21 +4945,21 @@ func (h *Handler) SupersedeSnapshot(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:               time.Now().UTC(),
 		CreatedByPrincipalID:    principalID,
 	}
-	if err := h.store.CreateFinancialSnapshot(r.Context(), next); err != nil {
-		h.log.Error("failed to create superseding financial snapshot", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+	requestHash := requestFingerprint(struct {
+		PriorID string
+		Req     domain.CreateFinancialSnapshotRequest
+	}{priorID, req})
+	// One correlation id for the new snapshot's created and the prior's superseded (tracker PC-03f): the caller's,
+	// else one minted here.
+	replay, err := h.store.SupersedeFinancialSnapshotClaimed(correlated(r, uuid.NewString()), priorID, next, principalID, idemKey, requestHash, time.Now().UTC())
+	if err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
+		h.writeSnapshotErr(w, err)
 		return
 	}
-
-	now := time.Now().UTC()
-	if err := h.store.SupersedeFinancialSnapshot(r.Context(), priorID, prior.Status, next.SnapshotID, now); err != nil {
-		h.log.Error("superseding snapshot created but the prior snapshot could not be marked SUPERSEDED",
-			zap.String("prior_snapshot_id", priorID), zap.String("new_snapshot_id", next.SnapshotID), zap.Error(err))
-		writeError(w, http.StatusInternalServerError, "supersession_not_recorded",
-			"a new snapshot ("+next.SnapshotID+") was created, but the prior snapshot could not be marked SUPERSEDED.")
-		return
-	}
-	writeJSON(w, http.StatusCreated, next)
+	writeCreateResult(w, replay, next)
 }
 
 func (h *Handler) GetFinancialSnapshotHandler(w http.ResponseWriter, r *http.Request) {
@@ -4663,24 +5015,42 @@ func (h *Handler) VerifySnapshotIntegrity(w http.ResponseWriter, r *http.Request
 	}
 	// Without the real key every signature would "mismatch" — refuse
 	// rather than raise a false integrity failure.
-	if len(h.signingKey) == 0 {
+	if h.signer == nil {
 		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "no signing key is available to verify this snapshot")
 		return
+	}
+	kid := h.legacyKid
+	if snap.SigningKeyID != nil && *snap.SigningKeyID != "" {
+		kid = *snap.SigningKeyID
 	}
 
 	manifest := snap.Purpose + "|" + snap.Content + "|" + snap.SourceReferences
 	hashBytes := sha256.Sum256([]byte(manifest))
 	recomputedHash := hex.EncodeToString(hashBytes[:])
-	recomputedSignature := h.signEvidence(hashBytes[:])
-
+	// The signature is checked against the hash recomputed from the content: a content edit fails it even if the
+	// stored hash was edited too.
+	signatureMatched, keyKnown := h.signer.Verify(hashBytes[:], *snap.Signature, kid)
+	if !keyKnown {
+		// Without the key that signed it, a mismatch would be a false integrity failure: refuse instead.
+		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "the key that signed this snapshot ("+kid+") is not configured")
+		return
+	}
 	hashMatched := hmac.Equal([]byte(recomputedHash), []byte(*snap.ContentHash))
-	signatureMatched := hmac.Equal([]byte(recomputedSignature), []byte(*snap.Signature))
 	result := domain.SnapshotIntegrityResult{
 		Verified:   hashMatched && signatureMatched,
 		SnapshotID: snap.SnapshotID,
 		CheckedAt:  time.Now().UTC(),
+		SigningKey: kid,
 	}
 	if result.Verified {
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	// ACC-16 negative path "signing key invalid/revoked": the signature cannot be trusted, but the content was not
+	// shown to be altered, so this is not recorded as an integrity failure.
+	if rv, ok := h.signer.(interface{ Revoked(string) bool }); ok && rv.Revoked(kid) && hashMatched {
+		result.KeyRevoked = true
+		h.log.Warn("financial snapshot signed by a revoked key", zap.String("snapshot_id", snap.SnapshotID), zap.String("signing_key_id", kid))
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
@@ -4972,6 +5342,11 @@ func (h *Handler) VerifyTracePath(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// Tracker ID-01 (A11): one verification per Idempotency-Key; a retry returns the first verdict.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
 
 	edges, err := h.store.ListLineageEdgesTo(r.Context(), toType, req.ToID)
 	if err != nil {
@@ -4996,7 +5371,10 @@ func (h *Handler) VerifyTracePath(w http.ResponseWriter, r *http.Request) {
 		FromType: req.FromType, FromID: req.FromID, ToType: toType, ToID: req.ToID,
 		Verified: verified, VerifiedAt: time.Now().UTC(), VerifiedByPrincipalID: principalID,
 	}
-	if err := h.store.CreateTracePathVerification(r.Context(), result); err != nil {
+	if _, err := h.store.CreateTracePathVerificationClaimed(correlated(r, ""), result, idemKey, requestFingerprint(req)); err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("VerifyTracePath: failed to record verification result", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
@@ -5105,7 +5483,12 @@ func (h *Handler) RebuildLineageProjection(w http.ResponseWriter, r *http.Reques
 		msg := fmt.Sprintf("rebuild left %d posted journal(s) without a lineage edge", len(after.Gaps))
 		reason = &msg
 	}
-	if err := h.store.UpsertLineageProjectionStatus(r.Context(), legalEntityID, finalStatus, reason, &now); err != nil {
+	// Tracker PC-03g: the final status, each newly detected gap and the rebuild itself are recorded together.
+	if err := h.store.CompleteLineageRebuild(correlated(r, ""), &domain.LineageRebuildResult{
+		LegalEntityID: legalEntityID, Status: finalStatus, DegradedReason: reason,
+		CheckedCount: after.CheckedCount, QuarantinedCount: after.QuarantinedCount,
+		Found: report.Gaps, Remaining: after.Gaps, RebuiltAt: now,
+	}, principalID); err != nil {
 		h.log.Error("RebuildLineageProjection: failed to record the rebuilt status", zap.String("status", finalStatus), zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
@@ -5240,17 +5623,37 @@ func (h *Handler) GetPeriodReadiness(w http.ResponseWriter, r *http.Request) {
 // a service being down.
 func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID string, fp *domain.FiscalPeriod, notBefore *time.Time) ([]string, *domain.CloseReliance, error) {
 	var issues []string
+	// Tracker PC-05b: each gate's mode for this legal entity. Unreadable modes refuse the close; they are never OFF.
+	fin, sub, err := h.gateModesFor(ctx, fp.LegalEntityID)
+	if err != nil {
+		h.log.Error("failed to read the close gate modes", zap.Error(err))
+		return nil, nil, fmt.Errorf("close gate modes: %w", err)
+	}
 	reliance := &domain.CloseReliance{
-		SubledgerControlGate:         gateMode(!h.subledgerGateOff),
+		SubledgerControlGate:         strings.ToLower(sub.mode),
 		BankReconciliationGate:       gateMode(!h.bankReconGateOff),
 		BankReconciliationCutoffDays: h.bankReconCutoffDays,
-		FinancialControlGate:         gateMode(h.enforceCloseGate),
+		FinancialControlGate:         strings.ToLower(fin.mode),
 		PostingBacklogCutoff:         postingBacklogCutoff(fp),
 		ChecklistRequirementIDs:      []string{},
 		SubledgerControls:            []domain.RelianceControlRun{},
 		BankReconciliations:          []domain.RelianceBankRecon{},
 		ExcludedBankAccounts:         []domain.RelianceBankExclusion{},
 		ReperformedAfter:             notBefore,
+	}
+	if h.gateModes != nil {
+		reliance.GateModes = relianceGateModes(fin, sub)
+	}
+	// Tracker TR-05c4: the treasury transfer gate's mode, when the gate exists. Unreadable refuses the close.
+	trs, trsWired, err := h.treasuryGateModeFor(ctx, fp.LegalEntityID)
+	if err != nil {
+		h.log.Error("failed to read the treasury transfer gate mode", zap.Error(err))
+		return nil, nil, fmt.Errorf("close gate modes: %w", err)
+	}
+	if !trsWired {
+		trs = gateDecision{domain.GateModeOff, ""}
+	} else {
+		reliance.GateModes = append(reliance.GateModes, domain.RelianceGateMode{Gate: domain.GateTreasuryTransfer, Mode: trs.mode, Source: trs.source})
 	}
 
 	unposted, err := h.clients.GetUnpostedJournalsCount(ctx, tenantID, fp.LegalEntityID, fp.PeriodName)
@@ -5273,7 +5676,7 @@ func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID stri
 	}
 
 	var checklist []domain.CloseRequirement
-	if !h.subledgerGateOff || !h.bankReconGateOff {
+	if sub.mode != domain.GateModeOff || !h.bankReconGateOff {
 		checklist, err = h.store.ListCloseRequirements(ctx, fp.LegalEntityID)
 		if err != nil {
 			h.log.Error("failed to read the close checklist", zap.Error(err))
@@ -5301,15 +5704,11 @@ func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID stri
 		reliance.ExcludedBankAccounts = append(reliance.ExcludedBankAccounts, waived...)
 	}
 
-	if !h.subledgerGateOff {
-		runs, err := h.store.ListControlRuns(ctx, fp.LegalEntityID, fp.PeriodName)
-		if err != nil {
-			h.log.Error("failed to read subledger control runs", zap.Error(err))
-			return nil, nil, fmt.Errorf("subledger control runs: %w", err)
+	if sub.mode != domain.GateModeOff {
+		found, err := h.subledgerControlIssues(ctx, tenantID, principalID, fp, checklist, notBefore, reliance)
+		if issues, err = applyGateMode(sub.mode, "subledger_control", issues, found, err, reliance); err != nil {
+			return nil, nil, err
 		}
-		controlIssues, matched := requiredControlIssues(requiredControls(checklist), runs, fp.PeriodName, notBefore)
-		issues = append(issues, controlIssues...)
-		reliance.SubledgerControls = append(reliance.SubledgerControls, matched...)
 	}
 
 	if h.kernel != nil && h.kernelGate {
@@ -5326,21 +5725,81 @@ func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID stri
 		}
 	}
 
-	if h.enforceCloseGate {
-		gate, err := h.clients.GetCloseGate(ctx, tenantID, principalID, fp.LegalEntityID, fp.PeriodName)
-		if err != nil {
-			h.log.Error("failed to verify financial control close gate", zap.Error(err))
-			return nil, nil, fmt.Errorf("financial-control-svc: %w", err)
-		}
-		if !gate.Open {
-			issues = append(issues, fmt.Sprintf("financial_controls: %d mandatory control(s) not certified", gate.BlockingCount))
-		}
-		if !gate.Configured {
-			issues = append(issues, "financial_controls: no mandatory controls configured for this entity")
+	if fin.mode != domain.GateModeOff {
+		found, err := h.financialControlIssues(ctx, tenantID, principalID, fp)
+		if issues, err = applyGateMode(fin.mode, "financial_controls", issues, found, err, reliance); err != nil {
+			return nil, nil, err
 		}
 	}
 
+	// Tracker TR-05c4: treasury's cross-entity transfers that block the close (ZS-FIN-CTO-002 T8).
+	if trs.mode != domain.GateModeOff {
+		found, err := h.treasuryTransferIssues(ctx, tenantID, principalID, fp)
+		if issues, err = applyGateMode(trs.mode, "treasury_transfers", issues, found, err, reliance); err != nil {
+			return nil, nil, err
+		}
+		through := periodLastDay(fp).Format("2006-01-02")
+		reliance.TreasuryCloseBlockersThrough = &through
+	}
+
 	return issues, reliance, nil
+}
+
+// applyGateMode adds a gate's findings to the close (ENFORCE: blocking, and an unanswered check refuses the close) or to
+// the reliance as observations (OBSERVE, tracker PC-05b: the dry run D4 asks for records what ENFORCE would have
+// blocked, including a check that could not be made, and blocks nothing).
+func applyGateMode(mode, gate string, issues, found []string, checkErr error, reliance *domain.CloseReliance) ([]string, error) {
+	if mode != domain.GateModeObserve {
+		if checkErr != nil {
+			return issues, checkErr
+		}
+		return append(issues, found...), nil
+	}
+	if checkErr != nil {
+		reliance.ObservedIssues = append(reliance.ObservedIssues, gate+": not checked: "+checkErr.Error())
+	}
+	reliance.ObservedIssues = append(reliance.ObservedIssues, found...)
+	return issues, nil
+}
+
+// subledgerControlIssues is the ACC-06 required-controls check (with PC-05a's engine confirmation); it records what the
+// close relies on in reliance.
+func (h *Handler) subledgerControlIssues(ctx context.Context, tenantID, principalID string, fp *domain.FiscalPeriod,
+	checklist []domain.CloseRequirement, notBefore *time.Time, reliance *domain.CloseReliance) ([]string, error) {
+	runs, err := h.store.ListControlRuns(ctx, fp.LegalEntityID, fp.PeriodName)
+	if err != nil {
+		h.log.Error("failed to read subledger control runs", zap.Error(err))
+		return nil, fmt.Errorf("subledger control runs: %w", err)
+	}
+	issues, matched := requiredControlIssues(requiredControls(checklist), runs, fp.PeriodName, notBefore)
+	// Tracker PC-05a: a control mirroring an engine run is relied on only if the engine confirms it now.
+	engineIssues, matched := h.confirmEngineReliance(ctx, tenantID, principalID, runs, matched)
+	issues = append(issues, engineIssues...)
+	reliance.SubledgerControls = append(reliance.SubledgerControls, matched...)
+	removed, err := h.store.ListRemovedSubledgerControls(ctx, fp.LegalEntityID)
+	if err != nil {
+		h.log.Error("failed to read the removed checklist controls", zap.Error(err))
+		return nil, fmt.Errorf("close checklist: %w", err)
+	}
+	reliance.RemovedSubledgerControls = reliedRemovals(checklist, removed)
+	return issues, nil
+}
+
+// financialControlIssues is financial-control-svc's close gate (ZS-CONTROL-001 §22).
+func (h *Handler) financialControlIssues(ctx context.Context, tenantID, principalID string, fp *domain.FiscalPeriod) ([]string, error) {
+	gate, err := h.clients.GetCloseGate(ctx, tenantID, principalID, fp.LegalEntityID, fp.PeriodName)
+	if err != nil {
+		h.log.Error("failed to verify financial control close gate", zap.Error(err))
+		return nil, fmt.Errorf("financial-control-svc: %w", err)
+	}
+	var issues []string
+	if !gate.Open {
+		issues = append(issues, fmt.Sprintf("financial_controls: %d mandatory control(s) not certified", gate.BlockingCount))
+	}
+	if !gate.Configured {
+		issues = append(issues, "financial_controls: no mandatory controls configured for this entity")
+	}
+	return issues, nil
 }
 
 // assetBook is the book an ASSETS run reconciles; every other subledger has
@@ -5409,6 +5868,30 @@ func postingBacklogIssue(b domain.PostingBacklog) string {
 // checks that period is open), so a 3 November statement belongs to
 // November. Why the cut-off: without it, a close could pass on a reconciliation
 // a week old while the last statement of the month has not arrived.
+// reliedRemovals are the removed subledger controls a close relies on (tracker PC-02b): for each subledger and book,
+// the latest removal, unless the control is required again (an active requirement for the same subledger and book).
+// removed must be latest removal first.
+func reliedRemovals(checklist, removed []domain.CloseRequirement) []domain.RelianceRemovedControl {
+	key := func(cr domain.CloseRequirement) string { return cr.Subledger + "\x00" + cr.BookID }
+	seen := map[string]bool{}
+	for _, cr := range checklist {
+		if cr.Kind == domain.CloseRequirementSubledgerControl {
+			seen[key(cr)] = true
+		}
+	}
+	out := []domain.RelianceRemovedControl{}
+	for _, cr := range removed {
+		if cr.Kind != domain.CloseRequirementSubledgerControl || cr.RemovedAt == nil || seen[key(cr)] {
+			continue
+		}
+		seen[key(cr)] = true
+		out = append(out, domain.RelianceRemovedControl{RequirementID: cr.RequirementID, Subledger: cr.Subledger,
+			BookID: cr.BookID, RemovedAt: cr.RemovedAt.UTC(), RemovedByPrincipalID: cr.RemovedByPrincipalID,
+			RemovalReason: cr.RemovalReason})
+	}
+	return out
+}
+
 func bankReconciliationIssues(accounts []domain.BankAccountRef, recon []domain.BankAccountReconStatus,
 	checklist []domain.CloseRequirement, fp *domain.FiscalPeriod, cutoffDays int, notBefore *time.Time) ([]string, []domain.RelianceBankRecon, []domain.RelianceBankExclusion) {
 	excluded := map[string]domain.CloseRequirement{}
@@ -5437,7 +5920,8 @@ func bankReconciliationIssues(accounts []domain.BankAccountRef, recon []domain.B
 		}
 		if cr, ok := excluded[a.BankAccountID]; ok {
 			waived = append(waived, domain.RelianceBankExclusion{
-				BankAccountID: a.BankAccountID, RequirementID: cr.RequirementID, Reason: cr.Reason})
+				BankAccountID: a.BankAccountID, RequirementID: cr.RequirementID, Reason: cr.Reason,
+				ApprovedByPrincipalID: cr.CreatedByPrincipalID})
 			continue
 		}
 		name := a.AccountName
@@ -5448,6 +5932,14 @@ func bankReconciliationIssues(accounts []domain.BankAccountRef, recon []domain.B
 		attempt := ""
 		if st.LatestRun != nil && (st.LatestCertified == nil || st.LatestRun.RunID != st.LatestCertified.RunID) {
 			attempt = fmt.Sprintf("; the %s run is %s", st.LatestRun.StatementDate, st.LatestRun.Status)
+		}
+		if st.AmendmentPending {
+			issues = append(issues, fmt.Sprintf("bank_reconciliation_amendment_pending: a supersession of a certified reconciliation for %s is awaiting completion; the successor must be certified before close", name))
+			continue
+		}
+		if len(st.ReviewRequiredRunIDs) > 0 {
+			issues = append(issues, fmt.Sprintf("bank_reconciliation_review_required: %d downstream reconciliation %s for %s must be reviewed after a supersession (%s)", len(st.ReviewRequiredRunIDs), plural(len(st.ReviewRequiredRunIDs), "run", "runs"), name, strings.Join(st.ReviewRequiredRunIDs, ", ")))
+			continue
 		}
 		if st.LatestCertified == nil {
 			if st.LatestRun == nil {
@@ -5588,6 +6080,7 @@ const (
 	controlFindingMissing
 	controlFindingStale
 	controlFindingException
+	controlFindingNotAsserted // tracker PC-05 D3: matched, but on totals with no asserted population
 )
 
 type controlFinding struct {
@@ -5637,8 +6130,20 @@ func controlFindings(required []controlKey, runs []domain.SubledgerControlRun, p
 			f.Issue = fmt.Sprintf(
 				"subledger_control_not_reperformed: the latest %s control run (%s) predates the reopen at %s; re-run it before reclosing",
 				key.label(), run.ControlRunID, notBefore.UTC().Format(time.RFC3339))
+		case run.Status == "MATCHED" && run.PopulationAssertion != domain.PopulationAsserted:
+			// ZS-FIN-CTO-002 D3: a totals-only comparison is a diagnostic, "never certify or satisfy required control".
+			f.Kind = controlFindingNotAsserted
+			f.Issue = fmt.Sprintf(
+				"subledger_control_population_not_asserted: the latest %s control run (%s) matched on live totals with no asserted population (POPULATION_NOT_ASSERTED); it is a diagnostic and cannot satisfy the close",
+				key.label(), run.ControlRunID)
 		case run.Status == "MATCHED":
 			f.Kind = controlFindingMatched
+		case run.Engine != nil:
+			// Tracker PC-05a: the engine's exception, resolved in the engine (ZS-FIN-CTO-002 D2).
+			f.Kind = controlFindingException
+			f.Issue = fmt.Sprintf(
+				"subledger_control_engine_exception: the %s control (run %s) mirrors engine run %s, which is %s with result %s and population %s; resolve it in financial-control-svc and record the control again",
+				key.label(), run.ControlRunID, run.Engine.EngineRunID, run.Engine.LifecycleState, run.Engine.ResultState, run.PopulationAssertion)
 		case completenessControls[key.Subledger]:
 			f.Kind = controlFindingException
 			f.Issue = fmt.Sprintf("subledger_control_exception: %s: %s (run %s)",
@@ -5696,10 +6201,54 @@ func plural(n int, one, many string) string {
 // The key now comes from CLOSE_SIGNING_KEY and the service refuses to start
 // without one (see cmd/server), so this can never silently fall back to
 // something guessable.
-func (h *Handler) signEvidence(hash []byte) string {
-	mac := hmac.New(sha256.New, h.signingKey)
+func (h *Handler) signEvidence(ctx context.Context, hash []byte) (signature, keyID string, err error) {
+	if h.signer == nil {
+		return "", "", errors.New(string(domain.ErrSigningKeyUnavailable))
+	}
+	return h.signer.Sign(ctx, hash)
+}
+
+// EvidenceSigner signs evidence hashes and verifies them by key id (internal/signing.Ring).
+type EvidenceSigner interface {
+	Sign(ctx context.Context, hash []byte) (signature, keyID string, err error)
+	Verify(hash []byte, signature, keyID string) (valid, keyKnown bool)
+}
+
+// LegacySigningKid is the key id of evidence signed before key ids were recorded, unless WithSigner names another.
+const LegacySigningKid = "legacy"
+
+// WithSigner installs the evidence key ring. legacyKid is the id under which the ring holds the HMAC key that signed
+// evidence recorded without a key id; empty keeps LegacySigningKid. A nil signer refuses to sign.
+func (h *Handler) WithSigner(s EvidenceSigner, legacyKid string) *Handler {
+	h.signer = s
+	if legacyKid != "" {
+		h.legacyKid = legacyKid
+	}
+	return h
+}
+
+// hmacSigner is the HMAC-only signer New builds from a key (tests, and callers that have not moved to WithSigner).
+type hmacSigner struct{ key []byte }
+
+func legacyHMACSigner(key []byte) EvidenceSigner {
+	if len(key) == 0 {
+		return nil
+	}
+	return hmacSigner{key: key}
+}
+
+func (s hmacSigner) Sign(_ context.Context, hash []byte) (string, string, error) {
+	mac := hmac.New(sha256.New, s.key)
 	mac.Write(hash)
-	return hex.EncodeToString(mac.Sum(nil))
+	return hex.EncodeToString(mac.Sum(nil)), LegacySigningKid, nil
+}
+
+func (s hmacSigner) Verify(hash []byte, signature, keyID string) (bool, bool) {
+	if keyID != LegacySigningKid {
+		return false, false
+	}
+	want, _, _ := s.Sign(context.Background(), hash)
+	return hmac.Equal([]byte(want), []byte(signature)), true
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────────
@@ -5710,6 +6259,10 @@ func (h *Handler) signEvidence(hash []byte) string {
 func (h *Handler) writeReadinessErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, domain.ErrPostingBacklogForbidden) {
 		writeError(w, http.StatusForbidden, "posting_backlog_not_permitted", string(domain.ErrPostingBacklogForbidden)+"; close blocked")
+		return
+	}
+	if errors.Is(err, domain.ErrTreasuryCloseBlockersForbidden) {
+		writeError(w, http.StatusForbidden, "treasury_close_blockers_not_permitted", string(domain.ErrTreasuryCloseBlockersForbidden)+"; close blocked")
 		return
 	}
 	if errors.Is(err, domain.ErrLedgerPageTruncated) {
@@ -5734,6 +6287,22 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, err error, notFoundCode s
 		h.log.Error("store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 	}
+}
+
+// correlated is the request's context carrying its correlation id for the events the store writes with a change
+// (tracker PC-03): the caller's X-Correlation-ID, or fallback (the business key the command already uses) when the
+// caller sent none.
+func correlated(r *http.Request, fallback string) context.Context {
+	return correlatedFrom(r.Context(), r, fallback)
+}
+
+// correlatedFrom is correlated on a context the handler has already extended (withIfMatch).
+func correlatedFrom(ctx context.Context, r *http.Request, fallback string) context.Context {
+	id := strings.TrimSpace(r.Header.Get("X-Correlation-ID"))
+	if id == "" {
+		id = fallback
+	}
+	return svcmiddleware.WithCorrelationID(ctx, id)
 }
 
 // requireTenant reads the caller's verified tenant scope from X-Tenant-Id, set
@@ -5799,6 +6368,19 @@ func derefString(s *string) string {
 // aggregate must carry (ZS-SVC-B-001 §22: "Mandatory for I2–I4 accounting
 // writes"). Without one a retried create after a lost response is a second
 // accrual, schedule, rule or revaluation run.
+// withIfMatch returns the request context carrying the schedule version the caller sent as If-Match ("3", W/"3" or 3), for
+// expected_version (tracker ID-01). A missing or unreadable header carries nothing, and the store then answers 428: the check is made
+// inside the command's transaction, after an Idempotency-Key replay is answered, so a retry is never refused for an old version.
+func withIfMatch(r *http.Request) context.Context {
+	v := strings.TrimSpace(r.Header.Get("If-Match"))
+	v = strings.Trim(strings.TrimPrefix(v, "W/"), "\"")
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 1 {
+		return r.Context()
+	}
+	return domain.WithExpectedVersion(r.Context(), n)
+}
+
 func requireIdempotencyKey(w http.ResponseWriter, r *http.Request) (string, bool) {
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if key == "" {

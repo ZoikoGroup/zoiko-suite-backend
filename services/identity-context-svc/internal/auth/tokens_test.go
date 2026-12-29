@@ -161,3 +161,30 @@ func header(t *testing.T, tok string) string {
 	require.NoError(t, err)
 	return string(b)
 }
+
+// 14 Dec 2026: a federated login is not a password sign-in. Its token names the method "fed" (RFC 8176
+// style), plus "mfa" only when the tenant's IdP asserted an approved second factor, so the envelope every
+// service reads says how the person really proved who they are.
+func TestIssueFederatedNamesTheMethod(t *testing.T) {
+	ring, err := keys.NewKeyring(rsaSigner(t, "k1"))
+	require.NoError(t, err)
+	iss, err := auth.NewIdPTokenIssuer(testCfg, ring)
+	require.NoError(t, err)
+	v := auth.NewJWTVerifier(testCfg, ring)
+
+	tok, err := iss.IssueFederated("sub-1", "t1", false)
+	require.NoError(t, err)
+	vc, err := v.VerifyBearer(context.Background(), tok)
+	require.NoError(t, err)
+	require.Equal(t, []string{domain.AMRFederated}, vc.AMR)
+	require.False(t, vc.MFADone)
+	require.Equal(t, domain.AssuranceSingleFactor, vc.AssuranceLevel)
+
+	tok, err = iss.IssueFederated("sub-1", "t1", true)
+	require.NoError(t, err)
+	vc, err = v.VerifyBearer(context.Background(), tok)
+	require.NoError(t, err)
+	require.Equal(t, []string{domain.AMRFederated, domain.AMRMFA}, vc.AMR)
+	require.True(t, vc.MFADone)
+	require.Equal(t, domain.AssuranceMFA, vc.AssuranceLevel)
+}

@@ -33,6 +33,11 @@ type Config struct {
 	// AuthorizationSourcePaymentAuthorization fingerprint rather than
 	// trusting the caller-supplied value (Wave 11a).
 	AuthorizationServiceURL string
+	// PaymentProposalServiceURL is payment-proposal-svc (AP-09): the frozen proposal an AP-10
+	// authorization approved, read to bind an attempt to its payee's authorized amount (PY-01).
+	PaymentProposalServiceURL string
+	// AccountsReceivableServiceURL is accounts-receivable-svc, which verifies AR-10 refunds (PY-01).
+	AccountsReceivableServiceURL string
 	// EventResidencyRegion is the residency region carried by emitted
 	// events (ZS-EVENT-001 §4). Empty default — deployments must set it.
 	EventResidencyRegion string
@@ -44,7 +49,9 @@ type Config struct {
 
 // ProviderConfig configures the live bank/PSP adapter.
 type ProviderConfig struct {
-	Enabled         bool
+	Enabled bool
+	// StubAllowed (PAYMENT_STUB_PROVIDER_ALLOWED) lets the legacy stub adapter send; development and tests only.
+	StubAllowed     bool
 	ConnectivityURL string // connectivity-api-bridge-svc
 	VaultURL        string // secret-vault-integration-svc
 	WorkloadID      string // this service's identity at the vault; the secret policy must allow it
@@ -70,23 +77,27 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
 	return &Config{
-		Port:                    port,
-		DatabaseURL:             dbURL,
-		KafkaBrokers:            getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
-		KafkaEventsTopic:        getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.payment-initiation.events"),
-		AuthzServiceURL:         getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
-		TreasuryServiceURL:      getEnvOrDefault("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
-		PayrollRunServiceURL:    getEnvOrDefault("PAYROLL_RUN_SERVICE_URL", "http://payroll-run-svc:8110"),
-		CurrencyRegistryURL:     getEnvOrDefault("CURRENCY_REGISTRY_URL", "http://currency-registry-svc:8172"),
-		AuthorizationServiceURL: getEnvOrDefault("AUTHORIZATION_SERVICE_URL", "http://payment-authorization-svc:8160"),
-		EventResidencyRegion:    os.Getenv("EVENT_RESIDENCY_REGION"),
-		Providers:               loadProviders(),
+		Port:                         port,
+		DatabaseURL:                  dbURL,
+		KafkaBrokers:                 getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
+		KafkaEventsTopic:             getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.payment-initiation.events"),
+		AuthzServiceURL:              getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		TreasuryServiceURL:           getEnvOrDefault("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
+		PayrollRunServiceURL:         getEnvOrDefault("PAYROLL_RUN_SERVICE_URL", "http://payroll-run-svc:8110"),
+		CurrencyRegistryURL:          getEnvOrDefault("CURRENCY_REGISTRY_URL", "http://currency-registry-svc:8172"),
+		AuthorizationServiceURL:      getEnvOrDefault("AUTHORIZATION_SERVICE_URL", "http://payment-authorization-svc:8160"),
+		PaymentProposalServiceURL:    getEnvOrDefault("PAYMENT_PROPOSAL_SERVICE_URL", "http://payment-proposal-svc:8159"),
+		AccountsReceivableServiceURL: getEnvOrDefault("ACCOUNTS_RECEIVABLE_SERVICE_URL", "http://accounts-receivable-svc:8101"),
+		EventResidencyRegion:         os.Getenv("EVENT_RESIDENCY_REGION"),
+		Providers:                    loadProviders(),
 	}, nil
 }
 
 func loadProviders() ProviderConfig {
 	c := ProviderConfig{
-		Enabled:         os.Getenv("PROVIDER_ADAPTERS_ENABLED") == "true",
+		Enabled: os.Getenv("PROVIDER_ADAPTERS_ENABLED") == "true",
+		// ZS-FIN-CTO-003 P0 containment: the stub adapter sends only where this is set (development and tests).
+		StubAllowed:     os.Getenv("PAYMENT_STUB_PROVIDER_ALLOWED") == "true",
 		ConnectivityURL: getEnvOrDefault("CONNECTIVITY_SERVICE_URL", "http://connectivity-api-bridge-svc:8118"),
 		VaultURL:        getEnvOrDefault("VAULT_SERVICE_URL", "http://secret-vault-integration-svc:8087"),
 		WorkloadID:      getEnvOrDefault("VAULT_WORKLOAD_ID", "payment-initiation-adapter-svc"),

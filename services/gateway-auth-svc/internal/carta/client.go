@@ -28,6 +28,11 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	// The image is distroless (no /usr/share/zoneinfo): embed the zone
+	// database so a tenant's timezone resolves in production too.
+	_ "time/tzdata"
+
+	"zoiko.io/gateway-auth-svc/internal/breaker"
 
 	"go.uber.org/zap"
 
@@ -88,14 +93,58 @@ type Client struct {
 	http    *http.Client
 	log     *zap.Logger
 	exchanger *idenv.Exchanger
+	// brk skips carta-svc while it is not answering, so an outage costs no
+	// request the 2 s timeout (03 §17.7). nil for an unconfigured client.
+	brk *breaker.Breaker
 }
 
+// Breaker defaults; GATEWAY_DEPENDENCY_BREAKER_* override them (WithBreaker).
+const (
+	defaultBreakerFailures = 3
+	defaultBreakerCooldown = 30 * time.Second
+	// defaultRetryAfter is what a refused write is told to wait when carta-svc
+	// failed but the breaker has not opened yet.
+	defaultRetryAfter = 5 * time.Second
+)
+
 func New(baseURL string, log *zap.Logger) *Client {
-	return &Client{
+	c := &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		log:     log,
 		http:    &http.Client{Timeout: 2 * time.Second},
 	}
+	if c.baseURL != "" {
+		c.brk = breaker.New(defaultBreakerFailures, defaultBreakerCooldown)
+	}
+	return c
+}
+
+// WithBreaker sets the breaker's threshold and cooldown.
+func (c *Client) WithBreaker(failures int, cooldown time.Duration) *Client {
+	if c.Enabled() {
+		c.brk = breaker.New(failures, cooldown)
+	}
+	return c
+}
+
+// Breaker is the client's circuit breaker (nil when carta-svc is not
+// configured), for state logs and metrics.
+func (c *Client) Breaker() *breaker.Breaker {
+	if c == nil {
+		return nil
+	}
+	return c.brk
+}
+
+// RetryAfter is how long a write refused as carta_unavailable should wait:
+// the rest of the breaker's cooldown when it is open, else a short default.
+func (c *Client) RetryAfter() time.Duration {
+	if c != nil && c.brk != nil {
+		if d := c.brk.RetryAfter(); d > 0 {
+			return d
+		}
+	}
+	return defaultRetryAfter
 }
 
 func NewWithExchanger(baseURL string, log *zap.Logger, ex *idenv.Exchanger) *Client {
@@ -120,7 +169,10 @@ func NewWithExchanger(baseURL string, log *zap.Logger, ex *idenv.Exchanger) *Cli
 // closed on writes (decision 21 Oct 2026).
 func (c *Client) Enabled() bool { return c != nil && c.baseURL != "" }
 
-func (c *Client) Evaluate(ctx context.Context, principalID, tenantID, legalEntityID, ipAddress, actionRequested, resourceSensitivity string) *Assessment {
+//
+// timezone is the tenant's IANA zone from the registry (empty or unknown:
+// UTC), so carta-svc's off-hours factor means the tenant's night.
+func (c *Client) Evaluate(ctx context.Context, principalID, tenantID, legalEntityID, ipAddress, actionRequested, timezone, resourceSensitivity string) *Assessment {
 	if c == nil || c.baseURL == "" {
 		return nil
 	}
@@ -135,7 +187,7 @@ func (c *Client) Evaluate(ctx context.Context, principalID, tenantID, legalEntit
 			IsKnownLocation:     assumeKnownLocation,
 			ResourceSensitivity: resourceSensitivity,
 			ActionRequested:     actionRequested,
-			TimeOfDayHour:       time.Now().UTC().Hour(),
+			TimeOfDayHour:       localHour(time.Now(), timezone),
 		},
 	})
 	if err != nil {
@@ -155,22 +207,51 @@ func (c *Client) Evaluate(ctx context.Context, principalID, tenantID, legalEntit
 		idenv.Forward(ctx, req)
 	}
 
+	// Open breaker: carta-svc has just failed repeatedly, so skip it now
+	// rather than wait out the timeout again. The caller treats this exactly
+	// like an unreachable carta-svc (writes fail closed, reads open).
+	if c.brk != nil && !c.brk.Allow() {
+		return nil
+	}
+
 	resp, err := c.http.Do(req)
 	if err != nil {
+		c.brk.Failure()
 		c.log.Warn("carta-svc unreachable — proceeding without a risk assessment", zap.Error(err))
 		return nil
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		// 5xx is carta-svc failing; a 4xx is it answering (and refusing this
+		// request), which says nothing against its availability.
+		if resp.StatusCode >= 500 {
+			c.brk.Failure()
+		} else {
+			c.brk.Success()
+		}
 		c.log.Warn("carta-svc returned an unexpected status", zap.Int("status", resp.StatusCode))
 		return nil
 	}
 
 	var out Assessment
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		c.brk.Failure()
 		c.log.Warn("carta-svc response unreadable", zap.Error(err))
 		return nil
 	}
+	c.brk.Success()
 	return &out
+}
+
+// localHour is now's hour in the named IANA zone, or in UTC when the zone is
+// empty or unknown (a registry value the gateway cannot load must not make a
+// request look more or less risky than UTC scoring would).
+func localHour(now time.Time, timezone string) int {
+	if timezone != "" {
+		if loc, err := time.LoadLocation(timezone); err == nil {
+			return now.In(loc).Hour()
+		}
+	}
+	return now.UTC().Hour()
 }

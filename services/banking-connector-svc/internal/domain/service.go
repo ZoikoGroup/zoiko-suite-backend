@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"zoiko.io/banking-connector-svc/internal/exact"
+
 	"errors"
 	"strings"
 	"time"
@@ -223,6 +225,21 @@ const (
 
 var ErrInvalidConnectionTransition = errors.New("bank connection is not in a state that permits this action")
 
+// ErrConnectionRevoked is the invalid transition whose cause is that the
+// connection is REVOKED, a terminal state (TR-18b2b, B18). It still matches
+// ErrInvalidConnectionTransition under errors.Is, so a caller that only knows
+// the general error keeps working; the handler answers it as the Banking §4
+// CONNECTION_REVOKED problem.
+var ErrConnectionRevoked error = connectionRevokedError{}
+
+type connectionRevokedError struct{}
+
+func (connectionRevokedError) Error() string {
+	return "bank connection is REVOKED; a revoked connection cannot be used or reactivated"
+}
+
+func (connectionRevokedError) Unwrap() error { return ErrInvalidConnectionTransition }
+
 // BankRegionPolicy is one tenant+legal-entity-scoped allowed-region entry
 // (migration 006). A legal entity with zero policy rows has no configured
 // restriction; IsRegionAllowed treats that as unrestricted rather than
@@ -246,15 +263,15 @@ var (
 )
 
 type BankStatement struct {
-	StatementID      string    `json:"statement_id"`
-	ConnectionID     string    `json:"connection_id"`
-	TenantID         string    `json:"tenant_id"`
-	StatementFormat  string    `json:"statement_format"`
-	StatementDate    time.Time `json:"statement_date"`
-	OpeningBalance   float64   `json:"opening_balance"`
-	ClosingBalance   float64   `json:"closing_balance"`
-	TransactionCount int       `json:"transaction_count"`
-	IngestedAt       time.Time `json:"ingested_at"`
+	StatementID      string        `json:"statement_id"`
+	ConnectionID     string        `json:"connection_id"`
+	TenantID         string        `json:"tenant_id"`
+	StatementFormat  string        `json:"statement_format"`
+	StatementDate    time.Time     `json:"statement_date"`
+	OpeningBalance   exact.Decimal `json:"opening_balance"`
+	ClosingBalance   exact.Decimal `json:"closing_balance"`
+	TransactionCount int           `json:"transaction_count"`
+	IngestedAt       time.Time     `json:"ingested_at"`
 
 	// BNK-03 ingestion evidence. These are part of the statement's
 	// authoritative record, not handler-local bookkeeping: a caller that
@@ -293,10 +310,10 @@ type CreateConnectionRequest struct {
 }
 
 type IngestStatementRequest struct {
-	ConnectionID    string    `json:"connection_id"`
-	StatementFormat string    `json:"statement_format"`
-	StatementDate   time.Time `json:"statement_date"`
-	OpeningBalance  float64   `json:"opening_balance"`
-	ClosingBalance  float64   `json:"closing_balance"`
-	RawContent      string    `json:"raw_content"`
+	ConnectionID    string        `json:"connection_id"`
+	StatementFormat string        `json:"statement_format"`
+	StatementDate   time.Time     `json:"statement_date"`
+	OpeningBalance  exact.Decimal `json:"opening_balance"`
+	ClosingBalance  exact.Decimal `json:"closing_balance"`
+	RawContent      string        `json:"raw_content"`
 }

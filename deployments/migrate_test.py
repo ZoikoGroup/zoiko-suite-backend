@@ -64,5 +64,45 @@ class Services(unittest.TestCase):
             self.assertTrue(migrate.files(d), f"{db}: no *.up.sql in {d}")
 
 
+# Two migrations sharing a number are the residue of merging branches that each added one. Every runner here
+# (init-db.sh, migrate.py, deployments/supabase) records a migration by its FULL filename and applies files in byte
+# order of the filename, so a shared number is deterministic and safe -- and renaming either file would be the hazard:
+# every tracked database would see the new name as pending and run its DDL a second time. The existing pairs therefore
+# stay as they are, frozen here; a NEW shared number fails, so the next merge renumbers before it lands.
+KNOWN_DUPLICATE_NUMBERS = {
+    "access-control-svc": {"000017": 2, "000018": 2, "000019": 2, "000020": 2, "000022": 2, "000023": 2, "000024": 3, "000025": 3, "000026": 3, "000027": 2, "000046": 2, "000047": 2, "000048": 2, "000049": 2, "000050": 2, "000051": 2, "000052": 2},
+    "accounts-receivable-svc": {"000006": 2},
+    "ai-governance-svc": {"000005": 2, "000006": 2},
+    "authorization-svc": {"000037": 2, "000038": 2},
+    "counterparty-management-svc": {"000002": 2},
+    "financial-close-svc": {"000015": 2},
+    "general-ledger-svc": {"000006": 2, "000029": 2, "000030": 2, "000031": 2, "000032": 2},
+    "identity-context-svc": {"000012": 2, "000013": 2, "000016": 2, "000017": 2, "000018": 2, "000020": 2},
+    "jurisdiction-rules-svc": {"000005": 2, "000006": 2, "000007": 2, "000008": 2, "000009": 2, "000032": 2},
+    "notification-svc": {"000015": 2, "000016": 2, "000017": 2, "000018": 2, "000019": 2, "000020": 2, "000021": 2, "000022": 2, "000023": 2, "000024": 2, "000032": 2, "000034": 2},
+    "policy-svc": {"000003": 2, "000009": 2},
+    "privacy-transfer-svc": {"000005": 2, "000006": 2},
+    "reconciliation-intelligence-svc": {"000007": 2},
+    "tenant-entity-registry-svc": {"000014": 2},
+}
+
+
+class Numbering(unittest.TestCase):
+    def test_no_new_duplicate_migration_numbers(self):
+        import collections
+        import re
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "services")
+        for svc in sorted(os.listdir(root)):
+            d = os.path.join(root, svc, "deployments", "migrations")
+            if not os.path.isdir(d):
+                continue
+            counts = collections.Counter(
+                m.group(1) for f in os.listdir(d) for m in [re.match(r"^(\d+)_.*\.up\.sql$", f)] if m)
+            known = KNOWN_DUPLICATE_NUMBERS.get(svc, {})
+            for number, n in counts.items():
+                if n > 1:
+                    self.assertEqual(n, known.get(number), f"{svc}: {n} migrations numbered {number}; give the new one the next free number")
+
+
 if __name__ == "__main__":
     unittest.main()

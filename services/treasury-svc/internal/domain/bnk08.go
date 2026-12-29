@@ -39,16 +39,22 @@ func OldestBankBalanceAsOf(lines []CashPositionAccountLine) (oldest time.Time, o
 // CashPositionStale is "stale is derived from source freshness, not
 // operator choice", evaluated at now rather than frozen at calculation:
 // true when the calculation itself found a stale or missing bank balance,
-// or when the oldest bank balance it composed has since aged past
-// BankBalanceStalenessThreshold. A snapshot calculated and published from
-// fresh balances therefore becomes stale as those balances age, instead of
-// being served as current indefinitely.
+// or when any bank balance it composed is not current at now
+// (BankBalanceStale: aged to BankBalanceStalenessThreshold, or dated after
+// now). A snapshot calculated and published from fresh balances therefore
+// becomes stale as those balances age, instead of being served as current
+// indefinitely. Every balance is judged, not only the oldest: a balance
+// dated in the future is never the oldest.
 func CashPositionStale(staleAtCalculation bool, lines []CashPositionAccountLine, now time.Time) bool {
 	if staleAtCalculation {
 		return true
 	}
-	oldest, ok := OldestBankBalanceAsOf(lines)
-	return ok && now.Sub(oldest) > BankBalanceStalenessThreshold
+	for _, l := range lines {
+		if BankBalanceStale(l.AsOfTimestamp, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // CanPublishCashPosition additionally requires !HasStaleComponent at the
@@ -73,6 +79,11 @@ type CashPositionAccountLine struct {
 	AccountName   string    `json:"account_name"`
 	Balance       Decimal   `json:"balance"`
 	AsOfTimestamp time.Time `json:"as_of_timestamp"`
+	// Currency is Balance's currency (TR-08; empty on positions calculated
+	// before, which counted the reporting currency only). Translation is set
+	// when it is not the reporting currency.
+	Currency    string           `json:"currency,omitempty"`
+	Translation *LineTranslation `json:"translation,omitempty"`
 }
 
 // CashPositionSnapshot is BNK-08's real persisted entity.
@@ -83,7 +94,10 @@ type CashPositionSnapshot struct {
 	ReportingCurrency string    `json:"reporting_currency"`
 	AsOfTimestamp     time.Time `json:"as_of_timestamp"`
 
-	BankBalance          Decimal `json:"bank_balance"`
+	BankBalance Decimal `json:"bank_balance"`
+	// RestrictedAmount (TR-09, directive T12) is the governed sum of the
+	// entity's account restrictions in force at the position's as-of date
+	// (see store.entityRestrictions), not a figure the caller sent.
 	RestrictedAmount     Decimal `json:"restricted_amount"`
 	PendingAPCommitments Decimal `json:"pending_ap_commitments"`
 	PayrollObligations   Decimal `json:"payroll_obligations"`
@@ -92,6 +106,26 @@ type CashPositionSnapshot struct {
 
 	FXRateVersion    string                    `json:"fx_rate_version,omitempty"`
 	AccountBreakdown []CashPositionAccountLine `json:"account_breakdown"`
+
+	// TR-08 (directive T11): the translation rule, the native totals of every
+	// account counted or excluded, the balances excluded because they could
+	// not be translated (TranslationPartial: the position cannot be
+	// published), and the rounded total minus its rounded lines.
+	TranslationPolicyVersion    string                 `json:"translation_policy_version,omitempty"`
+	NativeBankTotals            map[string]Decimal     `json:"native_bank_totals,omitempty"`
+	TranslationExclusions       []TranslationExclusion `json:"translation_exclusions"`
+	TranslationPartial          bool                   `json:"translation_partial"`
+	TranslationRoundingResidual Decimal                `json:"translation_rounding_residual,omitempty"`
+
+	// RestrictionsUnknown (TR-09): an account in the position has no
+	// approved restriction attestation in force, so RestrictedAmount may
+	// be short of the truth. The position is partial and cannot be
+	// published.
+	RestrictionsUnknown bool `json:"restrictions_unknown"`
+	// DeclaredRestrictedAmount is the restricted_amount the caller sent, if
+	// any: kept as non-authoritative metadata while callers move to the
+	// governed records (directive T12). It is in no figure above.
+	DeclaredRestrictedAmount Decimal `json:"declared_restricted_amount,omitempty"`
 
 	Status string `json:"status"`
 	// EffectiveStatus is Status, except PUBLISHED becomes "STALE" (never
@@ -111,14 +145,14 @@ type CashPositionSnapshot struct {
 	CreatedAt               time.Time `json:"created_at"`
 }
 
-// CalculateCashPositionParams. RestrictedAmount is the one
-// configuration-pending input — see this file's package doc: the
-// classification SOURCE isn't decided by this wave, only the exclusion
-// arithmetic (AvailableCash = BankBalance - RestrictedAmount - AP -
-// Payroll - Tax) is real here.
+// CalculateCashPositionParams. The restricted amount is not an input: the
+// store derives it from the governed restriction records (TR-09) and
+// computes AvailableCash = BankBalance - Restricted - AP - Payroll - Tax.
+// DeclaredRestrictedAmount is what the caller sent, if anything, recorded
+// as non-authoritative metadata only.
 type CalculateCashPositionParams struct {
 	TenantID, LegalEntityID, ReportingCurrency string
-	RestrictedAmount                           Decimal
+	DeclaredRestrictedAmount                   Decimal
 	CorrelationID                              string
 	ActorPrincipalID                           string
 }
@@ -137,6 +171,9 @@ type CashPositionCalculation struct {
 	HasStaleComponent    bool
 	AsOfTimestamp        time.Time
 	FXRateVersion        string
+	// Translation (TR-08) is nil only for callers that compose a single
+	// currency; the store then counts the reporting currency alone.
+	Translation *CashTranslation
 }
 
 // RefreshCashPositionParams recalculates and, if PriorSnapshotID is set,
@@ -164,6 +201,10 @@ var (
 	// PublishCashPositionSnapshot: a snapshot with a stale component
 	// cannot be marked authoritative — recalculate first.
 	ErrCashPositionStaleCannotPublish = errorString("cash position snapshot has a stale component and cannot be published as current")
+	// ErrCashPositionRestrictionsUnknown (TR-09): a position over an account
+	// whose restrictions are not attested is partial; it cannot be marked
+	// authoritative. Record the attestation, then recalculate.
+	ErrCashPositionRestrictionsUnknown = errorString("cash position snapshot includes an account whose restrictions are not known and cannot be published")
 	// ErrCashPositionScopeMismatch: a snapshot can only be superseded by a
 	// different, live snapshot for the same legal entity and reporting
 	// currency — never by one for another entity, which would let a

@@ -17,14 +17,23 @@ import (
 
 // ── WFP-07: payroll payment instruction fingerprint verification ────────────
 
-type stubPayroll struct{ err error }
+type stubPayroll struct {
+	err     error
+	subject *domain.AuthorizedSubject
+}
 
-func (p *stubPayroll) VerifyInstructionFingerprint(_ context.Context, _, _, _ string) error {
-	return p.err
+func (p *stubPayroll) AuthorizedInstructionSubject(_ context.Context, _, _, _ string) (*domain.AuthorizedSubject, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
+	if p.subject != nil {
+		return p.subject, nil
+	}
+	return testSubject(), nil
 }
 
 func newPayrollRouter(payroll clients.PayrollClient) chi.Router {
-	h := handler.New(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, &stubAuthorization{}, zap.NewNop()).WithCurrency(&stubCurrency{})
+	h := handler.New(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, &stubAuthorization{}, zap.NewNop()).WithStubProviderAllowed(true).WithCurrency(&stubCurrency{})
 	if payroll != nil {
 		h.WithPayroll(payroll)
 	}

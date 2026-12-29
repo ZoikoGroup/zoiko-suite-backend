@@ -1,0 +1,55 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.became-posting-overdue (treasury-svc, schema 1.0.0). TR-05b3 (ZS-FIN-CTO-002 T8 'alert overdue correction'): a settled cross-entity transfer was still not posted, paired and completed TREASURY_POSTING_OVERDUE_AFTER after treasury recorded its settlement. Emitted once per settlement of the transfer; actor system:treasury-svc:posting-resumer. A notice only: it changes nothing, and the transfer's close blocker (financial-close TR-05c4) is what holds the close. Envelope legalentityid is the paying (source) entity.",
+  "properties": {
+    "attempts": {
+      "description": "How many times the posting resumer has attempted it so far.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "last_attempt_at": {
+      "description": "When the posting resumer last attempted it (RFC 3339). Absent when it never has (a tenant still forwarding a person's principal is attempted and held as forwarding_tenant).",
+      "type": "string"
+    },
+    "last_outcome": {
+      "description": "How the last attempt ended, for example bank_value_date_required, leg_value_dates_differ, accounting_period_not_open, ledger_refused, intercompany_refused, workload_identity_refused, workload_identity_unavailable, forwarding_tenant, unavailable. Absent when it was never attempted.",
+      "type": "string"
+    },
+    "overdue_after_seconds": {
+      "description": "The threshold it passed (TREASURY_POSTING_OVERDUE_AFTER), in seconds.",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "overdue_since": {
+      "description": "When treasury recorded the transfer's settlement (RFC 3339), from which the threshold is counted: a settlement reported late is not overdue before treasury could act on it. For a transfer settled before treasury-svc migration 000038, its settlement.",
+      "type": "string"
+    },
+    "settled_at": {
+      "type": "string"
+    },
+    "status": {
+      "description": "The transfer's status when alerted: SUBMITTED (journal not posted), LEDGER_POSTED (not paired) or INTERCOMPANY_PAIRED (not completed).",
+      "enum": [
+        "SUBMITTED",
+        "LEDGER_POSTED",
+        "INTERCOMPANY_PAIRED"
+      ],
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "transfer_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "attempts",
+    "overdue_after_seconds",
+    "overdue_since",
+    "settled_at",
+    "status",
+    "tenant_id",
+    "transfer_id"
+  ],
+  "type": "object"
+}

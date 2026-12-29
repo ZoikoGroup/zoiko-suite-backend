@@ -373,14 +373,8 @@ func insertRuleEvent(ctx context.Context, t pgx.Tx, tenant, id string, ev kernel
 
 // InsertRuleSet implements kernel.Repo.
 func (r *KernelRepo) InsertRuleSet(ctx context.Context, x *kernel.RuleSet, ev kernel.RuleEvent, out kernel.OutEvent) error {
-	content, _ := json.Marshal(x.Content)
-	pack, _ := json.Marshal(x.TestPack)
 	return kernelErr(r.tx(ctx, x.TenantID, func(t pgx.Tx) error {
-		if _, err := t.Exec(ctx, `INSERT INTO posting_rule_sets (posting_rule_set_id, tenant_id, name, domain, event_type, book_type, accounting_framework_id, version, status,
-			effective_from, effective_to, content, content_hash, test_pack, test_pack_id, source_authority_refs, created_by, row_version, created_at, updated_at, jurisdiction)
-			VALUES ($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`, x.RuleSetID, x.TenantID, x.Name, x.Domain, x.EventType, x.BookType,
-			x.FrameworkID, x.Version, x.Status, x.EffectiveFrom, dateOrNil(x.EffectiveTo), content, x.ContentHash, pack, x.TestPackID, jsonOrNil(x.SourceAuthority),
-			x.CreatedBy, x.RowVersion, x.CreatedAt, x.UpdatedAt, x.Jurisdiction); err != nil {
+		if _, err := t.Exec(ctx, insertRuleSetSQL, ruleSetArgs(x.TenantID, x)...); err != nil {
 			return err
 		}
 		if err := insertRuleEvent(ctx, t, x.TenantID, x.RuleSetID, ev); err != nil {
@@ -388,6 +382,64 @@ func (r *KernelRepo) InsertRuleSet(ctx context.Context, x *kernel.RuleSet, ev ke
 		}
 		return r.enqueue(ctx, t, x.TenantID, out)
 	}))
+}
+
+// insertRuleSetSQL and ruleSetArgs are shared by InsertRuleSet and InstantiateRuleSets, so a column added to one is added to both.
+const insertRuleSetSQL = `INSERT INTO posting_rule_sets (posting_rule_set_id, tenant_id, name, domain, event_type, book_type, accounting_framework_id, version, status,
+	effective_from, effective_to, content, content_hash, test_pack, test_pack_id, source_authority_refs, created_by, row_version, created_at, updated_at, jurisdiction)
+	VALUES ($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`
+
+func ruleSetArgs(tenant string, x *kernel.RuleSet) []any {
+	content, _ := json.Marshal(x.Content)
+	pack, _ := json.Marshal(x.TestPack)
+	return []any{x.RuleSetID, tenant, x.Name, x.Domain, x.EventType, x.BookType, x.FrameworkID, x.Version, x.Status, x.EffectiveFrom, dateOrNil(x.EffectiveTo),
+		content, x.ContentHash, pack, x.TestPackID, jsonOrNil(x.SourceAuthority), x.CreatedBy, x.RowVersion, x.CreatedAt, x.UpdatedAt, x.Jurisdiction}
+}
+
+// InstantiateRuleSets implements kernel.Repo. ON CONFLICT DO NOTHING, not a caught unique violation: a failed statement aborts the
+// whole Postgres transaction, and the pack must go on to its next rule set. A concurrent instantiation of the same pack waits on
+// the conflicting row, then finds the committed one and compares it.
+func (r *KernelRepo) InstantiateRuleSets(ctx context.Context, tenant string, sets []kernel.RuleSet, same func(stored, wanted *kernel.RuleSet) error,
+	events func(*kernel.RuleSet) (kernel.RuleEvent, kernel.OutEvent)) (bool, error) {
+	created := false
+	err := r.tx(ctx, tenant, func(t pgx.Tx) error {
+		for i := range sets {
+			x := &sets[i]
+			var id string
+			e := t.QueryRow(ctx, insertRuleSetSQL+` ON CONFLICT ON CONSTRAINT posting_rule_sets_version DO NOTHING RETURNING posting_rule_set_id::text`,
+				ruleSetArgs(tenant, x)...).Scan(&id)
+			switch {
+			case e == nil:
+				// inserted: its history and its announcement go in this same transaction
+				created = true
+				ev, out := events(x)
+				if err := insertRuleEvent(ctx, t, tenant, x.RuleSetID, ev); err != nil {
+					return err
+				}
+				if err := r.enqueue(ctx, t, tenant, out); err != nil {
+					return err
+				}
+			case errors.Is(e, pgx.ErrNoRows):
+				// the name and version exist in the tenant: the same rule set is reused, another one refuses the whole pack
+				var stored kernel.RuleSet
+				if err := scanRule(t.QueryRow(ctx, `SELECT `+ruleCols+` FROM posting_rule_sets WHERE tenant_id = $1::uuid AND name = $2 AND version = $3`,
+					tenant, x.Name, x.Version), &stored); err != nil {
+					return err
+				}
+				if err := same(&stored, x); err != nil {
+					return err
+				}
+				*x = stored
+			default:
+				return e
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, kernelErr(err)
+	}
+	return created, nil
 }
 
 // GetRuleSet implements kernel.Repo.

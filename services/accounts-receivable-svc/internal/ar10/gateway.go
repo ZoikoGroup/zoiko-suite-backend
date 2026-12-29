@@ -26,7 +26,7 @@ func (e *GatewayRejected) Error() string {
 	return fmt.Sprintf("payment gateway rejected (%d): %s", e.Status, e.Msg)
 }
 
-// PrepareInput is the durable payment instruction. Amount crosses the legacy float64 wire boundary only inside the HTTP client.
+// PrepareInput is the durable payment instruction. Amount reaches the adapter as exact decimal text (tracker PY-07).
 type PrepareInput struct {
 	LegalEntityID    string
 	SourceReference  string // the refund id: the adapter allows one unresolved attempt per source reference
@@ -37,7 +37,13 @@ type PrepareInput struct {
 	Currency         string
 	PaymentReference string
 	ExecutionDate    time.Time
+	// ApprovedHash is the refund's approved binding hash. The adapter re-reads the refund (getRefundPaymentSubject) and binds the
+	// attempt to the approved subject under authorization source ACCOUNTS_RECEIVABLE_SVC (tracker PY-01).
+	ApprovedHash string
 }
+
+// AuthorizationSourceReceivables names this service to the adapter's authorization check (tracker PY-01).
+const AuthorizationSourceReceivables = "ACCOUNTS_RECEIVABLE_SVC"
 
 // Attempt is the BNK-06 external attempt. AttemptID is the durable external_attempt_id (never a request id).
 type Attempt struct {
@@ -79,12 +85,16 @@ type prepareWire struct {
 	SourceReference      string
 	PayerAccountRef      string
 	PayeeRef             string
-	Amount               float64
+	Amount               kit.Amount // exact decimal text as a JSON string, never a float64 (tracker PY-07)
 	Currency             string
 	ExecutionDate        time.Time
 	PaymentReference     string
 	PayerAccountVerified bool
 	IdempotencyKey       string
+	// PY-01: the adapter re-reads the refund named by AuthorizationID and binds the attempt to its approved subject.
+	AuthorizationSource      string
+	AuthorizationID          string
+	AuthorizationFingerprint string
 }
 
 type attemptWire struct {
@@ -116,9 +126,10 @@ func (g *HTTPGateway) decodeAttempt(status int, body []byte, ok ...int) (*Attemp
 // unanswered is unavailable (safe to retry: the adapter is idempotent on the key).
 func (g *HTTPGateway) PrepareAttempt(ctx context.Context, c kit.Caller, in PrepareInput) (*Attempt, error) {
 	wire := prepareWire{LegalEntityID: in.LegalEntityID, SourceReference: in.SourceReference, PayerAccountRef: in.PayerAccountRef, PayeeRef: in.PayeeRef,
-		Amount: in.Amount.Float(), Currency: in.Currency, ExecutionDate: in.ExecutionDate, PaymentReference: in.PaymentReference,
+		Amount: in.Amount, Currency: in.Currency, ExecutionDate: in.ExecutionDate, PaymentReference: in.PaymentReference,
 		PayerAccountVerified: true, // the adapter independently verifies the payer account with treasury-svc; this is its required attestation flag
-		IdempotencyKey:       in.IdempotencyKey}
+		IdempotencyKey:       in.IdempotencyKey,
+		AuthorizationSource:  AuthorizationSourceReceivables, AuthorizationID: in.SourceReference, AuthorizationFingerprint: in.ApprovedHash}
 	status, body, err := g.init.Do(ctx, c.SvcCaller(), "POST", "/bnk06/attempts/", wire)
 	if err != nil {
 		return nil, ErrGatewayUnavailable

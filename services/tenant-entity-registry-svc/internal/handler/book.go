@@ -44,12 +44,12 @@ func registerBookRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/books", h.CreateAccountingBook)
-	r.Get("/books", h.ListGroupBooks)
-	r.Get("/entities/{entityID}/books", h.ListEntityBooks)
-	r.Get("/books/{bookID}", h.GetAccountingBook)
-	r.Get("/books/{bookID}/as-of", h.GetBookAsOf)
-	r.Get("/books/{bookID}/posting-eligibility", h.GetBookPostingEligibility)
-	r.Get("/books/{bookID}/basis", h.ExplainBookBasis)
+	r.With(h.masterDataReadGate).Get("/books", h.ListGroupBooks)
+	r.With(h.masterDataReadGate).Get("/entities/{entityID}/books", h.ListEntityBooks)
+	r.With(h.masterDataReadGate).Get("/books/{bookID}", h.GetAccountingBook)
+	r.With(h.masterDataReadGate).Get("/books/{bookID}/as-of", h.GetBookAsOf)
+	r.With(h.masterDataReadGate).Get("/books/{bookID}/posting-eligibility", h.GetBookPostingEligibility)
+	r.With(h.masterDataReadGate).Get("/books/{bookID}/basis", h.ExplainBookBasis)
 	r.Post("/books/{bookID}/basis", h.AmendBookBasis)
 	r.Post("/books/{bookID}:activate", h.bookStatus(domain.BookActive))
 	r.Post("/books/{bookID}:suspend-posting", h.bookStatus(domain.BookPostingSuspended))

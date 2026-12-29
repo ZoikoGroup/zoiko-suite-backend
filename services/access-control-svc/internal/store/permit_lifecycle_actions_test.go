@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000089 registers the three permit lifecycle actions enforced by filing-tracker-svc. They are
+// Migration 000103 registers the three permit lifecycle actions enforced by filing-tracker-svc. They are
 // deny-by-default and each sits in its own template, so the maker, the approver, the verifier and Legal stay apart.
 
-func TestMigration000089_PermitLifecycleActionsDenyByDefaultAndSplit(t *testing.T) {
+func TestMigration000103_PermitLifecycleActionsDenyByDefaultAndSplit(t *testing.T) {
 	ctx := context.Background()
 	var n int
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM permission_definitions
@@ -35,9 +35,9 @@ func TestMigration000089_PermitLifecycleActionsDenyByDefaultAndSplit(t *testing.
 	require.Equal(t, 5, n)
 }
 
-func TestMigration000089_DownRemovesOnlyItsOwn(t *testing.T) {
+func TestMigration000103_DownRemovesOnlyItsOwn(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000089_register_permit_lifecycle_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000103_register_permit_lifecycle_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)

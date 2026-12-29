@@ -62,6 +62,7 @@ func (m *Module) Register(r chi.Router) {
 	}{
 		{"getRefund", m.getRefund},
 		{"getRefundPaymentStatus", m.getRefundPaymentStatus},
+		{"getRefundPaymentSubject", m.getRefundPaymentSubject},
 		{"getWriteOff", m.getWriteOff},
 		{"getAvailableActions", m.getAvailableActions},
 		{"getRefundWriteOffHistory", m.getHistory},

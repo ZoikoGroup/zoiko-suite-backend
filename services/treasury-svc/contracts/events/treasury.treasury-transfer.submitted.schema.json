@@ -1,8 +1,24 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.submitted (treasury-svc, schema 1.0.0). OBSERVED contract inferred from 8 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.submitted (treasury-svc, schema 1.1.0). OBSERVED contract inferred from 8 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it. 1.1.0 (tracker TR-15b4b, ZS-FIN-CTO-003 Q4, SPEC_DEVIATIONS B54): carries rail_calendar and value_date; one event per maker-checker cycle, so a resubmitted transfer's events keep every cycle's calendar.",
   "properties": {
     "payment_attempt_id": {
       "type": "string"
+    },
+    "rail_calendar": {
+      "description": "The certified bank and rail calendar profile (banking-connector-svc B19) in force when the payment was released: the value date was today in the rail's time zone, before its cut-off, value date guaranteed. It may be a profile that superseded the approval's.",
+      "type": "object",
+      "properties": {
+        "profile_id": {
+          "type": "string"
+        },
+        "profile_digest": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile_id",
+        "profile_digest"
+      ]
     },
     "status": {
       "type": "string"
@@ -12,13 +28,20 @@
     },
     "transfer_id": {
       "type": "string"
+    },
+    "value_date": {
+      "description": "The transfer's requested value date (YYYY-MM-DD), the date the rail calendar was asked about; a refused date is never moved.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
     }
   },
   "required": [
     "payment_attempt_id",
+    "rail_calendar",
     "status",
     "tenant_id",
-    "transfer_id"
+    "transfer_id",
+    "value_date"
   ],
   "type": "object"
 }

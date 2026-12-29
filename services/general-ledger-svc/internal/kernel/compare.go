@@ -73,11 +73,11 @@ func CompareBooks(tr *Trace) *BookComparison {
 		}
 		for k, v := range net {
 			if v.Sign() != 0 {
-				bc.Net[k] = v.FloatString(2)
+				bc.Net[k] = money(v)
 				accounts[k] = true
 			}
 		}
-		bc.TotalDebit = td.FloatString(2)
+		bc.TotalDebit = money(td)
 		out.Books = append(out.Books, bc)
 	}
 	sort.Slice(out.Books, func(i, j int) bool { return out.Books[i].BookCode < out.Books[j].BookCode })

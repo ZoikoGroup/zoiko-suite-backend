@@ -10,11 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000090 registers the one new action of the obligation dispute Q8 work: recording a successor decision that
+// Migration 000104 registers the one new action of the obligation dispute Q8 work: recording a successor decision that
 // corrects a finalised dispute decision. It is deny-by-default, has its own template, and is not bundled with the
 // existing dispute actions (the right to resolve a case is not the right to rewrite a decision).
 
-func TestMigration000090_SuccessorActionDenyByDefaultAndSeparateFromResolve(t *testing.T) {
+func TestMigration000104_SuccessorActionDenyByDefaultAndSeparateFromResolve(t *testing.T) {
 	ctx := context.Background()
 	var n int
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM permission_definitions
@@ -34,9 +34,9 @@ func TestMigration000090_SuccessorActionDenyByDefaultAndSeparateFromResolve(t *t
 	require.Equal(t, 0, n, "the template is not instantiated for anyone")
 }
 
-func TestMigration000090_DownRemovesOnlyItsOwn(t *testing.T) {
+func TestMigration000104_DownRemovesOnlyItsOwn(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000090_register_obligation_dispute_successor_action.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000104_register_obligation_dispute_successor_action.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)

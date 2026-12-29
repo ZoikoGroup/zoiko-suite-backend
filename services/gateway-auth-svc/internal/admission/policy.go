@@ -150,8 +150,16 @@ func contentEncoding(h http.Header) string {
 	return enc
 }
 
-// pathAPIVersion returns the "vN" first path segment, "" for an unversioned
-// path, and ok=false for a URI that cannot be parsed.
+// pathAPIVersion returns the path's "vN" segment, "" for an unversioned path,
+// and ok=false for a URI that cannot be parsed.
+//
+// The version is the FIRST segment on a tenant host (/v1/payments) and the
+// SECOND behind a service prefix (/evidence-requirements/v1/..., where
+// ForwardAuth runs before the prefix is stripped). Reading only the first
+// segment let every prefixed route through with any version at all:
+// /policy-svc/v2/policies was admitted (gateway walkthrough, 15 Dec 2026).
+// Nothing deeper is read, so an identifier that looks like a version
+// (/files/abc/v2) is never mistaken for one.
 func pathAPIVersion(uri string) (string, bool) {
 	if uri == "" {
 		return "", true
@@ -160,10 +168,11 @@ func pathAPIVersion(uri string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	seg := strings.SplitN(strings.TrimPrefix(u.Path, "/"), "/", 2)[0]
-	seg = strings.ToLower(seg)
-	if versionSegment.MatchString(seg) {
-		return seg, true
+	segs := strings.SplitN(strings.TrimPrefix(u.Path, "/"), "/", 3)
+	for i := 0; i < len(segs) && i < 2; i++ {
+		if seg := strings.ToLower(segs[i]); versionSegment.MatchString(seg) {
+			return seg, true
+		}
 	}
 	return "", true
 }

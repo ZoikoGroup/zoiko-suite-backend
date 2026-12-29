@@ -80,6 +80,10 @@ type Client struct {
 	TenantID string `json:"tenant_id,omitempty"`
 	Disabled bool   `json:"disabled,omitempty"`
 
+	// TenantScoped lets a certificate-authenticated workload ask for an envelope in a tenant that has enrolled it
+	// (client_credentials with tenant_id; TR-05d4a, workload_tenant.go).
+	TenantScoped bool `json:"tenant_scoped,omitempty"`
+
 	digest []byte
 }
 
@@ -230,6 +234,11 @@ func (r *Registry) Add(c Client) error {
 		}
 	default:
 		return fmt.Errorf("client %q: client_type must be public, confidential or workload", c.ClientID)
+	}
+	if c.TenantScoped {
+		if err := validTenantScoped(c); err != nil {
+			return err
+		}
 	}
 	if c.Allows(GrantAuthorizationCode) && len(c.RedirectURIs) == 0 {
 		return fmt.Errorf("client %q: authorization_code needs redirect_uris", c.ClientID)

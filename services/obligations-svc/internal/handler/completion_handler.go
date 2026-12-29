@@ -207,6 +207,17 @@ func (h *Handler) UpdateFilingStatus(w http.ResponseWriter, r *http.Request) {
 			"detail": "filing_status must be one of PENDING, IN_PREPARATION, SUBMITTED, ACCEPTED, REJECTED, WITHDRAWN"})
 		return
 	}
+	// SUBMITTED and CONFIRMED have named commands that record what makes them
+	// true: …/submit the submission reference, …/confirm the authority's
+	// confirmation reference. This route moved a filing to either with
+	// neither (live test 21 Dec 2026), the way the clock status alias points
+	// at its named commands.
+	if cmd, named := map[string]string{"SUBMITTED": "submit", "CONFIRMED": "confirm"}[req.FilingStatus]; named {
+		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "use_named_command",
+			"detail":  req.FilingStatus + " is reached through POST …/filing-requirements/{id}/" + cmd + ", which records its reference",
+			"command": "/" + cmd})
+		return
+	}
 	if (req.FilingStatus == "REJECTED" || req.FilingStatus == "WITHDRAWN") && strings.TrimSpace(req.Reason) == "" {
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "missing_field", "field": "reason",
 			"detail": "a rejection or withdrawal must record why"})
@@ -644,6 +655,9 @@ func (h *Handler) CreateMapping(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.LegalEntityID == "" {
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "missing_field", "field": "legal_entity_id"})
+		return
+	}
+	if refuseMalformedEntity(w, r, req.LegalEntityID) {
 		return
 	}
 	if req.EffectiveFrom.IsZero() {

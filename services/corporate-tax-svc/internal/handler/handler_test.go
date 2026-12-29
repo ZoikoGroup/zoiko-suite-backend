@@ -199,14 +199,16 @@ func TestSubmitCorporateTaxReturn(t *testing.T) {
 
 	// Create
 	createBody := domain.CreateTaxReturnRequest{
-		LegalEntityID:  "le-de-001",
-		JurisdictionID: "de",
-		FiscalYear:     2026,
-		GrossRevenue:   500_000,
-		TaxRatePercent: 15.0,
-		Currency:       "EUR",
-		EffectiveFrom:  "2026-01-01",
-		CreatedBy:      "cfo-01",
+		LegalEntityID:         "le-de-001",
+		JurisdictionID:        "de",
+		FiscalYear:            2026,
+		AccountingPeriodStart: "2026-01-01",
+		AccountingPeriodEnd:   "2026-12-31",
+		GrossRevenue:          500_000,
+		TaxRatePercent:        15.0,
+		Currency:              "EUR",
+		EffectiveFrom:         "2026-01-01",
+		CreatedBy:             "cfo-01",
 	}
 	wCreate := httptest.NewRecorder()
 	r.ServeHTTP(wCreate, buildRequest(http.MethodPost, "/v1/corporate-tax-returns", createBody))
@@ -234,14 +236,16 @@ func TestAssessCorporateTaxReturn(t *testing.T) {
 
 	// Create
 	createBody := domain.CreateTaxReturnRequest{
-		LegalEntityID:  "le-sg-001",
-		JurisdictionID: "sg",
-		FiscalYear:     2025,
-		GrossRevenue:   750_000,
-		TaxRatePercent: 17.0,
-		Currency:       "SGD",
-		EffectiveFrom:  "2025-01-01",
-		CreatedBy:      "finance-01",
+		LegalEntityID:         "le-sg-001",
+		JurisdictionID:        "sg",
+		FiscalYear:            2025,
+		AccountingPeriodStart: "2025-01-01",
+		AccountingPeriodEnd:   "2025-12-31",
+		GrossRevenue:          750_000,
+		TaxRatePercent:        17.0,
+		Currency:              "SGD",
+		EffectiveFrom:         "2025-01-01",
+		CreatedBy:             "finance-01",
 	}
 	wCreate := httptest.NewRecorder()
 	r.ServeHTTP(wCreate, buildRequest(http.MethodPost, "/v1/corporate-tax-returns", createBody))

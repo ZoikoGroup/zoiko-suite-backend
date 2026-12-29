@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000080 registers the two actions corporate-actions-svc enforces for parked outbox events and publishes
+// Migration 000094 registers the two actions corporate-actions-svc enforces for parked outbox events and publishes
 // OUTBOX_OPERATOR. Recovering events is an operator duty: no register preparer or decider template may hold it.
 
-func TestMigration000080_OutboxRecoveryActions(t *testing.T) {
+func TestMigration000094_OutboxRecoveryActions(t *testing.T) {
 	ctx := context.Background()
 	for action, risk := range map[string]string{"OUTBOX_PARKED_READ": "STANDARD", "OUTBOX_EVENT_REQUEUE": "HIGH"} {
 		var gotRisk, description string
@@ -38,9 +38,9 @@ func TestMigration000080_OutboxRecoveryActions(t *testing.T) {
 	require.Equal(t, 0, n)
 }
 
-func TestMigration000080_DownRemovesOwnActionsAndTemplate(t *testing.T) {
+func TestMigration000094_DownRemovesOwnActionsAndTemplate(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000080_register_outbox_recovery_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000094_register_outbox_recovery_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -52,6 +52,6 @@ func TestMigration000080_DownRemovesOwnActionsAndTemplate(t *testing.T) {
 	require.Equal(t, 0, n)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_templates WHERE template_code = 'OUTBOX_OPERATOR'`).Scan(&n))
 	require.Equal(t, 0, n)
-	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000079'`).Scan(&n))
-	require.Equal(t, 3, n, "000079's versions are untouched")
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000093'`).Scan(&n))
+	require.Equal(t, 3, n, "000093's versions are untouched")
 }

@@ -30,14 +30,14 @@ var legalServices = []string{
 }
 
 // candidateNames are the strings from the notes that are STILL not established code identifiers. The other five of the 11
-// (the S1/L17 approved set below) were approved by directive ZS-LEG-DEC-055 and registered by migration 000094 (and 000095).
+// (the S1/L17 approved set below) were approved by directive ZS-LEG-DEC-055 and registered by migration 000108 (and 000109).
 var candidateNames = []string{
 	"SHARE_FILING_CALLBACK_RECORD", // the callback route enforces no ACL action (signature plus workload identity); nothing to split
 	"LICENCE_DEADLINE_PREVIEW",     // read-only; already OBLIGATION_READ, which is separate from evaluate; nothing to split
 }
 
 // splitAliases098 are the six candidates verified as materially distinct from the broad action their route enforces today, and the four new
-// proposed actions of directive ZS-LEG-DEC-083 (E3/E4/D4/D5). Migration 000098 registers them, tier is a suggestion, granted to nothing.
+// proposed actions of directive ZS-LEG-DEC-083 (E3/E4/D4/D5). Migration 000112 registers them, tier is a suggestion, granted to nothing.
 var splitAliases098 = map[string]string{
 	"OBLIGATION_DISPUTE_DEADLINE_OVERRIDE": "CRITICAL", "OBLIGATION_DISPUTE_RECONCILE": "HIGH", "REGISTER_EVIDENCE_SUPERSEDE_APPROVE": "HIGH",
 	"SHARE_FILING_REVIEW": "HIGH", "SHARE_FILING_RESOLVE": "HIGH", "LICENCE_DEADLINE_EVALUATE": "HIGH",
@@ -45,12 +45,12 @@ var splitAliases098 = map[string]string{
 	"OBLIGATION_DISPUTE_ESCALATE_URGENT": "CRITICAL", "OBLIGATION_DISPUTE_REMEDY_FULFIL": "CRITICAL",
 }
 
-// approvedS1Names are the five candidates approved by directive S1/L17 (split material privileges) plus the approved quarantine list read (migration 000094), plus the historical evidence list read (migration 000095). Seven in all.
+// approvedS1Names are the five candidates approved by directive S1/L17 (split material privileges) plus the approved quarantine list read (migration 000108), plus the historical evidence list read (migration 000109). Seven in all.
 var approvedS1Names = []string{
 	"REGISTER_EVIDENCE_RESTRICT", "CONTRACT_JURISDICTION_CERTIFY", "CONTRACT_IMPORT",
 	"CONTRACT_HISTORICAL_EVIDENCE_INTAKE", "CONTRACT_HISTORICAL_EVIDENCE_REVIEW",
-	"OBLIGATION_DISPUTE_QUARANTINE_READ", // user-approved addition to migration 000094 (not one of the 11 candidates)
-	"CONTRACT_HISTORICAL_EVIDENCE_READ", // migration 000095
+	"OBLIGATION_DISPUTE_QUARANTINE_READ", // user-approved addition to migration 000108 (not one of the 11 candidates)
+	"CONTRACT_HISTORICAL_EVIDENCE_READ", // migration 000109
 }
 
 // notAuthorizationActions are uppercase tokens the scanner matches that are not authorization checks.
@@ -250,18 +250,18 @@ func TestNoTemplateGrantsAWildcard(t *testing.T) {
 	}
 }
 
-// The 21 voting, binding, execution and IP policy actions of migration 000085: each is granted only by the templates that
+// The 21 voting, binding, execution and IP policy actions of migration 000099: each is granted only by the templates that
 // migration created, and no template holds both sides of a maker-checker pair.
-func TestMigration000085TwentyOneActionsAreGrantedOnlyToTheirOwnTemplates(t *testing.T) {
+func TestMigration000099TwentyOneActionsAreGrantedOnlyToTheirOwnTemplates(t *testing.T) {
 	ms := upMigrations(t)
 	var m85 *migration
 	for i := range ms {
-		if strings.HasPrefix(ms[i].name, "000085_") {
+		if strings.HasPrefix(ms[i].name, "000099_") {
 			m85 = &ms[i]
 		}
 	}
 	if m85 == nil {
-		t.Fatal("migration 000085 not found")
+		t.Fatal("migration 000099 not found")
 	}
 	// Only the permission_definitions INSERT, not the template rows below it.
 	head := m85.text[:strings.Index(m85.text, "INSERT INTO role_templates")]
@@ -270,7 +270,7 @@ func TestMigration000085TwentyOneActionsAreGrantedOnlyToTheirOwnTemplates(t *tes
 		actions = append(actions, r[1])
 	}
 	if len(actions) != 21 {
-		t.Fatalf("migration 000085 registers %d actions, the directive reviews 21: %v", len(actions), actions)
+		t.Fatalf("migration 000099 registers %d actions, the directive reviews 21: %v", len(actions), actions)
 	}
 	ownTemplates := map[string]bool{}
 	for _, r := range tplRe.FindAllStringSubmatch(m85.text, -1) {
@@ -283,7 +283,7 @@ func TestMigration000085TwentyOneActionsAreGrantedOnlyToTheirOwnTemplates(t *tes
 		}
 		for _, g := range gr[a] {
 			if !ownTemplates[g.template] {
-				t.Errorf("%s is granted by template %s (migration %s), which is not one of migration 000085's own templates", a, g.template, g.migration)
+				t.Errorf("%s is granted by template %s (migration %s), which is not one of migration 000099's own templates", a, g.template, g.migration)
 			}
 		}
 	}
@@ -308,7 +308,7 @@ func TestMigration000085TwentyOneActionsAreGrantedOnlyToTheirOwnTemplates(t *tes
 }
 
 // Q4: AUDIT_POPULATION_WRITE/READ, SAMPLE_DESIGN_WRITE/READ and SAMPLE_EXECUTE stay deny-by-default: registered, granted
-// only by the three audit templates of migration 000084, never to an existing role, and execution is kept apart from design.
+// only by the three audit templates of migration 000098, never to an existing role, and execution is kept apart from design.
 func TestQ4AuditPermissionsRemainDenyByDefault(t *testing.T) {
 	ms := upMigrations(t)
 	reg := registered(ms)
@@ -316,16 +316,16 @@ func TestQ4AuditPermissionsRemainDenyByDefault(t *testing.T) {
 	audit := []string{"AUDIT_POPULATION_WRITE", "AUDIT_POPULATION_READ", "SAMPLE_DESIGN_WRITE", "SAMPLE_DESIGN_READ", "SAMPLE_EXECUTE"}
 	allowedTemplates := map[string]bool{"AUDIT_POPULATION_DESIGNER": true, "AUDIT_SAMPLE_DESIGNER": true, "AUDIT_SAMPLE_EXECUTOR": true}
 	for _, a := range audit {
-		if from := reg[a]; !strings.HasPrefix(from, "000084_") {
-			t.Errorf("%s registered by %q, want migration 000084", a, from)
+		if from := reg[a]; !strings.HasPrefix(from, "000098_") {
+			t.Errorf("%s registered by %q, want migration 000098", a, from)
 		}
 		for _, g := range gr[a] {
-			if !allowedTemplates[g.template] || !strings.HasPrefix(g.migration, "000084_") {
+			if !allowedTemplates[g.template] || !strings.HasPrefix(g.migration, "000098_") {
 				t.Errorf("%s is granted by template %s in %s: audit permissions are deny-by-default", a, g.template, g.migration)
 			}
 		}
 		for _, m := range ms {
-			if !strings.HasPrefix(m.name, "000084_") && strings.Contains(m.text, "'"+a+"'") {
+			if !strings.HasPrefix(m.name, "000098_") && strings.Contains(m.text, "'"+a+"'") {
 				t.Errorf("%s is mentioned by migration %s", a, m.name)
 			}
 		}
@@ -341,7 +341,7 @@ func TestQ4AuditPermissionsRemainDenyByDefault(t *testing.T) {
 	}
 }
 
-// The seven S1/L17 actions (000094 + 000095) are registered, and no template grants them together with a broad action: the broad actions
+// The seven S1/L17 actions (000108 + 000109) are registered, and no template grants them together with a broad action: the broad actions
 // REGISTER_EVIDENCE_RECORD, CONTRACT_CREATE and CONTRACT_REVIEW_DECIDE must not implicitly confer them.
 func TestApprovedS1ActionsAreRegisteredAndNotConferredByBroadActions(t *testing.T) {
 	ms := upMigrations(t)
@@ -377,7 +377,7 @@ func TestApprovedS1ActionsAreRegisteredAndNotConferredByBroadActions(t *testing.
 	}
 }
 
-// The eight PROPOSED actions of migrations 000096 (tenant-wide containment) and 000097 (cap-table certification) are registered with the
+// The eight PROPOSED actions of migrations 000110 (tenant-wide containment) and 000111 (cap-table certification) are registered with the
 // suggested tiers (suggestions only, not IAM-reviewed), each is granted only by its own templates, no template holds two privileged duties,
 // and the per-entity CONTAINMENT_SWITCH_* and OWNERSHIP_SNAPSHOT_CERTIFY actions are not conferred together with them.
 func TestProposedTenantWideContainmentAndCapTableCertificationActions(t *testing.T) {
@@ -395,8 +395,8 @@ func TestProposedTenantWideContainmentAndCapTableCertificationActions(t *testing
 			t.Errorf("%s is not registered", n)
 			continue
 		}
-		if !strings.HasPrefix(mig, "000096_") && !strings.HasPrefix(mig, "000097_") {
-			t.Errorf("%s registered by %s, want 000096 or 000097", n, mig)
+		if !strings.HasPrefix(mig, "000110_") && !strings.HasPrefix(mig, "000111_") {
+			t.Errorf("%s registered by %s, want 000110 or 000111", n, mig)
 		}
 		for _, m := range ms {
 			for _, r := range rowRe.FindAllStringSubmatch(m.text, -1) {
@@ -409,13 +409,13 @@ func TestProposedTenantWideContainmentAndCapTableCertificationActions(t *testing
 			t.Errorf("%s has no template of its own", n)
 		}
 		for _, g := range gr[n] {
-			if !strings.HasPrefix(g.migration, "000096_") && !strings.HasPrefix(g.migration, "000097_") {
+			if !strings.HasPrefix(g.migration, "000110_") && !strings.HasPrefix(g.migration, "000111_") {
 				t.Errorf("%s granted by template %s from migration %s", n, g.template, g.migration)
 			}
 		}
 		// the tier is the suggested one, written beside the action row
 		for _, m := range ms {
-			if strings.HasPrefix(m.name, "000096_") || strings.HasPrefix(m.name, "000097_") {
+			if strings.HasPrefix(m.name, "000110_") || strings.HasPrefix(m.name, "000111_") {
 				if strings.Contains(m.text, "('"+n+"',") && !strings.Contains(m.text, "'"+tier+"', 'PROPOSED") && !strings.Contains(m.text, "'LEGACY', '"+tier+"'") {
 					t.Errorf("%s: tier %s not found in %s", n, tier, m.name)
 				}
@@ -437,7 +437,7 @@ func TestProposedTenantWideContainmentAndCapTableCertificationActions(t *testing
 					count++
 				}
 				for _, o := range other {
-					if a[1] == o && (strings.HasPrefix(m.name, "000096_") || strings.HasPrefix(m.name, "000097_")) {
+					if a[1] == o && (strings.HasPrefix(m.name, "000110_") || strings.HasPrefix(m.name, "000111_")) {
 						hasOther = true
 					}
 				}
@@ -452,27 +452,27 @@ func TestProposedTenantWideContainmentAndCapTableCertificationActions(t *testing
 	}
 }
 
-// Migration 000098 registers ten proposed actions deny-by-default: registered only there, with the suggested tier, in no role template version
+// Migration 000112 registers ten proposed actions deny-by-default: registered only there, with the suggested tier, in no role template version
 // or bundle (so there is no OR fallback and no grant). Enforcement by a service is allowed (the enforced-is-registered test covers it) but grants are not.
-func TestMigration000098ProposedActionsAreDenyByDefault(t *testing.T) {
+func TestMigration000112ProposedActionsAreDenyByDefault(t *testing.T) {
 	ms := upMigrations(t)
 	reg := registered(ms)
 	gr := grants(ms)
 	var mig98 string
 	for _, m := range ms {
-		if strings.HasPrefix(m.name, "000098_") {
+		if strings.HasPrefix(m.name, "000112_") {
 			mig98 = m.text
 		}
 	}
 	if mig98 == "" {
-		t.Fatal("migration 000098 not found")
+		t.Fatal("migration 000112 not found")
 	}
 	for n, tier := range splitAliases098 {
-		if m, ok := reg[n]; !ok || !strings.HasPrefix(m, "000098_") {
-			t.Errorf("%s registered by %q, want 000098", n, m)
+		if m, ok := reg[n]; !ok || !strings.HasPrefix(m, "000112_") {
+			t.Errorf("%s registered by %q, want 000112", n, m)
 		}
 		if !strings.Contains(mig98, "('"+n+"',") || !strings.Contains(mig98, "'LEGACY', '"+tier+"'") {
-			t.Errorf("%s: row or tier %s not found in 000098", n, tier)
+			t.Errorf("%s: row or tier %s not found in 000112", n, tier)
 		}
 		if g := gr[n]; len(g) > 0 {
 			t.Errorf("%s is granted by template %v; it must be granted to nothing", n, g)
@@ -489,23 +489,23 @@ func TestMigration000098ProposedActionsAreDenyByDefault(t *testing.T) {
 	}
 }
 
-// Migration 000099 (Q8) registers one PROPOSED action, OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE: registered only there, with the suggested
+// Migration 000113 (Q8) registers one PROPOSED action, OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE: registered only there, with the suggested
 // tier, in no role template version or bundle (deny-by-default, no OR fallback), and distinct from the withdrawal request action.
-func TestMigration000099WithdrawalReviewDecideIsDenyByDefault(t *testing.T) {
+func TestMigration000113WithdrawalReviewDecideIsDenyByDefault(t *testing.T) {
 	const action = "OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE"
 	ms := upMigrations(t)
 	reg := registered(ms)
-	if m, ok := reg[action]; !ok || !strings.HasPrefix(m, "000099_") {
-		t.Fatalf("%s registered by %q, want 000099", action, m)
+	if m, ok := reg[action]; !ok || !strings.HasPrefix(m, "000113_") {
+		t.Fatalf("%s registered by %q, want 000113", action, m)
 	}
 	var mig99 string
 	for _, m := range ms {
-		if strings.HasPrefix(m.name, "000099_") {
+		if strings.HasPrefix(m.name, "000113_") {
 			mig99 = m.text
 		}
 	}
 	if !strings.Contains(mig99, "('"+action+"', 'LEGACY', 'HIGH',") || !strings.Contains(mig99, "PROPOSED") {
-		t.Errorf("%s: row, tier HIGH or PROPOSED marker not found in 000099", action)
+		t.Errorf("%s: row, tier HIGH or PROPOSED marker not found in 000113", action)
 	}
 	if g := grants(ms)[action]; len(g) > 0 {
 		t.Errorf("%s is granted by template %v; it must be granted to nothing", action, g)

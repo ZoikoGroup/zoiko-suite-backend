@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -26,6 +27,7 @@ import (
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
+	"zoiko.io/bank-reconciliation-svc/internal/tolerance"
 	"zoiko.io/eventing/envelope"
 	"zoiko.io/eventing/outbox"
 )
@@ -39,10 +41,72 @@ type PgStore struct {
 	// write then fails (envelope.New refuses it) rather than emitting an
 	// event with a guessed region.
 	eventRegion string
+
+	// BR-04a: the governed-tolerance source a rule set that references one is
+	// pinned against, and the service identity automatic matches are
+	// recorded under (never supplied by a caller). Empty/nil fail closed.
+	toleranceResolver tolerance.Resolver
+	engineIdentity    string
+
+	// BR-13 D1: when true a certification must carry the protected fingerprint (428 otherwise). Off by default until
+	// Finance Controls confirms the field schema; a fingerprint that IS supplied is always verified.
+	requireFingerprint bool
+
+	// BR-17h D3: when true a CERTIFIED run can no longer be superseded through the plain reperform route; it needs a
+	// governed request (request, independent approval, period authorization, execution).
+	governedSupersede bool
+
+	// BR-17i D6.2: when true the legacy statement completion takes the account-day lock and refuses an account-day that
+	// has a live reconciliation run, so one day can never carry both a run certificate and a legacy one.
+	legacyCompleteGuard bool
+	// archiveLookup makes an old-key retry consult command_idempotency_archive when the hot row is missing (D7).
+	archiveLookup bool
+	// requirePredecessorChain (D2.2): certification refuses a run that carries an item across a day that has a statement or run but no certified run.
+	requirePredecessorChain bool
+
+	// BR-17c: how long a run-level or item operation waits for the account lock (0 = the default).
+	lockWait time.Duration
 }
 
 // Option configures a PgStore.
 type Option func(*PgStore)
+
+// WithToleranceResolver sets where a pinned rule set's governed tolerance is
+// resolved (financial-control-svc).
+func WithToleranceResolver(r tolerance.Resolver) Option {
+	return func(s *PgStore) { s.toleranceResolver = r }
+}
+
+// WithEngineIdentity sets the authenticated service identity the matching
+// engine acts as. It is the executed_by of every automatic match, and a
+// principal that may never certify a run.
+func WithEngineIdentity(id string) Option {
+	return func(s *PgStore) { s.engineIdentity = id }
+}
+
+// WithRequireCertificationFingerprint makes the protected fingerprint mandatory on certify.
+func WithRequireCertificationFingerprint(required bool) Option {
+	return func(s *PgStore) { s.requireFingerprint = required }
+}
+
+// WithGovernedSupersession turns the D3 governed-supersession rules on in the store.
+func WithGovernedSupersession(on bool) Option {
+	return func(s *PgStore) { s.governedSupersede = on }
+}
+
+// WithPredecessorChain turns the D2.2 completeness check on in the store.
+func WithPredecessorChain(on bool) Option {
+	return func(s *PgStore) { s.requirePredecessorChain = on }
+}
+
+// WithLegacyCompletionGuard makes the legacy statement completion refuse an account-day that has a live run.
+func WithIdempotencyArchiveLookup(on bool) Option {
+	return func(s *PgStore) { s.archiveLookup = on }
+}
+
+func WithLegacyCompletionGuard(on bool) Option {
+	return func(s *PgStore) { s.legacyCompleteGuard = on }
+}
 
 // WithEventRegion sets the residency region carried by emitted events
 // (config EVENT_RESIDENCY_REGION).
@@ -127,6 +191,60 @@ func mapPgError(err error) error {
 		switch pgErr.Code {
 		case "22P02", "22007", "22008", "22001":
 			return domain.ErrInvalidIdentifier
+		case "55P03":
+			// BR-17c: lock_not_available: the account lock timed out, or migration 000029's trigger found it
+			// held by a certification. Always retryable.
+			return domain.ErrReconciliationBusy
+		case "23505":
+			// BR-03a: migration 000024's exclusivity indexes. Two concurrent
+			// claims of one counterpart (or of one line) serialise here.
+			switch pgErr.ConstraintName {
+			case "uq_bank_match_ref_active":
+				return domain.ErrCounterpartAlreadyMatched
+			case "uq_bank_match_line_active":
+				return domain.ErrInvalidTransition
+			// BR-04a: migration 000025.
+			// BR-17b: migration 000027's one-live-run index.
+			case "uq_reconciliation_runs_live":
+				return domain.ErrRunAlreadyExists
+			case "uq_matching_rule_sets_name":
+				return domain.ErrMatchingRuleSetExists
+			case "uq_matching_rule_versions_number":
+				return domain.ErrMatchingRuleVersionConflict
+			case "reconciliation_run_matching_pins_pkey":
+				return domain.ErrRunMatchingRulesPinned
+			}
+		case "23514":
+			// BR-17a: migration 000026's certified-evidence guard (any writer, including raw SQL).
+			if pgErr.ConstraintName == "certified_evidence_immutable" {
+				return domain.ErrCertifiedEvidenceImmutable
+			}
+			// BR-17g: migration 000028's guards.
+			switch pgErr.ConstraintName {
+			case "stale_automatic_proposal":
+				return domain.ErrStaleProposal
+			case "run_policy_frozen":
+				return domain.ErrRunPolicyFrozen
+			case "evidence_insert_guard":
+				// BR-17d: migration 000030. Never a caller mistake; the service itself takes the locks.
+				return domain.ErrEvidenceInsertGuard
+			}
+			// BR-04a: migration 000025's triggers raise check_violation with a stable marker.
+			switch {
+			case strings.Contains(pgErr.Message, "matching_rule_backdated"):
+				return domain.ErrMatchingRuleBackdated
+			case pgErr.ConstraintName == "matching_rule_versions_maker_checker":
+				return domain.ErrMatchingRuleSelfApproval
+			case strings.Contains(pgErr.Message, "only be pinned to a DRAFT run"):
+				return domain.ErrRunNotPinnable
+			}
+			// BR-11a: migration 000021's account-to-entity guard.
+			switch pgErr.ConstraintName {
+			case "bank_account_entity_scope":
+				return domain.ErrEntityScopeMismatch
+			case "bank_account_scope_conflict":
+				return domain.ErrBankAccountScopeConflict
+			}
 		}
 	}
 	return err
@@ -148,7 +266,7 @@ const selectColumns = `
 	matched_journal_id, matched_transaction_id, matched_by_principal_id, matched_at,
 	exception_reason, flagged_by_principal_id, flagged_at,
 	gl_cash_account_code, correlation_id, created_at,
-	proposed_journal_id, proposed_transaction_id, proposed_by_principal_id, proposed_at
+	proposed_journal_id, proposed_transaction_id, proposed_by_principal_id, proposed_at, version
 `
 
 func scanLine(row interface{ Scan(...any) error }, l *domain.StatementLine) error {
@@ -159,7 +277,7 @@ func scanLine(row interface{ Scan(...any) error }, l *domain.StatementLine) erro
 		&l.MatchedJournalID, &l.MatchedTransactionID, &l.MatchedByPrincipalID, &l.MatchedAt,
 		&l.ExceptionReason, &l.FlaggedByPrincipalID, &l.FlaggedAt,
 		&l.GLCashAccountCode, &l.CorrelationID, &l.CreatedAt,
-		&l.ProposedJournalID, &l.ProposedTransactionID, &l.ProposedByPrincipalID, &l.ProposedAt,
+		&l.ProposedJournalID, &l.ProposedTransactionID, &l.ProposedByPrincipalID, &l.ProposedAt, &l.Version,
 	); err != nil {
 		return err
 	}
@@ -188,7 +306,7 @@ func (s *PgStore) CreateStatementLine(ctx context.Context, l *domain.StatementLi
 	tenantID := tenantFromCtxOrFallback(ctx, l.TenantID)
 	l.TenantID = tenantID
 
-	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err = s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		now := time.Now().UTC()
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO statement_lines (
@@ -219,6 +337,7 @@ func (s *PgStore) CreateStatementLine(ctx context.Context, l *domain.StatementLi
 			return nil
 		}
 		l.CreatedAt = now
+		l.Version = 1
 		created = true
 		return s.enqueueReconciliationEvent(ctx, tx, "ingested", "statement.ingested",
 			tenantID, l.LegalEntityID, l.StatementLineID, actorID, l.CorrelationID, map[string]any{
@@ -228,7 +347,7 @@ func (s *PgStore) CreateStatementLine(ctx context.Context, l *domain.StatementLi
 				"bank_account_id":   l.BankAccountID,
 				"amount":            l.Amount,
 			})
-	})
+	}, func() (int, any) { return createdStatus(created), l })
 	return created, mapPgError(err)
 }
 
@@ -271,7 +390,19 @@ func (s *PgStore) GetStatementLine(ctx context.Context, statementLineID string) 
 // a single-journal or canonical match leaves the slice unset rather than an
 // empty non-nil one.
 func loadMatchedJournalIDs(ctx context.Context, tx pgx.Tx, statementLineID string) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT journal_id FROM statement_line_matched_journals WHERE statement_line_id = $1 ORDER BY journal_id`, statementLineID)
+	// The line's many-to-one allocation (A2b part 2), plus (BR-03b1) the
+	// journals of the live multi-line group it belongs to: every member line
+	// reports the journals its group claims. Single-line groups add nothing
+	// here, so existing responses are unchanged.
+	rows, err := tx.Query(ctx, `
+		SELECT journal_id::text AS jid FROM statement_line_matched_journals WHERE statement_line_id = $1
+		UNION
+		SELECT bk.ref_id
+		FROM bank_match_group_bank_items bi
+		JOIN bank_match_group_book_items bk ON bk.match_group_id = bi.match_group_id AND bk.active AND bk.ref_type = 'JOURNAL'
+		WHERE bi.statement_line_id = $1 AND bi.active
+		  AND (SELECT COUNT(*) FROM bank_match_group_bank_items x WHERE x.match_group_id = bi.match_group_id) > 1
+		ORDER BY 1`, statementLineID)
 	if err != nil {
 		return nil, err
 	}
@@ -354,6 +485,13 @@ func (s *PgStore) ListStatementLines(ctx context.Context, filter domain.ListStat
 			      WHERE smj.statement_line_id = statement_lines.statement_line_id
 			        AND smj.journal_id = ANY($6)
 			    )
+			    -- BR-03b1: every line of a live multi-line group claims the group's journals.
+			    OR EXISTS (
+			      SELECT 1 FROM bank_match_group_bank_items bi
+			      JOIN bank_match_group_book_items bk ON bk.match_group_id = bi.match_group_id
+			      WHERE bi.statement_line_id = statement_lines.statement_line_id AND bi.active AND bk.active
+			        AND bk.ref_type = 'JOURNAL' AND bk.ref_id = ANY($6::uuid[]::text[])
+			    )
 			  )
 			ORDER BY created_at DESC
 			LIMIT $5
@@ -400,22 +538,26 @@ func (s *PgStore) ListStatementLines(ctx context.Context, filter domain.ListStat
 // by the caller (internal/handler) before this is invoked; this method only
 // persists the outcome.
 func (s *PgStore) MatchStatementLine(ctx context.Context, tenantID, statementLineID, journalID, actorPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		var legalEntityID, correlationID string
-		err := tx.QueryRow(ctx, `
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
+		l, err := scanMatchLine(tx.QueryRow(ctx, `
 			UPDATE statement_lines
 			SET status = 'MATCHED', matched_journal_id = $1, matched_by_principal_id = $2, matched_at = $3
 			WHERE statement_line_id = $4 AND status IN ('UNMATCHED', 'EXCEPTION') AND tenant_id = $5
-			RETURNING legal_entity_id, correlation_id
-		`, journalID, actorPrincipalID, time.Now().UTC(), statementLineID, tenantID).Scan(&legalEntityID, &correlationID)
+		`+lineMatchReturning, journalID, actorPrincipalID, time.Now().UTC(), statementLineID, tenantID))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.ErrInvalidTransition
 		}
 		if err != nil {
 			return err
 		}
+		// BR-03a: the match is a group; a journal already in another active
+		// group is refused (no double claim) and this update rolls back.
+		if _, err := s.createMatchGroup(ctx, tx, tenantID, l, domain.MatchGroupConfirmed, domain.MatchMethodDirect,
+			[]bookRef{journalRef(journalID, l.Amount)}, actorPrincipalID); err != nil {
+			return err
+		}
 		return s.enqueueReconciliationEvent(ctx, tx, "matched", "reconciliation.matched",
-			tenantID, legalEntityID, statementLineID, actorPrincipalID, correlationID, map[string]any{
+			tenantID, l.LegalEntityID, statementLineID, actorPrincipalID, l.CorrelationID, map[string]any{
 				"statement_line_id":  statementLineID,
 				"matched_journal_id": journalID,
 			})
@@ -425,7 +567,7 @@ func (s *PgStore) MatchStatementLine(ctx context.Context, tenantID, statementLin
 
 // FlagException transitions a line from UNMATCHED to EXCEPTION, atomically.
 func (s *PgStore) FlagException(ctx context.Context, tenantID, statementLineID, reason, actorPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
 		var legalEntityID, correlationID string
 		err := tx.QueryRow(ctx, `
 			UPDATE statement_lines
@@ -465,7 +607,19 @@ func (s *PgStore) FlagException(ctx context.Context, tenantID, statementLineID, 
 // method re-checks, so unmatching a line from an already-certified run's
 // population will not update or invalidate that certificate.
 func (s *PgStore) UnmatchWithReason(ctx context.Context, tenantID, statementLineID, reason, actorPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
+		// BR-03b1: unmatching a line of a multi-line group reverses the whole
+		// group (one action, one reason, the history kept): a part of a group
+		// cannot stay matched.
+		if gid, err := multiLineGroupOf(ctx, tx, tenantID, statementLineID); err != nil {
+			return err
+		} else if gid != "" {
+			if err := validateReason(reason); err != nil {
+				return err
+			}
+			_, err := s.decideGroup(ctx, tx, tenantID, gid, actorPrincipalID, reason, domain.MatchGroupReversed)
+			return err
+		}
 		var legalEntityID, correlationID string
 		err := tx.QueryRow(ctx, `
 			UPDATE statement_lines
@@ -479,6 +633,19 @@ func (s *PgStore) UnmatchWithReason(ctx context.Context, tenantID, statementLine
 		if err != nil {
 			return err
 		}
+		// BR-03a: the match group is reversed (kept, with who and why); its
+		// line and counterparts are released for a new match. The line's
+		// many-to-one allocation rows are only the projection of the live
+		// match, so they go: the group holds the history, and leaving them
+		// made re-proposing the same journals for this line fail.
+		if err := s.transitionLineGroup(ctx, tx, tenantID, statementLineID, domain.MatchGroupConfirmed,
+			domain.MatchGroupReversed, actorPrincipalID, reason); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM statement_line_matched_journals WHERE statement_line_id = $1 AND tenant_id = $2`,
+			statementLineID, tenantID); err != nil {
+			return err
+		}
 		return s.enqueueReconciliationEvent(ctx, tx, "exception.raised", "reconciliation.exception.raised",
 			tenantID, legalEntityID, statementLineID, actorPrincipalID, correlationID, map[string]any{
 				"statement_line_id": statementLineID,
@@ -488,7 +655,7 @@ func (s *PgStore) UnmatchWithReason(ctx context.Context, tenantID, statementLine
 	return mapPgError(err)
 }
 
-// CountUnmatched returns how many lines are still UNMATCHED for the given
+// CountUnmatched returns how many lines are still undecided (UNMATCHED, or PENDING_CONFIRMATION: proposed, no checker yet) for the given
 // bank account + statement date — used to decide whether the statement can
 // be marked complete. tenantID must be the caller's verified scope.
 func (s *PgStore) CountUnmatched(ctx context.Context, tenantID, bankAccountID, statementDate string) (int, error) {
@@ -496,7 +663,7 @@ func (s *PgStore) CountUnmatched(ctx context.Context, tenantID, bankAccountID, s
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
 			SELECT COUNT(*) FROM statement_lines
-			WHERE tenant_id = $1 AND bank_account_id = $2::uuid AND statement_date = $3::date AND status = 'UNMATCHED'
+			WHERE tenant_id = $1 AND bank_account_id = $2::uuid AND statement_date = $3::date AND status IN ('UNMATCHED', 'PENDING_CONFIRMATION')
 		`, tenantID, bankAccountID, statementDate).Scan(&count)
 	})
 	if err != nil {
@@ -568,26 +735,25 @@ func (s *PgStore) StatementLegalEntities(ctx context.Context, tenantID, bankAcco
 // which journal. It does not touch the matched_* columns at all — those
 // are only ever written by ConfirmMatch.
 func (s *PgStore) ProposeMatch(ctx context.Context, tenantID, statementLineID, journalID, proposedByPrincipalID string) error {
-	var affected int64
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
+		l, err := scanMatchLine(tx.QueryRow(ctx, `
 			UPDATE statement_lines
 			SET status = 'PENDING_CONFIRMATION', proposed_journal_id = $1, proposed_by_principal_id = $2, proposed_at = $3
 			WHERE statement_line_id = $4 AND status IN ('UNMATCHED', 'EXCEPTION') AND tenant_id = $5
-		`, journalID, proposedByPrincipalID, time.Now().UTC(), statementLineID, tenantID)
+		`+lineMatchReturning, journalID, proposedByPrincipalID, time.Now().UTC(), statementLineID, tenantID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrInvalidTransition
+		}
 		if err != nil {
 			return err
 		}
-		affected = tag.RowsAffected()
-		return nil
+		// BR-03a: a proposal reserves the journal until it is confirmed or
+		// rejected, so two lines can't both be confirmed against it.
+		_, err = s.createMatchGroup(ctx, tx, tenantID, l, domain.MatchGroupProposed, domain.MatchMethodMakerChecker,
+			[]bookRef{journalRef(journalID, l.Amount)}, proposedByPrincipalID)
+		return err
 	})
-	if err != nil {
-		return mapPgError(err)
-	}
-	if affected == 0 {
-		return domain.ErrInvalidTransition
-	}
-	return nil
+	return mapPgError(err)
 }
 
 // ProposeMultiMatch is ProposeMatch's many-to-one form (A2b part 2):
@@ -600,37 +766,37 @@ func (s *PgStore) ProposeMultiMatch(ctx context.Context, tenantID, statementLine
 	if len(allocations) < 2 {
 		return domain.ErrInvalidJournalIDs
 	}
-	var affected int64
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+		l, err := scanMatchLine(tx.QueryRow(ctx, `
 			UPDATE statement_lines
 			SET status = 'PENDING_CONFIRMATION', proposed_by_principal_id = $1, proposed_at = $2
 			WHERE statement_line_id = $3 AND status IN ('UNMATCHED', 'EXCEPTION') AND tenant_id = $4
-		`, proposedByPrincipalID, time.Now().UTC(), statementLineID, tenantID)
+		`+lineMatchReturning, proposedByPrincipalID, time.Now().UTC(), statementLineID, tenantID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrInvalidTransition
+		}
 		if err != nil {
 			return err
 		}
-		affected = tag.RowsAffected()
-		if affected == 0 {
-			return nil
+		refs := make([]bookRef, len(allocations))
+		for i, a := range allocations {
+			refs[i] = journalRef(a.JournalID, a.NetAmount)
+		}
+		if _, err := s.createMatchGroup(ctx, tx, tenantID, l, domain.MatchGroupProposed, domain.MatchMethodMakerChecker,
+			refs, proposedByPrincipalID); err != nil {
+			return err
 		}
 		for _, a := range allocations {
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO statement_line_matched_journals (tenant_id, statement_line_id, journal_id, net_amount_cents)
-				VALUES ($1, $2, $3, $4)
-			`, tenantID, statementLineID, a.JournalID, a.NetCents); err != nil {
+				INSERT INTO statement_line_matched_journals (tenant_id, statement_line_id, journal_id, net_amount, net_amount_cents)
+				VALUES ($1, $2, $3, $4, $5)
+			`, tenantID, statementLineID, a.JournalID, a.NetAmount, exactCents(a.NetAmount)); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
-	if err != nil {
-		return mapPgError(err)
-	}
-	if affected == 0 {
-		return domain.ErrInvalidTransition
-	}
-	return nil
+	return mapPgError(err)
 }
 
 // ConfirmMatch is the "checker" step: PENDING_CONFIRMATION -> MATCHED,
@@ -640,7 +806,7 @@ func (s *PgStore) ProposeMultiMatch(ctx context.Context, tenantID, statementLine
 // codebase's maker-checker flows.
 func (s *PgStore) ConfirmMatch(ctx context.Context, tenantID, statementLineID, confirmingPrincipalID string) (*domain.StatementLine, error) {
 	var l domain.StatementLine
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `SELECT `+selectColumns+`
 			FROM statement_lines WHERE statement_line_id = $1 AND tenant_id = $2 FOR UPDATE
 		`, statementLineID, tenantID)
@@ -649,6 +815,12 @@ func (s *PgStore) ConfirmMatch(ctx context.Context, tenantID, statementLineID, c
 		}
 		if l.Status != domain.StatementLineStatusPendingConfirmation {
 			return domain.ErrInvalidTransition
+		}
+		// BR-03b1: a line of a multi-line group is confirmed with its group.
+		if gid, err := multiLineGroupOf(ctx, tx, tenantID, statementLineID); err != nil {
+			return err
+		} else if gid != "" {
+			return domain.ErrMatchGroupUseGroupEndpoint
 		}
 		if l.ProposedByPrincipalID != nil && *l.ProposedByPrincipalID == confirmingPrincipalID {
 			return domain.ErrMatchSelfConfirmation
@@ -678,6 +850,12 @@ func (s *PgStore) ConfirmMatch(ctx context.Context, tenantID, statementLineID, c
 		if tag.RowsAffected() == 0 {
 			return domain.ErrInvalidTransition
 		}
+		// BR-03a: the proposed group is confirmed (the database also refuses
+		// a maker-checker group decided by its own proposer).
+		if err := s.transitionLineGroup(ctx, tx, tenantID, statementLineID, domain.MatchGroupProposed,
+			domain.MatchGroupConfirmed, confirmingPrincipalID, ""); err != nil {
+			return err
+		}
 		l.Status = domain.StatementLineStatusMatched
 		if journalID != "" {
 			l.MatchedJournalID = &journalID
@@ -700,7 +878,7 @@ func (s *PgStore) ConfirmMatch(ctx context.Context, tenantID, statementLineID, c
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrStatementLineNotFound
 		}
-		if errors.Is(err, domain.ErrInvalidTransition) || errors.Is(err, domain.ErrMatchSelfConfirmation) {
+		if errors.Is(err, domain.ErrInvalidTransition) || errors.Is(err, domain.ErrMatchSelfConfirmation) || errors.Is(err, domain.ErrStaleProposal) {
 			return nil, err
 		}
 		return nil, mapPgError(err)
@@ -713,7 +891,18 @@ func (s *PgStore) ConfirmMatch(ctx context.Context, tenantID, statementLineID, c
 // EXCEPTION, with the rejection reason recorded in exception_reason so
 // it becomes a normal queue item again.
 func (s *PgStore) RejectProposedMatch(ctx context.Context, tenantID, statementLineID, reason, actorPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
+		// BR-03b1: a line of a multi-line group is rejected with its group:
+		// a part of a group cannot be sent back on its own.
+		if gid, err := multiLineGroupOf(ctx, tx, tenantID, statementLineID); err != nil {
+			return err
+		} else if gid != "" {
+			if err := validateReason(reason); err != nil {
+				return err
+			}
+			_, err := s.decideGroup(ctx, tx, tenantID, gid, actorPrincipalID, reason, domain.MatchGroupRejected)
+			return err
+		}
 		var legalEntityID, correlationID string
 		err := tx.QueryRow(ctx, `
 			UPDATE statement_lines
@@ -726,6 +915,12 @@ func (s *PgStore) RejectProposedMatch(ctx context.Context, tenantID, statementLi
 			return domain.ErrInvalidTransition
 		}
 		if err != nil {
+			return err
+		}
+		// BR-03a: the proposed group is rejected (kept, with the reason) and
+		// releases its journals.
+		if err := s.transitionLineGroup(ctx, tx, tenantID, statementLineID, domain.MatchGroupProposed,
+			domain.MatchGroupRejected, actorPrincipalID, reason); err != nil {
 			return err
 		}
 		// A withdrawn many-to-one proposal (A2b part 2) is cleared the same
@@ -757,6 +952,26 @@ func (s *PgStore) CertifyStatement(ctx context.Context, tenantID, legalEntityID,
 	created := false
 	var c domain.ReconciliationCertificate
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		if s.legacyCompleteGuard {
+			// BR-17i D6.2: no dual-write path. Same lock order as every run-level operation, then refuse when a live run
+			// owns the day. A retry of a completion that already happened still returns its certificate.
+			if err := s.lockAccountDay(ctx, tx, tenantID, bankAccountID, statementDate, accountLockExclusive); err != nil {
+				return err
+			}
+			var legacyExists, liveRun bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS (SELECT 1 FROM reconciliation_certificates
+				               WHERE tenant_id = $1 AND bank_account_id = $2 AND statement_date = $3 AND run_id IS NULL),
+				       EXISTS (SELECT 1 FROM reconciliation_runs
+				               WHERE tenant_id = $1 AND bank_account_id = $2 AND statement_date = $3
+				                 AND status NOT IN ('SUPERSEDED','FAILED'))
+			`, tenantID, bankAccountID, statementDate).Scan(&legacyExists, &liveRun); err != nil {
+				return err
+			}
+			if liveRun && !legacyExists {
+				return domain.ErrLegacyCompletionRunInUse
+			}
+		}
 		row := tx.QueryRow(ctx, `
 			INSERT INTO reconciliation_certificates (
 				certificate_id, tenant_id, legal_entity_id, bank_account_id, statement_date,
@@ -801,22 +1016,24 @@ func (s *PgStore) CertifyStatement(ctx context.Context, tenantID, legalEntityID,
 }
 
 func (s *PgStore) MatchStatementLineWithCanonical(ctx context.Context, tenantID, statementLineID, transactionID, actorPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		var legalEntityID, correlationID string
-		err := tx.QueryRow(ctx, `
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
+		l, err := scanMatchLine(tx.QueryRow(ctx, `
 			UPDATE statement_lines
 			SET status = 'MATCHED', matched_transaction_id = $1, matched_by_principal_id = $2, matched_at = $3
 			WHERE statement_line_id = $4 AND status IN ('UNMATCHED', 'EXCEPTION') AND tenant_id = $5
-			RETURNING legal_entity_id, correlation_id
-		`, transactionID, actorPrincipalID, time.Now().UTC(), statementLineID, tenantID).Scan(&legalEntityID, &correlationID)
+		`+lineMatchReturning, transactionID, actorPrincipalID, time.Now().UTC(), statementLineID, tenantID))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.ErrInvalidTransition
 		}
 		if err != nil {
 			return err
 		}
+		if _, err := s.createMatchGroup(ctx, tx, tenantID, l, domain.MatchGroupConfirmed, domain.MatchMethodDirect,
+			[]bookRef{txnRef(transactionID, l.Amount)}, actorPrincipalID); err != nil {
+			return err
+		}
 		return s.enqueueReconciliationEvent(ctx, tx, "matched", "reconciliation.matched",
-			tenantID, legalEntityID, statementLineID, actorPrincipalID, correlationID, map[string]any{
+			tenantID, l.LegalEntityID, statementLineID, actorPrincipalID, l.CorrelationID, map[string]any{
 				"statement_line_id":      statementLineID,
 				"matched_transaction_id": transactionID,
 			})
@@ -828,24 +1045,35 @@ func (s *PgStore) MatchStatementLineWithCanonical(ctx context.Context, tenantID,
 }
 
 func (s *PgStore) ProposeMatchWithCanonical(ctx context.Context, tenantID, statementLineID, transactionID, proposedByPrincipalID string) error {
-	var affected int64
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
+		l, err := scanMatchLine(tx.QueryRow(ctx, `
 			UPDATE statement_lines
 			SET status = 'PENDING_CONFIRMATION', proposed_transaction_id = $1, proposed_by_principal_id = $2, proposed_at = $3
 			WHERE statement_line_id = $4 AND status IN ('UNMATCHED', 'EXCEPTION') AND tenant_id = $5
-		`, transactionID, proposedByPrincipalID, time.Now().UTC(), statementLineID, tenantID)
+		`+lineMatchReturning, transactionID, proposedByPrincipalID, time.Now().UTC(), statementLineID, tenantID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrInvalidTransition
+		}
 		if err != nil {
 			return err
 		}
-		affected = tag.RowsAffected()
-		return nil
+		_, err = s.createMatchGroup(ctx, tx, tenantID, l, domain.MatchGroupProposed, domain.MatchMethodMakerChecker,
+			[]bookRef{txnRef(transactionID, l.Amount)}, proposedByPrincipalID)
+		return err
 	})
+	return mapPgError(err)
+}
+
+// withSnapshot is withRLS in one REPEATABLE READ, read-only transaction: every statement in fn sees the same committed
+// state, so a multi-query read (a certification preview) is internally consistent without taking any lock.
+func (s *PgStore) withSnapshot(ctx context.Context, tenantID string, fn func(pgx.Tx) error) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return mapPgError(err)
+		return err
 	}
-	if affected == 0 {
-		return domain.ErrInvalidTransition
+	defer tx.Rollback(ctx) //nolint:errcheck // read-only; nothing to keep
+	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
+		return fmt.Errorf("set_config app.tenant_id: %w", err)
 	}
-	return nil
+	return fn(tx)
 }

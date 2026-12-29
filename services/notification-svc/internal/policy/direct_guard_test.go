@@ -345,6 +345,38 @@ func TestDirectGuard_RecipientPreferences(t *testing.T) {
 		g.now = func() time.Time { return time.Date(2026, 1, 11, 12, 0, 0, 0, time.UTC) }
 		assert.True(t, g.Deliver(context.Background(), routine()).Delivered)
 	})
+	// 17 Dec 2026: the guard used to wave every IN_APP notice through, so a person who
+	// muted in-app for routine messages still got them — while the NCD final gate
+	// (ncd/delivery.go) honours the same mute. An in-app notice is not pushed, so quiet
+	// hours never hold one; only the mute applies.
+	inApp := func(class string) domain.Notification { n := email(); n.Channel = domain.ChannelInApp; n.CommunicationClass = class; return n }
+	mutedInApp := &domain.RecipientPreferences{TimeZone: "UTC", MutedChannels: []string{"IN_APP"}}
+	t.Run("a routine in-app notice to someone who muted in-app is refused", func(t *testing.T) {
+		out, in := run(t, &fakePrefs{p: mutedInApp}, inApp("A1"))
+		assert.False(t, out.Delivered)
+		assert.False(t, out.Retryable)
+		assert.Zero(t, in.calls, "the notice is not recorded as delivered")
+		assert.Equal(t, "NCD-010", out.BlockCode)
+		assert.Contains(t, out.Reason, "muted IN_APP")
+	})
+	t.Run("a transactional or security in-app notice ignores the mute and the profile is not read", func(t *testing.T) {
+		for _, class := range []string{"S0", "T0", ""} {
+			f := &fakePrefs{p: mutedInApp}
+			out, in := run(t, f, inApp(class))
+			assert.True(t, out.Delivered, class)
+			assert.Equal(t, 1, in.calls, class)
+			assert.Zero(t, f.calls, class)
+		}
+	})
+	t.Run("quiet hours never hold an in-app notice", func(t *testing.T) {
+		out, in := run(t, &fakePrefs{p: quiet}, inApp("A1"))
+		assert.True(t, out.Delivered)
+		assert.Equal(t, 1, in.calls)
+	})
+	t.Run("an email mute does not touch in-app", func(t *testing.T) {
+		out, _ := run(t, &fakePrefs{p: &domain.RecipientPreferences{TimeZone: "UTC", MutedChannels: []string{"EMAIL"}}}, inApp("A1"))
+		assert.True(t, out.Delivered)
+	})
 	t.Run("preferences run before the privacy question so a held message makes no remote call", func(t *testing.T) {
 		pg := &fakePrivacy{out: privacy.Outcome{Applies: true, Verdict: privacy.Verdict{Allow: true, Result: "PERMIT", DecisionID: "d"}}}
 		g := guard(t, &fakeInner{}, allowed(), &fakeKill{}).WithPreferences(&fakePrefs{p: quiet}).WithPrivacyGate(pg)

@@ -1,0 +1,85 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.payment-execution-state.settlement-evidenced (payment-status-svc, schema 1.0.0). A SETTLED payment (settled by a provider callback or by hand) that a bank statement line has just confirmed: the payment's whole execution state, now carrying the statement line's booking date, the bank's value date when the bank gave one, and the line as evidence (TR-05c2). Emitted once per payment, in the transaction that records the confirmation. A payment the statement itself settles announces the same fields on payment-execution-state.settled instead. Declared, not inferred.",
+  "properties": {
+    "ConflictReason": {
+      "type": "string"
+    },
+    "CreatedAt": {
+      "format": "date-time",
+      "type": "string"
+    },
+    "CreatedByPrincipalID": {
+      "type": "string"
+    },
+    "FinalitySource": {
+      "type": "string"
+    },
+    "HasOpenConflict": {
+      "type": "boolean"
+    },
+    "LegalEntityID": {
+      "type": "string"
+    },
+    "MappingVersion": {
+      "type": "string"
+    },
+    "PaymentID": {
+      "type": "string"
+    },
+    "ProviderKey": {
+      "type": "string"
+    },
+    "ProviderRequestID": {
+      "type": "string"
+    },
+    "SettlementBookingDate": {
+      "description": "The booking date of the bank statement line that settled or confirmed the payment, YYYY-MM-DD (TR-05c2). Absent until a statement line evidences the settlement (a provider-reported or manual settlement has none).",
+      "format": "date",
+      "type": "string"
+    },
+    "SettlementEvidenceReference": {
+      "description": "The statement line the settlement rests on, \"bank-statement-line:<banking-connector line id>\" (TR-05c2). Set once, never changed.",
+      "type": "string"
+    },
+    "SettlementValueDate": {
+      "description": "The bank's value date of that statement line, YYYY-MM-DD (TR-05c2). Absent when the bank gave none or no statement line has evidenced the settlement; never the booking date.",
+      "format": "date",
+      "type": "string"
+    },
+    "SourceReference": {
+      "type": "string"
+    },
+    "Status": {
+      "enum": [
+        "SETTLED"
+      ],
+      "type": "string"
+    },
+    "TenantID": {
+      "type": "string"
+    },
+    "UpdatedAt": {
+      "format": "date-time",
+      "type": "string"
+    }
+  },
+  "required": [
+    "ConflictReason",
+    "CreatedAt",
+    "CreatedByPrincipalID",
+    "FinalitySource",
+    "HasOpenConflict",
+    "LegalEntityID",
+    "MappingVersion",
+    "PaymentID",
+    "ProviderKey",
+    "ProviderRequestID",
+    "SettlementBookingDate",
+    "SettlementEvidenceReference",
+    "SourceReference",
+    "Status",
+    "TenantID",
+    "UpdatedAt"
+  ],
+  "type": "object"
+}

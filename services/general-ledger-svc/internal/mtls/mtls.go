@@ -38,7 +38,10 @@ type provisionResult struct {
 // mtls-management-svc and returns an *http.Client whose Transport presents
 // that certificate and trusts the issuing CA — ready to call a peer that
 // requires client certificates (e.g. authorization-svc's mTLS listener).
-func NewClientHTTPClient(ctx context.Context, mtlsServiceURL, serviceName, platformScopeID string) (*http.Client, error) {
+//
+// bootstrapToken authenticates the self-provisioning request (X-Mtls-Bootstrap-Token): mtls-management-svc issues a
+// certificate for serviceName only to the holder of that service's own token (register M-01). Empty sends no header.
+func NewClientHTTPClient(ctx context.Context, mtlsServiceURL, serviceName, platformScopeID, bootstrapToken string) (*http.Client, error) {
 	reqBody, err := json.Marshal(provisionRequest{
 		LegalEntityID: platformScopeID,
 		ServiceName:   serviceName,
@@ -54,6 +57,9 @@ func NewClientHTTPClient(ctx context.Context, mtlsServiceURL, serviceName, platf
 		return nil, fmt.Errorf("build provision request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if bootstrapToken != "" {
+		req.Header.Set("X-Mtls-Bootstrap-Token", bootstrapToken)
+	}
 
 	provisionClient := &http.Client{Timeout: 10 * time.Second}
 	resp, err := provisionClient.Do(req)

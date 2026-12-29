@@ -47,7 +47,10 @@
 //     an assumed-good account.
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type AttemptStatus string
 
@@ -78,13 +81,13 @@ const (
 // live-refetch-and-compare idiom as the AP-10 path, just against a
 // different upstream.
 //
-// Any AuthorizationSource value outside these two, other than empty, is
-// rejected (ErrUnrecognizedAuthorizationSource) rather than silently
-// trusted — the two documented callers of this endpoint (payment-run-svc
-// for AP-10, treasury-svc for BNK-09) now both declare their source, so a
-// third, unrecognized one is more likely a bug or spoofing attempt than a
-// legitimate new caller. Empty remains exempted from verification for
-// backward compatibility with any caller that predates this field.
+// Any other AuthorizationSource value is rejected
+// (ErrUnrecognizedAuthorizationSource) rather than silently trusted, and an
+// empty one is refused too (ErrAuthorizationSourceRequired, tracker PY-01):
+// the old empty-source exemption let a caller skip every check by omitting
+// the field. Every source is now also bound to its authorized subject
+// (payer, payee, exact amount, currency and, where approved, the date): see
+// AuthorizedSubject in subject.go.
 const (
 	AuthorizationSourcePaymentAuthorization = "PAYMENT_AUTHORIZATION_SVC"
 	AuthorizationSourceTreasury             = "TREASURY_SVC"
@@ -92,6 +95,9 @@ const (
 	// payroll-run-svc. PrepareAttempt re-fetches the instruction's approved fingerprint from
 	// payroll-run-svc and refuses a mismatch, the same live-refetch idiom as the other two.
 	AuthorizationSourcePayroll = "PAYROLL_RUN_SVC"
+	// AuthorizationSourceReceivables is AR-10: an approved customer refund in
+	// accounts-receivable-svc, bound by its approved RefundBinding hash (tracker PY-01).
+	AuthorizationSourceReceivables = "ACCOUNTS_RECEIVABLE_SVC"
 )
 
 func CanSubmit(s AttemptStatus) bool                 { return s == StatusPrepared }
@@ -134,6 +140,16 @@ type PaymentInitiationAttempt struct {
 
 	SubmittedAt *time.Time
 	ResolvedAt  *time.Time
+
+	// ResolutionEvidenceRef and ResolvedByPrincipalID (PY-03) record what
+	// an ambiguous attempt's resolution rests on and who asserted it.
+	// Empty unless a confirmed resolution proposal resolved it (resolution_review.go).
+	ResolutionEvidenceRef string
+	ResolvedByPrincipalID string
+	// ResolutionProposalID and ResolutionConfirmedByPrincipalID (PY-03, P1) name the proposal that resolved the attempt
+	// and the second person who confirmed it; ResolvedByPrincipalID is that proposal's proposer.
+	ResolutionProposalID             string
+	ResolutionConfirmedByPrincipalID string
 
 	CreatedByPrincipalID string
 	CreatedAt            time.Time
@@ -221,9 +237,49 @@ type PrepareAttemptRequest struct {
 	ConnectorID string
 }
 
+// ResolveAmbiguousRequest is an operator's assertion of what the provider
+// did with a PENDING_UNKNOWN attempt (PY-03). BNK-06's evidence line
+// ("provider ID, raw response reference") makes the evidence mandatory:
+//   - ResolvedStatus: SUBMITTED or REJECTED_BEFORE_SUBMISSION.
+//   - Note: why, in words (required).
+//   - EvidenceRef: what the assertion rests on, for example a QueryProvider
+//     result, a provider ticket or a statement line (required).
+//   - ProviderRef: the provider's reference for the payment; required for
+//     SUBMITTED, because BNK-07 matches statement lines by it (PY-06).
 type ResolveAmbiguousRequest struct {
-	ResolvedStatus AttemptStatus // SUBMITTED or REJECTED_BEFORE_SUBMISSION
+	ResolvedStatus AttemptStatus
 	Note           string
+	EvidenceRef    string
+	ProviderRef    string
+}
+
+// Field limits for a resolution: the evidence and provider references are
+// identifiers, the note is prose.
+const (
+	MaxResolutionNoteLength = 2000
+	MaxResolutionRefLength  = 255
+)
+
+// NormalizeResolution trims the request and checks it is a complete
+// resolution: the outcome, a reason, the evidence it rests on and, for
+// SUBMITTED, the provider's reference.
+func NormalizeResolution(req ResolveAmbiguousRequest) (ResolveAmbiguousRequest, error) {
+	req.Note = strings.TrimSpace(req.Note)
+	req.EvidenceRef = strings.TrimSpace(req.EvidenceRef)
+	req.ProviderRef = strings.TrimSpace(req.ProviderRef)
+	switch {
+	case req.ResolvedStatus != StatusSubmitted && req.ResolvedStatus != StatusRejectedBeforeSubmission:
+		return req, ErrInvalidResolution
+	case req.Note == "":
+		return req, ErrResolutionReasonRequired
+	case req.EvidenceRef == "":
+		return req, ErrResolutionEvidenceRequired
+	case req.ResolvedStatus == StatusSubmitted && req.ProviderRef == "":
+		return req, ErrResolutionProviderRefRequired
+	case len(req.Note) > MaxResolutionNoteLength || len(req.EvidenceRef) > MaxResolutionRefLength || len(req.ProviderRef) > MaxResolutionRefLength:
+		return req, ErrResolutionFieldTooLong
+	}
+	return req, nil
 }
 
 type QuarantineRequest struct {
@@ -261,6 +317,14 @@ const (
 	ErrProviderAdapterUnavailable = sentinel("provider adapter unavailable")
 	ErrStoreUnavailable           = sentinel("store unavailable")
 
+	// PY-03: a resolution is an assertion about money that may have moved;
+	// it carries its evidence and is never made by the payment's creator.
+	ErrResolutionReasonRequired      = sentinel("a resolution needs a Note saying why")
+	ErrResolutionEvidenceRequired    = sentinel("a resolution needs EvidenceRef: what the outcome was confirmed from")
+	ErrResolutionProviderRefRequired = sentinel("resolving as SUBMITTED needs ProviderRef: the provider's reference for the payment")
+	ErrResolutionFieldTooLong        = sentinel("Note is limited to 2000 characters, EvidenceRef and ProviderRef to 255")
+	ErrResolverIsCreator             = sentinel("the principal who created the payment cannot assert its outcome")
+
 	// ErrInvalidAmount/ErrAmountPrecision: Amount is not a positive decimal,
 	// or the NUMERIC(18,4) column cannot hold it exactly — see decimal.go.
 	// ErrAmountPrecision is a column-capacity check only (4 decimal places,
@@ -285,6 +349,9 @@ const (
 
 	// ErrPayrollFingerprintMismatch: the WFP-07 instruction is not APPROVED or its approved fingerprint differs.
 	ErrPayrollFingerprintMismatch = sentinel("authorization_fingerprint does not match the live approved payroll payment instruction")
+
+	// ErrRefundFingerprintMismatch: the AR-10 refund is not released for payment or its approved hash differs.
+	ErrRefundFingerprintMismatch = sentinel("authorization_fingerprint does not match the live approved customer refund")
 
 	// ErrUnrecognizedAuthorizationSource (Wave 11b): a non-empty
 	// authorization_source outside AuthorizationSourcePaymentAuthorization/

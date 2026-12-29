@@ -75,7 +75,18 @@ func (s *PgStore) CreateComplianceStatus(ctx context.Context, params domain.Crea
 		complianceStatusID = uuid.New().String()
 	}
 
-	_, err := s.pool.Exec(ctx, `
+	// In the caller's tenant, under RLS. A bare pool.Exec ran without
+	// app.tenant_id, so the FORCE'd tenant policy's WITH CHECK refused every
+	// insert (500).
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.setRLS(ctx, tx); err != nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `
 		INSERT INTO compliance_status (
 			compliance_status_id, tenant_id, legal_entity_id, domain_code, status_code,
 			status_reason, evaluated_at, evidence_sufficiency_state,
@@ -87,6 +98,9 @@ func (s *PgStore) CreateComplianceStatus(ctx context.Context, params domain.Crea
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert compliance status: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 
 	return s.FindComplianceStatusByID(ctx, complianceStatusID)
@@ -103,16 +117,13 @@ func (s *PgStore) FindComplianceStatusByID(ctx context.Context, complianceStatus
 		return nil, err
 	}
 
-	var cs *domain.ComplianceStatus
-	err = tx.QueryRow(ctx, `
+	// scanComplianceStatus allocates the record: scanning into a nil
+	// *ComplianceStatus here panicked on every read, create and update.
+	cs, err := scanComplianceStatus(tx.QueryRow(ctx, `
 		SELECT `+complianceStatusColumns+`
 		FROM compliance_status WHERE compliance_status_id = $1 AND tenant_id = $2`,
 		complianceStatusID, middleware.GetTenantID(ctx),
-	).Scan(
-		&cs.ComplianceStatusID, &cs.TenantID, &cs.LegalEntityID, &cs.DomainCode,
-		&cs.StatusCode, &cs.StatusReason, &cs.EvaluatedAt, &cs.EvidenceSufficiencyState,
-		&cs.CreatedAt, &cs.CreatedByPrincipalID, &cs.UpdatedAt, &cs.Version,
-	)
+	))
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, domain.ErrComplianceStatusNotFound
@@ -162,7 +173,18 @@ func (s *PgStore) ListComplianceStatuses(ctx context.Context, filter domain.List
 	query += fmt.Sprintf(" OFFSET $%d", argIdx)
 	args = append(args, filter.Offset)
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	// Under RLS in the caller's tenant: a bare pool.Query ran without
+	// app.tenant_id and the FORCE'd policy hid every row.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.setRLS(ctx, tx); err != nil {
+		return nil, err
+	}
+
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -205,7 +227,7 @@ func (s *PgStore) UpdateComplianceStatus(ctx context.Context, complianceStatusID
 	}
 
 	if params.ExpectedVersion > 0 && currentVersion != params.ExpectedVersion {
-		return nil, fmt.Errorf("version mismatch: expected %d, got %d", params.ExpectedVersion, currentVersion)
+		return nil, fmt.Errorf("%w: expected %d, got %d", domain.ErrVersionMismatch, params.ExpectedVersion, currentVersion)
 	}
 
 	_, err = tx.Exec(ctx, `

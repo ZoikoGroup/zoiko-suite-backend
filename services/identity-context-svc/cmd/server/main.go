@@ -40,7 +40,6 @@ import (
 	"zoiko.io/identity-context-svc/internal/idempotency"
 	ic8metrics "zoiko.io/identity-context-svc/internal/metrics"
 	"zoiko.io/identity-context-svc/internal/mfa"
-	"zoiko.io/identity-context-svc/internal/webauthn"
 	"zoiko.io/identity-context-svc/internal/mtlslistener"
 	"zoiko.io/identity-context-svc/internal/oidc"
 	"zoiko.io/identity-context-svc/internal/outbox"
@@ -51,6 +50,7 @@ import (
 	"zoiko.io/identity-context-svc/internal/store"
 	"zoiko.io/identity-context-svc/internal/telemetry"
 	"zoiko.io/identity-context-svc/internal/upstream"
+	"zoiko.io/identity-context-svc/internal/webauthn"
 	idenv "zoiko.io/identity-envelope"
 	"zoiko.io/identity-envelope/apicontract"
 	"zoiko.io/identity-envelope/mtlsclient"
@@ -262,18 +262,29 @@ func main() {
 		WithRevocationHorizon(time.Duration(cfg.EnvelopeJWTTTLSeconds)*time.Second + time.Minute)
 	go consumer.Run(consumerCtx, kafkaReader)
 	upstreamRegistry := upstream.NewRegistryClient(cfg, log)
-	if cfg.TenantRegistryMTLSURL != "" {
-		// The registry's identity gate admits a caller with no envelope only as
-		// a registered mTLS peer, and a resolve has none yet. Calls fail their
-		// handshake until the first certificate is installed, so a resolve in
-		// the first seconds after start fails closed (503) rather than open.
-		registryIdentity := mtlsclient.Start(context.Background(), mtlsclient.Options{
+	// One workload identity for every upstream that admits this service only
+	// as a registered mTLS peer: the tenant registry and access-control-svc
+	// (RG-4). A context resolve has no envelope yet, so neither can be called
+	// with one. Calls fail their handshake until the first certificate is
+	// installed, so a resolve in the first seconds after start fails closed
+	// (503) rather than open.
+	var acMTLSClient *http.Client
+	if cfg.TenantRegistryMTLSURL != "" || cfg.AccessControlMTLSURL != "" {
+		upstreamIdentity := mtlsclient.Start(context.Background(), mtlsclient.Options{
 			ServiceName:        "identity-context-svc",
 			ManagementURL:      cfg.MTLSManagementURL,
 			BootstrapTokenPath: cfg.MTLSBootstrapTokenPath,
 		}, log)
-		upstreamRegistry.WithMTLS(cfg.TenantRegistryMTLSURL, registryIdentity.HTTPClient(3*time.Second))
-		log.Info("tenant registry over mTLS", zap.String("url", cfg.TenantRegistryMTLSURL))
+		upstreamClient := upstreamIdentity.HTTPClient(3 * time.Second)
+		if cfg.TenantRegistryMTLSURL != "" {
+			upstreamRegistry.WithMTLS(cfg.TenantRegistryMTLSURL, upstreamClient)
+			log.Info("tenant registry over mTLS", zap.String("url", cfg.TenantRegistryMTLSURL))
+		}
+		if cfg.AccessControlMTLSURL != "" {
+			upstreamRegistry.WithAccessControlMTLS(cfg.AccessControlMTLSURL, upstreamClient)
+			acMTLSClient = upstreamIdentity.HTTPClient(5 * time.Second)
+			log.Info("access-control over mTLS", zap.String("url", cfg.AccessControlMTLSURL))
+		}
 	}
 
 	// ── Transactional outbox ──────────────────────────────────────────────
@@ -449,6 +460,7 @@ func main() {
 		identityctx.LockoutPolicy{
 			MaxFailedAttempts: cfg.AuthMaxFailedAttempts,
 			LockDuration:      time.Duration(cfg.AuthLockDurationSeconds) * time.Second,
+			UntilUnlocked:     cfg.AuthLockUntilUnlocked,
 		},
 	).WithMFAStatus(principalRepo)
 
@@ -536,11 +548,15 @@ func main() {
 		zap.Int("clients", oidcClients.Count()),
 		zap.String("authenticate_endpoint", cfg.AuthPlane.PasswordEndpoint))
 
-	lifecycleSvc, err := newLifecycle(cfg, principalRepo, hasher,
-		principalSessionEnder(principalRepo, provider, sessionCache, publisher, log), loginLimiter, log)
+	// One session ender for every credential recovery: a password reset, a
+	// status change and an administrator's second-factor reset all end the
+	// person's sessions the same way.
+	endSessions := principalSessionEnder(principalRepo, provider, sessionCache, publisher, log)
+	lifecycleSvc, devLinks, err := newLifecycle(cfg, principalRepo, hasher, endSessions, loginLimiter, log)
 	if err != nil {
 		log.Fatal("failed to build the subject lifecycle", zap.Error(err))
 	}
+	mfaService.WithSessionEnder(endSessions)
 
 	// ── HTTP router ───────────────────────────────────────────────────────
 	r := chi.NewRouter()
@@ -593,6 +609,10 @@ func main() {
 	// them as RFC 9457 problem+json like every other error (ZS-API-001 §12).
 	r.Use(apicontract.EnvelopeRefusals)
 	r.Use(svcenvelope.Middleware(envelopePolicy, svcenvelope.DefaultReporter()))
+	// The handlers act for X-Principal-Id / X-Tenant-Id: a presented envelope must agree with them, as
+	// authorization-svc's gate requires (14 Dec 2026). Audiences: the platform envelope and one exchanged
+	// for this service.
+	r.Use(auth.BindHeadersToEnvelope(auth.NewEnvelopeVerifier(keyring, cfg.JWTIssuer, cfg.JWTAudienceInternal, "identity-context-svc")))
 
 	// Replay protection, AFTER the envelope contract.
 	//
@@ -724,9 +744,20 @@ func main() {
 		WithIdentityReader(principalRepo).
 		WithIdentityMerger(identityMerger{svc: lifecycleSvc}).
 		WithMetrics(ic8Metrics)
+	// Local/development only (config refuses the flag elsewhere): the links a
+	// local stack would have emailed, readable so an end-to-end run can follow
+	// them. Mounted only over the development link store.
+	if devLinks != nil && cfg.AuthPlane.DevCredentialLinksReadable {
+		h.WithDevCredentialLinks(func(tenantID, principalID, purpose string) (string, time.Time, bool) {
+			n, ok := devLinks.Last(tenantID, principalID, lifecycleSvc.IntentFor(purpose))
+			return n.Link, n.ExpiresAt, ok
+		})
+		log.Warn("development credential links are readable at GET /v1/dev/credential-links/{principalID}",
+			zap.String("environment", cfg.Environment))
+	}
 	provider.RegisterRoutes(r)
 	identityctx.RegisterRoutes(r, h)
-	rootHandler, stopFederation := mountFederation(r, config.LoadFederation(), config.LoadProvisioning(), cfg, principalRepo, idpIssuer, authzClient, siemClient, sessionEvictor{cache: sessionCache}, log)
+	rootHandler, stopFederation := mountFederation(r, config.LoadFederation(), config.LoadProvisioning(), cfg, principalRepo, idpIssuer, authzClient, siemClient, sessionEvictor{cache: sessionCache}, acMTLSClient, log)
 	defer stopFederation()
 
 	// Expired codes, revoked-jti rows and dead refresh families are only ever

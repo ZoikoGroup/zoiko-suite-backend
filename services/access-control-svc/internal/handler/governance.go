@@ -305,27 +305,13 @@ func (g *Gov) identify(w http.ResponseWriter, r *http.Request, op string) (princ
 // checkAction asks authorization-svc whether principalID holds action in the
 // entity, counting the decision like checkAllowed does for ROLE_MANAGE.
 func (g *Gov) checkAction(ctx context.Context, principalID, legalEntityID, action string) error {
-	err := g.h.authz.CheckAllowed(ctx, principalID, legalEntityID, action)
-	switch {
-	case err == nil:
-		g.h.metrics.AuthZDecisions.WithLabelValues(action, telemetry.AuthZGranted).Inc()
-	case errors.Is(err, domain.ErrAuthorizationDenied):
-		g.h.metrics.AuthZDecisions.WithLabelValues(action, telemetry.AuthZDenied).Inc()
-	default:
-		g.h.metrics.AuthZDecisions.WithLabelValues(action, telemetry.AuthZUnavailable).Inc()
-	}
-	return err
+	return g.h.checkAction(ctx, principalID, legalEntityID, action)
 }
 
-func (g *Gov) reader(w http.ResponseWriter, r *http.Request) (string, bool) {
-	caller, ok := g.h.requireCaller(w, r)
-	if !ok {
-		return "", false
-	}
-	if _, ok := g.h.requireTenant(w, r, nil); !ok {
-		return "", false
-	}
-	return caller, true
+// reader admits a read of a governance register: identified, tenant-scoped,
+// and for a person, holding action (Handler.readGate).
+func (g *Gov) reader(w http.ResponseWriter, r *http.Request, action string) (string, bool) {
+	return g.h.readGate(w, r, action)
 }
 
 func decode(r *http.Request, v any) error {
@@ -359,7 +345,7 @@ func (g *Gov) roleActions(ctx context.Context, roleDefinitionID string) ([]strin
 // ── GET /v1/permission-definitions ──────────────────────────────────────────
 
 func (g *Gov) ListPermissionDefinitions(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionRoleRead); !ok {
 		return
 	}
 	naming := r.URL.Query().Get("naming")
@@ -382,7 +368,7 @@ func (g *Gov) ListPermissionDefinitions(w http.ResponseWriter, r *http.Request) 
 // ── role templates ──────────────────────────────────────────────────────────
 
 func (g *Gov) ListTemplates(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionRoleRead); !ok {
 		return
 	}
 	list, err := g.store.ListTemplates(r.Context())
@@ -397,7 +383,7 @@ func (g *Gov) ListTemplates(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gov) GetTemplate(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionRoleRead); !ok {
 		return
 	}
 	t, err := g.store.GetTemplate(r.Context(), chi.URLParam(r, "template_code"))
@@ -413,7 +399,7 @@ func (g *Gov) GetTemplate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gov) ListTemplateVersions(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionRoleRead); !ok {
 		return
 	}
 	code := chi.URLParam(r, "template_code")
@@ -833,7 +819,7 @@ func assignmentEntity(role *domain.RoleDefinition, entityID string) string {
 }
 
 func (g *Gov) ListAssignments(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionAssignmentRead); !ok {
 		return
 	}
 	f := domain.AssignmentListFilter{Status: r.URL.Query().Get("status"), TargetPrincipalID: r.URL.Query().Get("target_principal_id")}
@@ -865,7 +851,7 @@ func (g *Gov) ListAssignments(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gov) GetAssignment(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionAssignmentRead); !ok {
 		return
 	}
 	a, err := g.store.GetAssignmentRequest(r.Context(), chi.URLParam(r, "request_id"))
@@ -1370,7 +1356,7 @@ func hasFlag(flags []string, f string) bool {
 }
 
 func (g *Gov) ListCampaigns(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionAccessReviewRead); !ok {
 		return
 	}
 	status := r.URL.Query().Get("status")
@@ -1400,7 +1386,7 @@ func (g *Gov) ListCampaigns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gov) GetCampaign(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionAccessReviewRead); !ok {
 		return
 	}
 	c, err := g.store.GetCampaign(r.Context(), chi.URLParam(r, "campaign_id"))

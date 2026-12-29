@@ -116,14 +116,24 @@ func TestPgStore_FXRate_TenantIsolation(t *testing.T) {
 // ── FXExposureSnapshot (Wave 15) ────────────────────────────────────────────
 
 func sampleFXExposureCalc(stale bool) domain.FXExposureCalculation {
-	return domain.FXExposureCalculation{
+	return withFXBasis(domain.FXExposureCalculation{
 		RateUsed: "1.08", RateAsOf: time.Now().UTC(), RateVersion: "rate-1", HasStaleComponent: stale,
 		Buckets: []domain.FXExposureBucket{
 			{MaturityBucket: "0-30D", Category: "RECEIVABLE", ExposureCurrencyAmount: "1000", FunctionalCurrencyAmount: "1080"},
 			{MaturityBucket: "31-90D", Category: "PAYABLE", ExposureCurrencyAmount: "-400", FunctionalCurrencyAmount: "-432"},
 		},
 		GrossExposureAmount: "1512", NetExposureAmount: "648", AsOfTimestamp: time.Now().UTC(),
-	}
+	})
+}
+
+// withFXBasis gives a calculation the basis every snapshot written since migration 000040 records (TR-17b1): the
+// entity's functional currency from REF-01 (JPY, record version 7, foreign to every exposure these tests use), the
+// coverage, and a translated rate basis (these tests' exposure and reporting currencies differ).
+func withFXBasis(c domain.FXExposureCalculation) domain.FXExposureCalculation {
+	c.EntityFunctional = domain.EntityFunctionalCurrency{Currency: "JPY", EntityVersion: 7}
+	c.Coverage = domain.FXCoverage()
+	c.RateBasis = domain.FXRateBasisTreasuryRecorded
+	return c
 }
 
 // TestPgStore_FXExposureSnapshot_CalculateThenPublish is the real
@@ -350,9 +360,10 @@ func TestPgStore_ListFXCurrencyBreakdown_ReturnsLatestPerPair(t *testing.T) {
 		t.Fatalf("create GBP/USD: %v", err)
 	}
 	// A different legal entity's snapshot must never appear.
+	otherEntity := uuid.New().String()
 	if _, err := s.CreateFXExposureSnapshot(ctx, domain.CalculateFXExposureParams{
-		TenantID: tenantID, LegalEntityID: uuid.New().String(), ExposureCurrency: "EUR", FunctionalCurrency: "USD",
-		NettingScope: "SINGLE_ENTITY:other", ActorPrincipalID: "analyst-1",
+		TenantID: tenantID, LegalEntityID: otherEntity, ExposureCurrency: "EUR", FunctionalCurrency: "USD",
+		NettingScope: "SINGLE_ENTITY:" + otherEntity, ActorPrincipalID: "analyst-1",
 	}, sampleFXExposureCalc(false)); err != nil {
 		t.Fatalf("create other-entity snapshot: %v", err)
 	}

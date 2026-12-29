@@ -121,9 +121,11 @@ func (h *Handler) fetchPayableForAuth(w http.ResponseWriter, r *http.Request, pa
 
 // CreatePayableFromApprovedSource is the real consumer expense-claim-svc
 // (AP-07) never had before this service existed — see internal/domain's
-// package doc. Idempotent on (source_type, source_reference): a repeat
-// call for the same already-recorded source returns the existing payable
-// rather than creating a duplicate, the direct fix for negative-path #4.
+// package doc. Idempotent on (source_type, source_reference), the direct fix
+// for negative-path #4: a repeat of the same request returns the existing
+// payable (200, nothing republished); the same source with different details
+// (amount, payee, currency, due date, legal entity) is 409, so a caller is
+// never told its own figures were recorded when they were not (tracker ID-06).
 func (h *Handler) CreatePayableFromApprovedSource(w http.ResponseWriter, r *http.Request) {
 	var req domain.CreatePayableRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -145,19 +147,27 @@ func (h *Handler) CreatePayableFromApprovedSource(w http.ResponseWriter, r *http
 	}
 
 	verifiedTenant := svcmiddleware.TenantFromContext(r.Context())
-	created, err := h.store.CreatePayable(r.Context(), verifiedTenant, req, principalID)
-	if err != nil {
-		if errors.Is(err, domain.ErrDuplicateSource) {
-			existing, findErr := h.store.FindBySource(r.Context(), req.SourceType, req.SourceReference)
-			if findErr == nil && existing != nil {
-				writeJSON(w, http.StatusOK, existing)
-				return
-			}
+	created, existing, err := h.store.CreatePayable(r.Context(), verifiedTenant, req, principalID)
+	switch {
+	case errors.Is(err, domain.ErrTenantRequired):
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	case err != nil:
+		h.log.Error("CreatePayableFromApprovedSource: store unavailable", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		return
+	}
+	if existing {
+		if !created.MatchesCreate(req) {
+			// The existing payable is not echoed: it may sit under a legal entity this caller was not authorized for.
+			h.log.Warn("CreatePayableFromApprovedSource: source already recorded with different details",
+				zap.String("source_type", string(req.SourceType)), zap.String("source_reference", req.SourceReference),
+				zap.String("payable_id", created.PayableID))
 			writeError(w, http.StatusConflict, domain.ErrDuplicateSource.Error())
 			return
 		}
-		h.log.Error("CreatePayableFromApprovedSource: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, created)
 		return
 	}
 

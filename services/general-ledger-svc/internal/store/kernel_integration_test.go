@@ -112,7 +112,7 @@ func newKEnv(t *testing.T) *kenv {
 		WithObserver(e.obs).
 		WithSigner(kernel.HMACSigner{Key: []byte("test-signing-key-test-signing-key!!"), KeyID: "test-k1"}))
 	handler.RegisterRoutes(r, handler.New(e.pg, nopPublisher{}, fakeAuthz{e}, e.periods, kenvLogger()).
-		WithJournalControls(e.pg, handler.ManualJournalPolicy{EvidenceThresholdCents: 1000000}).
+		WithJournalControls(e.pg, handler.ManualJournalPolicy{EvidenceThreshold: domain.MustAmount("10000")}).
 		WithCertificationReliance(e.recorder).
 		WithCertificationWatch(&certwatch.Sweeper{Store: e.watch, Status: e.status}, e.watch))
 	e.ts = httptest.NewServer(r)
@@ -123,6 +123,13 @@ func newKEnv(t *testing.T) *kenv {
 func (e *kenv) ctx() context.Context { return svcmiddleware.WithTenant(context.Background(), e.tenant) }
 
 func (e *kenv) call(method, path, tenant, principal string, body any) (int, map[string]any) {
+	// A fresh Idempotency-Key per call: every call is a new command, as before keys were required (tracker ID-09). Tests of
+	// replay use callKey.
+	return e.callKey(method, path, tenant, principal, uuid.NewString(), body)
+}
+
+// callKey is call with a chosen Idempotency-Key; "" sends none.
+func (e *kenv) callKey(method, path, tenant, principal, key string, body any) (int, map[string]any) {
 	var rdr *bytes.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -138,6 +145,9 @@ func (e *kenv) call(method, path, tenant, principal string, body any) (int, map[
 	}
 	req.Header.Set("X-Legal-Entity-Id", e.entity)
 	req.Header.Set("X-Correlation-ID", "corr-k")
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		panic(err)
@@ -596,7 +606,7 @@ func TestKernelBooksAreBackfilledFromExistingJournals(t *testing.T) {
 		h := &domain.JournalHeader{JournalType: domain.JournalTypeStandard, TransactionDate: domain.NewDate(2026, 7, 15), PostingDate: domain.NewDate(2026, 7, 15), CurrencyCode: ccy,
 			JournalID: uuid.NewString(), TenantID: e.tenant, LegalEntityID: e.entity, FiscalPeriod: "2026-07", Status: domain.JournalStatusPending, Description: "legacy",
 			CreatedByPrincipalID: "x", CorrelationID: uuid.NewString(), BookID: bookID}
-		if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: 1}, {AccountCode: "4000", CreditAmount: 1}}); err != nil {
+		if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("1")}, {AccountCode: "4000", CreditAmount: domain.MustAmount("1")}}); err != nil {
 			t.Fatal(err)
 		}
 	}

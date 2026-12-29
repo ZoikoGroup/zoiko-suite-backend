@@ -72,6 +72,11 @@ func NewHTTPValidator(baseURL string, log *zap.Logger) *HTTPValidator {
 
 // ValidateExists calls GET {baseURL}/v1/jurisdictions/{jurisdictionID}.
 func (v *HTTPValidator) ValidateExists(ctx context.Context, jurisdictionID string) error {
+	// An unknown jurisdiction is a healthy answer to the caller's own mistake,
+	// not a failure of jurisdiction-rules-svc: it is carried out of the breaker
+	// in notFound, so a few bad ids can never open it and fail every other
+	// caller's creates closed for its timeout (live test 17 Dec 2026).
+	notFound := false
 	err := v.breaker.Execute(ctx, func() error {
 		// The id comes from the request body; escape it so it can only ever
 		// name one path segment.
@@ -97,7 +102,8 @@ func (v *HTTPValidator) ValidateExists(ctx context.Context, jurisdictionID strin
 		case http.StatusOK:
 			return nil
 		case http.StatusNotFound:
-			return domain.ErrJurisdictionNotFound
+			notFound = true
+			return nil
 		default:
 			v.log.Error("unexpected response from jurisdiction-rules-svc — failing closed",
 				zap.Int("status", resp.StatusCode),
@@ -113,6 +119,9 @@ func (v *HTTPValidator) ValidateExists(ctx context.Context, jurisdictionID strin
 			zap.String("breaker_state", v.breaker.GetState().String()),
 		)
 		return domain.ErrJurisdictionServiceUnavailable
+	}
+	if err == nil && notFound {
+		return domain.ErrJurisdictionNotFound
 	}
 
 	return err

@@ -175,6 +175,65 @@ var ExtendedObligationStatuses = map[string]bool{
 	ExtendedStatusDisputed: true,
 }
 
+// ExtendedTransitions enumerates the WFC-05 (spec §7.2) obligation_status
+// state machine of an EXTENDED obligation; store.TransitionExtended enforces
+// it under a row lock and available-actions offers it. FULFILLED, WAIVED,
+// NOT_APPLICABLE and SUPERSEDED are terminal (never a key). BREACHED and
+// DISPUTED (obligation-tracking-svc parity) are not: a breach can still be
+// disputed, and a dispute resolved back into the live clock.
+var ExtendedTransitions = map[string][]string{
+	ExtendedStatusCandidate: {ExtendedStatusPlanned, ExtendedStatusSuperseded},
+	ExtendedStatusPlanned:   {ExtendedStatusActive, ExtendedStatusSuperseded, ExtendedStatusNotApplicable},
+	ExtendedStatusActive: {
+		ExtendedStatusDueSoon, ExtendedStatusDue, ExtendedStatusOverdue,
+		ExtendedStatusInProgress, ExtendedStatusFulfilled, ExtendedStatusWaived,
+		ExtendedStatusNotApplicable, ExtendedStatusSuperseded,
+	},
+	ExtendedStatusDueSoon: {
+		ExtendedStatusDue, ExtendedStatusOverdue, ExtendedStatusInProgress,
+		ExtendedStatusFulfilled, ExtendedStatusWaived, ExtendedStatusNotApplicable,
+	},
+	ExtendedStatusDue: {
+		ExtendedStatusOverdue, ExtendedStatusInProgress, ExtendedStatusFulfilled,
+		ExtendedStatusWaived, ExtendedStatusNotApplicable,
+	},
+	ExtendedStatusOverdue: {
+		ExtendedStatusInProgress, ExtendedStatusFulfilled, ExtendedStatusWaived,
+		ExtendedStatusBreached,
+	},
+	ExtendedStatusInProgress: {
+		ExtendedStatusFulfilled, ExtendedStatusWaived, ExtendedStatusBreached,
+		ExtendedStatusDisputed,
+	},
+	ExtendedStatusBreached: {ExtendedStatusDisputed, ExtendedStatusFulfilled, ExtendedStatusWaived},
+	ExtendedStatusDisputed: {ExtendedStatusInProgress, ExtendedStatusFulfilled, ExtendedStatusWaived},
+}
+
+// finalObligationStatuses: no move leaves them, and the obligation's
+// attributes, controls and work are closed with it. CLOSED is the LEGACY
+// one; the other four are EXTENDED's (the names never overlap). "Final" used
+// to be spelled "CLOSED" everywhere, so a SUPERSEDED obligation could still be
+// edited and counted as an open duty (live test 21 Dec 2026).
+var finalObligationStatuses = map[string]bool{
+	"CLOSED":                    true,
+	ExtendedStatusFulfilled:     true,
+	ExtendedStatusWaived:        true,
+	ExtendedStatusNotApplicable: true,
+	ExtendedStatusSuperseded:    true,
+}
+
+// IsFinalObligationStatus reports whether an obligation in this status is
+// final, under either lifecycle model.
+func IsFinalObligationStatus(status string) bool { return finalObligationStatuses[status] }
+
+// IsOpenDuty reports whether an obligation in this status is something the
+// entity still owes: not final, and not an unvalidated AI candidate (000013:
+// "A CANDIDATE obligation is not yet real and must never be counted as an
+// open duty until validated").
+func IsOpenDuty(status string) bool {
+	return !finalObligationStatuses[status] && status != ExtendedStatusCandidate
+}
+
 // AnyObligationStatus reports whether status is valid under either lifecycle
 // model — used where a single query filter (e.g. ListObligations) may name
 // either, since the two coexist in one table.

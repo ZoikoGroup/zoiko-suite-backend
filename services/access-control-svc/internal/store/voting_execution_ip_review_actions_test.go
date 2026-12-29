@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000085 registers the actions board-resolutions-svc and contract-lifecycle-svc enforce for voting policies,
+// Migration 000099 registers the actions board-resolutions-svc and contract-lifecycle-svc enforce for voting policies,
 // identity bindings, proxies, external adoption, execution policies and evidence, and IP review cadence policies.
 
 var votingExecIPActions = map[string]string{
@@ -23,7 +23,7 @@ var votingExecIPActions = map[string]string{
 	"IP_REVIEW_POLICY_AUTHOR": "STANDARD", "IP_REVIEW_POLICY_APPROVE": "HIGH", "IP_REVIEW_POLICY_RETIRE": "HIGH", "IP_REVIEW_POLICY_BACKFILL": "HIGH",
 }
 
-// Each pair is the two sides of a maker-checker; no 000085 template may hold one action from each side.
+// Each pair is the two sides of a maker-checker; no 000099 template may hold one action from each side.
 var votingExecIPPairs = [][2][]string{
 	{{"VOTING_POLICY_CREATE"}, {"VOTING_POLICY_APPROVE", "VOTING_POLICY_RETIRE"}},
 	{{"IDENTITY_BINDING_RECORD"}, {"IDENTITY_BINDING_VERIFY", "IDENTITY_BINDING_REVOKE"}},
@@ -42,7 +42,7 @@ func allVotingExecIPActions() []string {
 	return out
 }
 
-func TestMigration000085_ActionsRegistered(t *testing.T) {
+func TestMigration000099_ActionsRegistered(t *testing.T) {
 	ctx := context.Background()
 	for action, risk := range votingExecIPActions {
 		var gotRisk string
@@ -51,7 +51,7 @@ func TestMigration000085_ActionsRegistered(t *testing.T) {
 	}
 }
 
-func TestMigration000085_MakerCheckerSeparationAndDenyByDefault(t *testing.T) {
+func TestMigration000099_MakerCheckerSeparationAndDenyByDefault(t *testing.T) {
 	ctx := context.Background()
 	var n int
 	for _, pair := range votingExecIPPairs {
@@ -62,23 +62,23 @@ func TestMigration000085_MakerCheckerSeparationAndDenyByDefault(t *testing.T) {
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM permission_bundle_defs WHERE permitted_actions && $1::text[]`, allVotingExecIPActions()).Scan(&n))
 	require.Equal(t, 0, n, "no bundle grants these actions by default")
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM role_template_versions
-		WHERE published_by <> 'migration:000085' AND permitted_actions && $1::text[]`, allVotingExecIPActions()).Scan(&n))
+		WHERE published_by <> 'migration:000099' AND permitted_actions && $1::text[]`, allVotingExecIPActions()).Scan(&n))
 	require.Equal(t, 0, n, "no other template grants these actions")
 }
 
-func TestMigration000085_EveryActionIsInATemplate(t *testing.T) {
+func TestMigration000099_EveryActionIsInATemplate(t *testing.T) {
 	ctx := context.Background()
 	for action := range votingExecIPActions {
 		var n int
 		require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM role_template_versions
-			WHERE published_by = 'migration:000085' AND $1 = ANY(permitted_actions)`, action).Scan(&n), action)
+			WHERE published_by = 'migration:000099' AND $1 = ANY(permitted_actions)`, action).Scan(&n), action)
 		require.GreaterOrEqual(t, n, 1, action)
 	}
 }
 
-func TestMigration000085_DownRemovesOwnActionsAndTemplates(t *testing.T) {
+func TestMigration000099_DownRemovesOwnActionsAndTemplates(t *testing.T) {
 	ctx := context.Background()
-	down, err := os.ReadFile("../../deployments/migrations/000085_register_voting_execution_and_ip_review_policy_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000099_register_voting_execution_and_ip_review_policy_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -90,6 +90,6 @@ func TestMigration000085_DownRemovesOwnActionsAndTemplates(t *testing.T) {
 		require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name = $1`, action).Scan(&n))
 		require.Equal(t, 0, n, action)
 	}
-	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000085'`).Scan(&n))
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000099'`).Scan(&n))
 	require.Equal(t, 0, n)
 }

@@ -74,6 +74,31 @@ func (m *Module) getRefund(w http.ResponseWriter, r *http.Request) {
 	kit.WriteJSON(w, http.StatusOK, map[string]any{"refund": rf, "control_exceptions": exc})
 }
 
+// getRefundPaymentSubject is payment-initiation-adapter-svc's re-check of a refund before it prepares an attempt (tracker PY-01).
+// It is read-only and returns the refund's state, its approved binding hash and the approved payment subject (entity, paying
+// account, payee, amount, currency). The hash and subject are returned ONLY while the refund still re-derives the hash it was
+// approved with; otherwise both are empty and the adapter refuses (fail closed). Which states may be paid is the adapter's rule.
+func (m *Module) getRefundPaymentSubject(w http.ResponseWriter, r *http.Request) {
+	c, ok := m.deps.Identify(w, r)
+	if !ok {
+		return
+	}
+	p := params(r)
+	ctx := r.Context()
+	var rf *Refund
+	if err := m.read(ctx, c.TenantID, func(tx pgx.Tx) (e error) { rf, e = getRefund(ctx, tx, c.TenantID, p["refund_id"], false); return }); err != nil {
+		m.fail(w, err)
+		return
+	}
+	out := map[string]any{"refund_id": rf.RefundID, "state": rf.State, "approved_hash": ""}
+	if rf.ApprovedHash != "" && rf.Binding() == rf.ApprovedHash {
+		out["approved_hash"] = rf.ApprovedHash
+		out["subject"] = map[string]string{"legal_entity_id": rf.LegalEntityID, "payer_account_ref": rf.PayerAccountRef,
+			"payee_ref": rf.DestinationRef, "amount": rf.Amount.String(), "currency": rf.Currency}
+	}
+	kit.WriteJSON(w, http.StatusOK, out)
+}
+
 // getRefundPaymentStatus returns the locally recorded payment state; live=true additionally asks the payment path (read-only).
 func (m *Module) getRefundPaymentStatus(w http.ResponseWriter, r *http.Request) {
 	c, ok := m.deps.Identify(w, r)

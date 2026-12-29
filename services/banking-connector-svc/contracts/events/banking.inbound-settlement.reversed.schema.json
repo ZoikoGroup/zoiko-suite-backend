@@ -1,0 +1,57 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.inbound-settlement.reversed (banking-connector-svc, schema 1.0.0): a linked compensating record against a confirmed inbound settlement (a return, recall or bank error). The settlement itself is never edited or deleted; consumers must not apply or must unwind cash linked to settlement_id.",
+  "properties": {
+    "reversal_id": {
+      "type": "string"
+    },
+    "settlement_id": {
+      "type": "string"
+    },
+    "settlement_key": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "legal_entity_id": {
+      "type": "string"
+    },
+    "transaction_id": {
+      "type": "string"
+    },
+    "amount": {
+      "type": "number"
+    },
+    "currency": {
+      "type": "string"
+    },
+    "classification": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "evidence_reference": {
+      "type": "string"
+    },
+    "reversed_at": {
+      "format": "date-time",
+      "type": "string"
+    }
+  },
+  "required": [
+    "reversal_id",
+    "settlement_id",
+    "settlement_key",
+    "tenant_id",
+    "legal_entity_id",
+    "transaction_id",
+    "amount",
+    "currency",
+    "classification",
+    "reason",
+    "evidence_reference",
+    "reversed_at"
+  ],
+  "type": "object"
+}

@@ -236,7 +236,12 @@ func (h *Handler) authorizeReadOf(w http.ResponseWriter, r *http.Request, princi
 	}
 	err := authz.ErrDenied
 	if legalEntityID != "" && legalEntityID != h.authzPlatformScopeID {
-		err = h.authz.CheckAllowed(r.Context(), principalID, legalEntityID, ActionReadDecision)
+		// A probe: the platform scope is still to be tried, so a DENY here
+		// refuses nothing and must not reach the ledger as a refusal. Asked
+		// plainly, every read by a tenant-wide reader wrote a false DENY,
+		// and the console, which opens the newest decision, wrote another on
+		// every reload (walkthrough F1, 15 Dec 2026).
+		err = h.authz.ProbeAllowed(r.Context(), principalID, legalEntityID, ActionReadDecision)
 	}
 	if errors.Is(err, authz.ErrDenied) {
 		err = h.authz.CheckAllowed(r.Context(), principalID, h.authzPlatformScopeID, ActionReadDecision)
@@ -277,6 +282,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Post("/v1/decisions/{decision_id}/replay", h.ReplayDecision)
 	r.Get("/v1/decisions/{decision_id}/replay-manifests", h.ListReplayManifests)
 	r.Get("/v1/replay-manifests", h.ListAllReplayManifests)
+	// What the caller may do here (probe checks only; 16 Dec 2026).
+	r.Get("/v1/access", h.GetAccess)
 
 	// G-07 Evidence ledger routes
 	r.Get("/v1/evidence/chain/verify", h.VerifyChain)
@@ -1160,7 +1167,7 @@ func (h *Handler) ListReplayManifests(w http.ResponseWriter, r *http.Request) {
 //	actor=actor-1                filter by actor_id
 //	entity=entity-1              filter by legal_entity_id
 //	action=PAYROLL_RELEASE       filter by action_type
-//	rule_basis=policy-v3-sod     filter by rule_basis
+//	rule_basis=policy-v3-sod     rule_basis contains this, case-insensitive
 //	from=2024-01-01T00:00:00Z    decided_at lower bound (RFC3339, inclusive)
 //	to=2024-12-31T23:59:59Z      decided_at upper bound (RFC3339, inclusive)
 //	domain=FINANCE_TAX           filter by domain code

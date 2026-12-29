@@ -34,6 +34,12 @@ type Config struct {
 	// these name the inbound topic and this consumer's own group id.
 	BNK06EventTopics  []string
 	BNK06EventGroupID string
+
+	// Statement evidence consumer (tracker PY-06): consumes banking-connector-svc's
+	// com.zoikosuite.banking.canonical-transaction.confirmed so a bank statement line settles,
+	// confirms or contradicts the payment its reference names.
+	StatementEventTopics  []string
+	StatementEventGroupID string
 }
 
 func Load() (*Config, error) {
@@ -63,6 +69,8 @@ func Load() (*Config, error) {
 		VaultWorkloadID:       getEnvOrDefault("VAULT_WORKLOAD_ID", "payment-status-svc"),
 		BNK06EventTopics:      strings.Split(getEnvOrDefault("BNK06_EVENT_TOPICS", "zoiko.payment-initiation.events"), ","),
 		BNK06EventGroupID:     getEnvOrDefault("BNK06_EVENT_GROUP_ID", "payment-status-svc-bnk06-events"),
+		StatementEventTopics:  strings.Split(getEnvOrDefault("STATEMENT_EVENT_TOPICS", "zoiko.banking.connector.events"), ","),
+		StatementEventGroupID: getEnvOrDefault("STATEMENT_EVENT_GROUP_ID", "payment-status-svc-statement-evidence"),
 	}, nil
 }
 

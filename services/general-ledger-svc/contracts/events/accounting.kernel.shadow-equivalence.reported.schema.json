@@ -1,0 +1,53 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.accounting.kernel.shadow-equivalence.reported (general-ledger-svc, schema 1.0.0): a Shadow Ledger Equivalence Report compared a legacy finance system's trial balance with a validated ZoikoSuite trial balance dataset.",
+  "properties": {
+    "report_id": {
+      "type": "string"
+    },
+    "trial_balance_snapshot_id": {
+      "type": "string"
+    },
+    "legal_entity_id": {
+      "type": "string"
+    },
+    "fiscal_period": {
+      "type": "string"
+    },
+    "source_system": {
+      "type": "string"
+    },
+    "source_extract_hash": {
+      "type": "string"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "EQUIVALENT",
+        "NOT_EQUIVALENT"
+      ]
+    },
+    "account_count": {
+      "type": "integer"
+    },
+    "different_count": {
+      "type": "integer",
+      "description": "accounts not matched: different, only in the legacy system, or only in ZoikoSuite"
+    },
+    "report_hash": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "account_count",
+    "different_count",
+    "fiscal_period",
+    "legal_entity_id",
+    "report_hash",
+    "report_id",
+    "source_extract_hash",
+    "source_system",
+    "trial_balance_snapshot_id",
+    "verdict"
+  ],
+  "type": "object"
+}

@@ -107,6 +107,38 @@ func TestDL3_OnlyDenyAndRequireApprovalAreQueuedForTheLedger(t *testing.T) {
 	}
 }
 
+// A probe's DENY (SkipLedgerRelay) is recorded in access_decision_log and
+// queued for nothing: on its own it refuses nothing (walkthrough F1, 15 Dec
+// 2026). The same DENY without the flag is queued as before.
+func TestDL3_AProbeDenyIsRecordedButNotQueuedForTheLedger(t *testing.T) {
+	pool := outboxPool(t)
+	s := store.New(pool, zap.NewNop())
+	s.SetDecisionLedger(ledger.Builder("svc-authorization", ""))
+	tenant := uuid.NewString()
+	record := func(skip bool) *domain.AccessDecisionLog {
+		t.Helper()
+		d, err := s.RecordAccessDecision(context.Background(), domain.RecordAccessDecisionParams{
+			PrincipalID: "p-probe", LegalEntityID: itEntity, ActionType: "GOVERNANCE_DECISION_READ",
+			Outcome: domain.OutcomeDenied, Basis: "no_grant", CorrelationID: "it-probe", TenantID: tenant,
+			Decision: domain.CanonicalDecisionDeny, ReasonCodes: []string{"NO_MATCHING_GRANT"}, SkipLedgerRelay: skip,
+		})
+		if err != nil {
+			t.Fatalf("record (skip=%v): %v", skip, err)
+		}
+		return d
+	}
+	probe := record(true)
+	if probe.AccessDecisionID == "" || probe.DecisionOutcome != domain.OutcomeDenied {
+		t.Fatalf("the probe was not recorded: %+v", probe)
+	}
+	if n := ledgerRows(t, pool, tenant, probe.AccessDecisionID); n != 0 {
+		t.Fatalf("a probe DENY queued %d ledger rows, want 0", n)
+	}
+	if n := ledgerRows(t, pool, tenant, record(false).AccessDecisionID); n != 1 {
+		t.Fatalf("the same DENY without the probe flag queued %d ledger rows, want 1", n)
+	}
+}
+
 // The ledger record shares the decision's transaction: when it cannot be
 // written, the decision is not recorded either (and the caller answers 503,
 // never an unlogged denial).

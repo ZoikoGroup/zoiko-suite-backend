@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000081 registers the actions board-resolutions-svc, contract-lifecycle-svc and esignature-integration-svc
+// Migration 000095 registers the actions board-resolutions-svc, contract-lifecycle-svc and esignature-integration-svc
 // enforce for LEG-04, LEG-05 and LEG-08 governance, and publishes one template per duty so that preparing and deciding,
 // and operating and validating signer authority, can be held by different people.
 
@@ -21,7 +21,7 @@ var leg0408Actions = []string{
 	"CERTIFICATE_VALIDATION_RECORD", "CERTIFICATE_VALIDATION_READ", "SIGNER_AUTHORITY_VALIDATE",
 }
 
-func TestMigration000081_ActionsRegisteredAndSeparated(t *testing.T) {
+func TestMigration000095_ActionsRegisteredAndSeparated(t *testing.T) {
 	ctx := context.Background()
 	for _, a := range leg0408Actions {
 		var n int
@@ -37,14 +37,14 @@ func TestMigration000081_ActionsRegisteredAndSeparated(t *testing.T) {
 	require.Equal(t, 0, holders)
 }
 
-func TestMigration000081_DownRemovesOwnActionsAndTemplates(t *testing.T) {
+func TestMigration000095_DownRemovesOwnActionsAndTemplates(t *testing.T) {
 	ctx := context.Background()
-	// 000082 adds a version to a template 000081 created, so it is rolled back first, as a real rollback would.
-	later, err := os.ReadFile("../../deployments/migrations/000082_register_esignature_and_filing_reject_actions.down.sql")
+	// 000096 adds a version to a template 000095 created, so it is rolled back first, as a real rollback would.
+	later, err := os.ReadFile("../../deployments/migrations/000096_register_esignature_and_filing_reject_actions.down.sql")
 	require.NoError(t, err)
-	latest, err := os.ReadFile("../../deployments/migrations/000083_register_dispute_roster_and_share_filing_actions.down.sql")
+	latest, err := os.ReadFile("../../deployments/migrations/000097_register_dispute_roster_and_share_filing_actions.down.sql")
 	require.NoError(t, err)
-	down, err := os.ReadFile("../../deployments/migrations/000081_register_leg04_to_leg08_actions.down.sql")
+	down, err := os.ReadFile("../../deployments/migrations/000095_register_leg04_to_leg08_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
@@ -58,6 +58,6 @@ func TestMigration000081_DownRemovesOwnActionsAndTemplates(t *testing.T) {
 	var n int
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name = ANY($1)`, leg0408Actions).Scan(&n))
 	require.Equal(t, 0, n)
-	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000081'`).Scan(&n))
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by = 'migration:000095'`).Scan(&n))
 	require.Equal(t, 0, n)
 }

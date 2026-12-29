@@ -410,6 +410,74 @@ $BUNDLES = @(
         Actions = @("PERIOD_CLOSE_CONFIG", "PERIOD_CLOSE_VIEW", "PERIOD_CLOSE_INITIATE")
     },
     @{
+        # general-ledger-svc's journal approval lifecycle and accounting kernel (ACC-01..ACC-16). The approval half of
+        # each pair (approve, reject, certify, sign, seal, override) is NOT here: it is on ACC_CHECKER below, held by
+        # the SoD approver only, so the maker/checker split is demonstrable. The service's own identity checks
+        # (approver != preparer, etc.) remain the real control.
+        Code    = "GL_KERNEL_OPERATOR"
+        Service = "general-ledger-svc"
+        Actions = @(
+            "GL_JOURNAL_AMEND", "GL_JOURNAL_SUBMIT", "GL_JOURNAL_CORRECT", "GL_JOURNAL_POST_REQUEST",
+            "GL_JOURNAL_WITHDRAW", "GL_RECURRING_MANAGE", "GL_RECURRING_GENERATE", "GL_TRIAL_BALANCE_COMPILE",
+            "GL_TRIAL_BALANCE_VIEW", "GL_TRIAL_BALANCE_VALIDATE", "GL_TRIAL_BALANCE_EXPORT", "GL_SHADOW_LEDGER_COMPARE",
+            "GL_SHADOW_LEDGER_READ", "GL_LEDGER_QUERY",
+            "GL_PERIOD_READ", "GL_CLOSE_EVIDENCE_READ", "GL_CLOSE_REVIEW_POSTING", "GL_BOOK_READ", "GL_BOOK_MANAGE", "GL_DIMENSION_READ", "GL_DIMENSION_MANAGE",
+            "GL_EVENT_READ", "GL_EVENT_REGISTER", "GL_RULE_READ", "GL_RULE_MANAGE", "GL_POSTING_VIEW",
+            "GL_POSTING_EVALUATE", "GL_POSTING_EXECUTE", "GL_POSTING_REPROCESS", "GL_POSTING_REVERSE",
+            "GL_FX_RATE_READ", "GL_FX_RATE_MANAGE", "GL_REVALUATION_READ", "GL_REVALUATION_RUN",
+            "GL_ALLOCATION_READ", "GL_ALLOCATION_MANAGE", "GL_ALLOCATION_RUN", "GL_CONSOLIDATION_READ",
+            "GL_CONSOLIDATION_MANAGE", "GL_CONSOLIDATION_RUN", "GL_RECON_READ", "GL_RECON_RUN", "GL_RECON_RESOLVE",
+            "GL_RECON_TOLERANCE_MANAGE", "GL_SNAPSHOT_READ", "GL_MIGRATION_READ", "GL_MIGRATION_STAGE",
+            "GL_MIGRATION_RECONCILE", "GL_LEDGER_REBUILD_BALANCES"
+        )
+    },
+    @{
+        # general-ledger-svc chart of accounts and account mapping (ACC-01/ACC-02), maker side.
+        Code    = "COA_OPERATOR"
+        Service = "general-ledger-svc"
+        Actions = @(
+            "COA_ACCOUNT_VIEW", "COA_ACCOUNT_CREATE", "COA_ACCOUNT_AMEND", "COA_ACCOUNT_ACTIVATE",
+            "COA_ACCOUNT_DEACTIVATE", "COA_ACCOUNT_REPARENT", "COA_MAPPING_VIEW", "COA_MAPPING_CREATE",
+            "COA_MAPPING_SET", "COA_MAPPING_SUPERSEDE"
+        )
+    },
+    @{
+        # financial-close-svc beyond the period register: reopen requests, accruals, prepayments, allocations, FX
+        # revaluation, lineage, snapshots and subledger controls (maker side; approvals are on ACC_CHECKER).
+        Code    = "CLOSE_OPERATIONS"
+        Service = "financial-close-svc"
+        Actions = @(
+            "PERIOD_REOPEN", "ACCRUAL_CREATE", "ACCRUAL_AMEND", "ACCRUAL_CANCEL", "ACCRUAL_RECOGNIZE",
+            "ACCRUAL_RECOGNITION_REVERSE", "ACCRUAL_VIEW", "PREPAYMENT_CREATE", "PREPAYMENT_MODIFY",
+            "PREPAYMENT_RECOGNIZE", "PREPAYMENT_TERMINATE", "PREPAYMENT_VIEW", "ALLOCATION_RULE_CREATE",
+            "ALLOCATION_RULE_SUPERSEDE", "ALLOCATION_EXECUTE", "ALLOCATION_VIEW", "FX_REVALUATION_START",
+            "FX_REVALUATION_VIEW", "FX_REVALUATION_POST", "LINEAGE_VIEW", "LINEAGE_VERIFY_PATH", "LINEAGE_REBUILD",
+            "LINEAGE_QUARANTINE", "SNAPSHOT_CREATE", "SNAPSHOT_VIEW", "SNAPSHOT_VERIFY", "SNAPSHOT_SEAL",
+            "SUBLEDGER_CONTROL_RUN", "SUBLEDGER_CONTROL_VIEW", "SUBLEDGER_CONTROL_RESOLVE"
+        )
+    },
+    @{
+        # treasury-svc BNK-01/08/09/10, maker side (publishing, verification and transfer approval are on
+        # ACC_CHECKER).
+        Code    = "TREASURY_OPERATIONS"
+        Service = "treasury-svc"
+        Actions = @(
+            "TREASURY_POSITIONS_VIEW", "TREASURY_ACCOUNT_REGISTER", "BANK_ACCOUNT_MANAGE",
+            "BANK_ACCOUNT_VIEW_MASKED", "TREASURY_CASH_POSITION_CALCULATE", "TREASURY_FX_EXPOSURE_CALCULATE",
+            "TREASURY_FX_RATE_RECORD", "TREASURY_THRESHOLD_SET", "TREASURY_TRANSFER_INITIATE",
+            "TREASURY_TRANSFER_MODIFY", "TREASURY_TRANSFER_RESOLVE"
+        )
+    },
+    @{
+        # tenant-entity-registry-svc REF-03 exchange rates: register sources and ingest observations. Approving a rate
+        # set is ACC_CHECKER's (REF-03: the rate source operator cannot approve an exceptional rate).
+        Code    = "REF03_FX_OPERATOR"
+        Service = "tenant-entity-registry-svc"
+        Actions = @(
+            "FX_SOURCE_MANAGE", "FX_OBSERVATION_INGEST", "FX_OBSERVATION_SUPERSEDE"
+        )
+    },
+    @{
         # financial-control-svc (ZS-CONTROL-001). DEFINE / APPROVE_RULE / EXECUTE / CERTIFY /
         # EXCEPTION_WAIVE / REPERFORM / REVOKE are deliberately separate actions: a real tenant
         # should grant them through separate roles. The service itself also refuses a certifier
@@ -773,6 +841,15 @@ $BUNDLES = @(
             "ENTITY_HIERARCHY_CREATE", "ENTITY_HIERARCHY_END_DATE", "ENTITY_JURISDICTION_ASSIGN", "ENTITY_JURISDICTION_END_DATE",
             "ENTITY_OWNERSHIP_VIEW", "ENTITY_OWNERSHIP_PROPOSE", "ENTITY_OWNERSHIP_APPROVE",
             "ENTITY_OWNERSHIP_SUPERSEDE", "ENTITY_OWNERSHIP_END",
+            # The tenant-administration reads (tenant record, defaults, host
+            # bindings, lifecycle, workspaces, residency region, registry
+            # summary), checked since 9 Dec 2026 (access-control 000073).
+            "TENANT_READ",
+            # Read gate phase 2 (RG-2, access-control 000075): the entity
+            # directory and records, and the reference / master data (FX,
+            # units, reference sets, dimensions, books, parties, addresses,
+            # registrations, imports, residency).
+            "ENTITY_READ", "MASTER_DATA_READ",
             "TENANT_PROVISION", "TENANT_PROVISION_APPROVE", "TENANT_ACTIVATE", "TENANT_ACTIVATE_APPROVE",
             "TENANT_SUSPEND", "TENANT_RESUME", "TENANT_LIFECYCLE_TRANSITION", "TENANT_DEFAULTS_CHANGE",
             "TENANT_HOME_REGION_CHANGE", "TENANT_HOME_REGION_CHANGE_APPROVE", "TENANT_HOST_BINDING_CREATE",
@@ -956,6 +1033,11 @@ $BUNDLES = @(
             # discovery"): roles and bundles, delegations.
             "iam.role.read",
             "iam.delegation.read",
+            # access-control-svc checks these on its reads since 9 Dec 2026
+            # (its migration 000072): iam.role.read above covers the catalogue,
+            # iam.assignment.read the assignment requests, and this one the
+            # access review campaigns.
+            "iam.access_review.read",
             "iam.abac_rule.manage",
             "iam.delegation.grant",
             "iam.delegation.revoke",
@@ -1008,6 +1090,10 @@ $BUNDLES = @(
                     "IDENTITY_PRINCIPAL_CREATE", "IDENTITY_PASSWORD_RESET_REQUEST",
                     "IDENTITY_PASSWORD_RESET_APPROVE", "IDENTITY_AUTH_EVENTS_READ",
                     "IDENTITY_SUBJECT_MERGE", "IDENTITY_MFA_RESET",
+                    # 11 Dec 2026 (access-control 000076): a password locked
+                    # after too many wrong tries holds until an administrator
+                    # unlocks it (POST /v1/principals/{id}/password/unlock).
+                    "IDENTITY_PASSWORD_UNLOCK",
                     "IDENTITY_SUPPORT_CONTEXT_ATTACH", "IDENTITY_SUPPORT_CONTEXT_REVIEW",
                     "IDENTITY_SUPPORT_CONTEXT_APPROVE", "IDENTITY_SUPPORT_CONTEXT_REVOKE",
                     "IDENTITY_CONTEXT_EXPLAIN", "IDENTITY_CONTEXT_CACHE_REFRESH",
@@ -1031,7 +1117,10 @@ $BUNDLES = @(
         # in every tenant; this bundle is the demo tenant verification.
         Code    = "IDENTITY_PROVISIONING_OPERATOR"
         Service = "identity-context-svc"
-        Actions = @("ROLE_MANAGE")
+        # 14 Dec 2026 (authorization 000050): access-control-svc forwards
+        # svc-identity-context to authorization-svc's role-assignment admin
+        # API, which needs iam.assignment.grant (and revoke on deprovision).
+        Actions = @("ROLE_MANAGE", "iam.assignment.grant", "iam.assignment.revoke")
     },
     @{
         # siem-integration-svc (access-control 000024): configuring where the
@@ -1040,6 +1129,16 @@ $BUNDLES = @(
         Code    = "SIEM_FULL"
         Service = "siem-integration-svc"
         Actions = @("SIEM_EXPORTER_CREATE", "SIEM_EXPORTER_READ", "SIEM_EVENT_READ")
+    },
+    @{
+        # 15 Dec 2026 (access-control 000078): the console's Gateway
+        # Authentication page and its verify tool explain how the edge decides
+        # (trusted headers, edge strip, when checks fail open), so they are for
+        # platform and security operators only. The console asks for this
+        # action before rendering either; gateway-auth-svc's probes stay public.
+        Code    = "GATEWAY_DIAGNOSTICS"
+        Service = "console (gateway-auth-svc diagnostics)"
+        Actions = @("GATEWAY_DIAGNOSTICS_READ")
     },
     @{
         # retention-registry-svc. LEGAL_HOLD_RELEASE is deliberately in the same
@@ -1513,6 +1612,54 @@ function Invoke-Authz {
     }
 }
 
+# GET twin of Invoke-Authz, for the admin list endpoints.
+function Invoke-AuthzGet {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [string] $Actor = $PRINCIPAL_ID
+    )
+    $headers = New-AuthzEnvelope -Path $Path -Actor $Actor
+    try {
+        $response = Invoke-WebRequest -Uri "$AUTHZ$Path" -Method GET -Headers $headers -UseBasicParsing -TimeoutSec 10
+        return @{ status = [int] $response.StatusCode; body = $response.Content | ConvertFrom-Json }
+    } catch {
+        $status = if ($_.Exception.Response) { [int] $_.Exception.Response.StatusCode.value__ } else { 0 }
+        $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+        throw "GET $Path failed ($status): $detail"
+    }
+}
+
+# A role carrying an iam.* action is privileged (IAM_ADMIN_FULL is on CONSOLE_DEMO_OPERATOR), and so is any
+# assignment on the platform scope: authorization-svc then records the assignment PENDING_APPROVAL (GOV-12) unless the
+# caller holds iam.assignment.approve_privileged AT THE ASSIGNMENT'S SCOPE. Nothing approved those rows, so on a fresh
+# volume the demo role's legal-entity assignments stayed pending and the console held 0 of its legal-entity actions.
+#
+# This approves every pending assignment of the given principals with an independent checker: the first of the seed
+# admin, the approver and the demo principal that is neither the maker (assigned_by) nor the target. Idempotent: an
+# approved row is skipped, and a re-run on an old volume clears the rows earlier runs left pending.
+function Approve-PendingAssignments {
+    param([string[]] $Principals)
+    foreach ($target in $Principals) {
+        $list = Invoke-AuthzGet -Actor $SEED_ADMIN_ID -Path "/v1/admin/role-assignments?principal_id=$target"
+        # Test for an array first: on an array, $list.body.items is member enumeration -- an array of $nulls, which is
+        # truthy -- so the old "if ($body.items)" form silently turned every row into $null.
+        $rows = if ($list.body -is [array]) { $list.body } elseif ($null -ne $list.body.items) { $list.body.items } else { @() }
+        foreach ($a in @($rows)) {
+            if ($a.approval_status -ne "PENDING_APPROVAL") { continue }
+            $checker = @($SEED_ADMIN_ID, $APPROVER_ID, $PRINCIPAL_ID) |
+                Where-Object { $_ -ne $a.assigned_by -and $_ -ne $a.principal_id } | Select-Object -First 1
+            Write-Host "approve pending assignment $($a.principal_role_assignment_id) ($($a.role_id) to $target on $($a.legal_entity_id)) as $checker" -NoNewline
+            $decided = Invoke-Authz -Actor $checker -Path "/v1/admin/role-assignments/$($a.principal_role_assignment_id)/approve" -Body @{
+                # A privileged command needs reason_code or purpose (ZS-IAM-001 s16), and the version it decides.
+                reason_code      = "DEMO_SEED_BOOTSTRAP"
+                purpose          = "independent approval of a development grant made by the demo seed"
+                expected_version = $a.version
+            }
+            Write-Host "  -> $($decided.status) $($decided.body.approval_status)"
+        }
+    }
+}
+
 function Get-Decision {
     param(
         [Parameter(Mandatory)] [string] $Action,
@@ -1620,7 +1767,8 @@ if ($missing.Count -eq 0) {
     if ((Get-Decision -Action "iam.role.manage" -Scope $TENANT_ID).decision_outcome -ne "GRANTED" -or
         (Get-Decision -Action "iam.assignment.grant" -Scope $TENANT_ID -Principal $APPROVER_ID).decision_outcome -ne "GRANTED" -or
         (Get-Decision -Action "iam.permission_bundle.manage" -Scope $TENANT_ID -Principal $SEED_ADMIN_ID).decision_outcome -ne "GRANTED" -or
-        (Get-Decision -Action "iam.assignment.grant" -Scope $PLATFORM_SCOPE -Principal $SEED_ADMIN_ID).decision_outcome -ne "GRANTED") {
+        (Get-Decision -Action "iam.assignment.grant" -Scope $PLATFORM_SCOPE -Principal $SEED_ADMIN_ID).decision_outcome -ne "GRANTED" -or
+        (Get-Decision -Action "iam.assignment.approve_privileged" -Scope $LEGAL_ENTITY -Principal $SEED_ADMIN_ID).decision_outcome -ne "GRANTED") {
         Write-Host "0  bootstrap the IAM admin grant directly (the admin API refuses everyone until one exists)" -NoNewline
         $iamActions = ($BUNDLES | Where-Object { $_.Code -eq "IAM_ADMIN_FULL" }).Actions | ConvertTo-Json -Compress
         $sql = @"
@@ -1648,6 +1796,12 @@ INSERT INTO principal_role_assignments (principal_id, role_id, legal_entity_id, 
 SELECT '$SEED_ADMIN_ID', '$SEED_ADMIN_ROLE_ID', '$TENANT_ID', now() - interval '1 minute', 'seed-bootstrap'
 WHERE NOT EXISTS (SELECT 1 FROM principal_role_assignments
                   WHERE principal_id = '$SEED_ADMIN_ID' AND role_id = '$SEED_ADMIN_ROLE_ID' AND legal_entity_id = '$TENANT_ID');
+-- The legal entity too: a privileged assignment there is decided by a holder of
+-- iam.assignment.approve_privileged AT the legal entity (see Approve-PendingAssignments).
+INSERT INTO principal_role_assignments (principal_id, role_id, legal_entity_id, effective_from, assigned_by)
+SELECT '$SEED_ADMIN_ID', '$SEED_ADMIN_ROLE_ID', '$LEGAL_ENTITY', now() - interval '1 minute', 'seed-bootstrap'
+WHERE NOT EXISTS (SELECT 1 FROM principal_role_assignments
+                  WHERE principal_id = '$SEED_ADMIN_ID' AND role_id = '$SEED_ADMIN_ROLE_ID' AND legal_entity_id = '$LEGAL_ENTITY');
 -- Platform scope too: an assignment on the platform-scope entity can only be
 -- made by a holder of iam.assignment.grant AT platform scope.
 INSERT INTO principal_role_assignments (principal_id, role_id, legal_entity_id, effective_from, assigned_by)
@@ -1981,6 +2135,8 @@ try {
     }
 }
 
+Approve-PendingAssignments -Principals @($PRINCIPAL_ID, $APPROVER_ID)
+
 # Confirm through the same path the services use, rather than trusting that a
 # pile of 201s adds up to a working grant.
 Write-Host ""
@@ -2183,6 +2339,109 @@ foreach ($pair in $REF01_SOD_PAIRS) {
     }
 }
 
+# -- Accounting checker: the approval half of GL, close, treasury and REF-03 ------
+#
+# One role, held by the SoD approver only. Every action here is the decision on
+# work someone else prepared (approve, reject, certify, sign, seal, override,
+# publish, authorize), and the services refuse it from the preparer anyway; the
+# role keeps the demo maker from holding them at all, so a run proves the split
+# with two distinct principals, as REF05/REP-01 do. The maker side of each is in
+# $BUNDLES (GL_KERNEL_OPERATOR, COA_OPERATOR, CLOSE_OPERATIONS,
+# TREASURY_OPERATIONS, REF03_FX_OPERATOR). Actions copied from the action
+# constants in those services -- re-grep them before editing.
+$ACCOUNTING_CHECKER_ROLES = @(
+    @{
+        RoleId     = "88888888-8888-8888-8888-888888888885"
+        Code       = "ACC_CHECKER"
+        Name       = "Accounting Checker"
+        Principal  = $APPROVER_ID
+        BundleCode = "ACC_CHECKER"
+        Actions    = @(
+            "GL_JOURNAL_APPROVE", "GL_JOURNAL_REJECT", "GL_RULE_APPROVE", "GL_RULE_ACTIVATE", "GL_FX_RATE_APPROVE",
+            "GL_ALLOCATION_APPROVE", "GL_CONSOLIDATION_CERTIFY", "GL_RECON_APPROVE", "GL_SNAPSHOT_SIGN",
+            "GL_MIGRATION_APPROVE", "GL_MIGRATION_POST", "GL_PERIOD_SEAL", "GL_PERIOD_REOPEN",
+            "GL_SOFT_CLOSE_POSTING_OVERRIDE", "COA_ACCOUNT_CHANGE_APPROVE", "COA_MAPPING_APPROVE",
+            "COA_MAPPING_ACTIVATE", "COA_CONTROL_ACCOUNT_POSTING_OVERRIDE", "PERIOD_CLOSE_APPROVE",
+            "PERIOD_REOPEN_APPROVE", "PERIOD_CLOSE_EXCLUSION_APPROVE", "ACCRUAL_APPROVE", "PREPAYMENT_APPROVE",
+            "ALLOCATION_RULE_APPROVE", "FX_REVALUATION_APPROVE", "SNAPSHOT_CERTIFY", "SNAPSHOT_SUPERSEDE",
+            "SUBLEDGER_CONTROL_CERTIFY", "BANK_ACCOUNT_VERIFY", "BANK_ACCOUNT_CLOSE",
+            "TREASURY_CASH_POSITION_PUBLISH", "TREASURY_FX_EXPOSURE_PUBLISH", "TREASURY_TRANSFER_APPROVE",
+            "TREASURY_TRANSFER_AUTHORIZE", "TREASURY_TRANSFER_EXECUTE", "FX_RATE_SET_APPROVE", "FX_RATE_SET_CLOSE"
+        )
+    }
+)
+
+# Grant-MakerCheckerRoles creates each role, its bundle and its assignments (legal entity and platform scope) where
+# a probe finds a grant missing, approves what that leaves pending, then verifies every grant and that the demo
+# maker holds none of the checker-only actions. Failures are added to $failed, like the sections above.
+function Grant-MakerCheckerRoles {
+    param([array] $Roles, [string] $Label, [string[]] $CheckerOnly)
+    foreach ($r in $Roles) {
+        $roleMissing = @()
+        foreach ($action in $r.Actions) {
+            foreach ($scope in @($LEGAL_ENTITY, $PLATFORM_SCOPE)) {
+                $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+                    principal_id = $r.Principal; legal_entity_id = $scope; action_type = $action
+                }
+                if ($probe.body.decision_outcome -ne "GRANTED") { $roleMissing += "$action@$scope" }
+            }
+        }
+        if ($roleMissing.Count -eq 0) {
+            Write-Host "$($r.Code): already granted to $($r.Principal)" -ForegroundColor Green
+            continue
+        }
+        Write-Host "$($r.Code): $($roleMissing.Count) grants missing" -ForegroundColor Yellow
+        Write-Host "role $($r.Code)" -NoNewline
+        try {
+            $role = Invoke-Authz -Path "/v1/admin/roles" -Body @{
+                role_id = $r.RoleId; tenant_id = $TENANT_ID; role_code = $r.Code; role_name = $r.Name
+                role_scope_type = "LEGAL_ENTITY"; created_by_principal_id = $PRINCIPAL_ID
+            }
+            Write-Host "  -> $($role.status)"
+        } catch {
+            Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+        }
+        $bundle = Invoke-Authz -Path "/v1/admin/roles/$($r.RoleId)/permission-bundles" -Body @{
+            bundle_code = $r.BundleCode; permitted_actions = $r.Actions
+        }
+        Write-Host "bundle $($r.BundleCode)  -> $($bundle.status) [$($r.Actions.Count) actions]"
+        Add-Ref05Assignment -PrincipalId $r.Principal -RoleId $r.RoleId -Scope $LEGAL_ENTITY -Label "legal entity"
+        Add-Ref05Assignment -PrincipalId $r.Principal -RoleId $r.RoleId -Scope $PLATFORM_SCOPE -Label "platform scope"
+    }
+    Approve-PendingAssignments -Principals @($Roles | ForEach-Object { $_.Principal } | Sort-Object -Unique)
+
+    Write-Host "Verifying $Label roles:" -ForegroundColor Cyan
+    $roleFailures = 0
+    foreach ($r in $Roles) {
+        foreach ($action in $r.Actions) {
+            foreach ($scope in @($LEGAL_ENTITY, $PLATFORM_SCOPE)) {
+                $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+                    principal_id = $r.Principal; legal_entity_id = $scope; action_type = $action
+                }
+                if ($probe.body.decision_outcome -ne "GRANTED") {
+                    $script:failed += "$action ($($r.Code) on $scope)"; $roleFailures++
+                }
+            }
+        }
+    }
+    $makerHolds = @()
+    foreach ($action in $CheckerOnly) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+            principal_id = $PRINCIPAL_ID; legal_entity_id = $LEGAL_ENTITY; action_type = $action
+        }
+        if ($probe.body.decision_outcome -eq "GRANTED") { $makerHolds += $action }
+    }
+    if ($makerHolds.Count -gt 0) {
+        $script:failed += "$PRINCIPAL_ID (the maker) unexpectedly holds checker-only actions: $($makerHolds -join ', ')"
+        Write-Host "     maker unexpectedly holds $($makerHolds -join ', ')" -ForegroundColor Red
+    }
+    if ($roleFailures -eq 0 -and $makerHolds.Count -eq 0) {
+        Write-Host ("     {0}: every grant in place; the maker holds none of the {1} checker-only actions" -f $Label, $CheckerOnly.Count) -ForegroundColor Green
+    }
+}
+
+Grant-MakerCheckerRoles -Roles $ACCOUNTING_CHECKER_ROLES -Label "accounting checker" -CheckerOnly $ACCOUNTING_CHECKER_ROLES[0].Actions
+
 # --- Token vault: who may see raw bank details (TOKEN_DETOKENIZE) -----------
 #
 # Security Standard SEC-T15: "detokenization requires additional scoped
@@ -2330,6 +2589,214 @@ foreach ($p in @($PRINCIPAL_ID, $APPROVER_ID)) {
             Write-Host "     $p does not hold TOKEN_DETOKENIZE on $scope ($outcome)" -ForegroundColor Green
         }
     }
+}
+
+# Tenants & Entities console e2e (tests/e2e/console/tenants.spec.ts, tests 4-5).
+# tenant-entity-registry-svc authorizes an entity change AT the entity it changes,
+# and the approval of a legal-name change there too (profile.amend.approve), so
+# the demo grants on the demo entity do not reach the spec's E2E entity. Console
+# Demo Operator cannot be granted there: it carries iam.* actions, so the grant
+# waits for an approver holding iam.assignment.approve_privileged AT that entity,
+# and nobody does. These two roles carry no iam.* action (no approver needed) and
+# only what the two steps use, split maker / checker. The user approved them on
+# 7 Dec 2026. Scoped to that one entity.
+$TENANTS_E2E_ENTITY = "01a1d3c1-c448-7cea-a5fd-c0d38da43dc2"   # E2E Jurisdiction Holdings f671dc70 (tenant 1111...)
+$TENANTS_E2E_ROLES = @(
+    @{
+        RoleId     = "5eed0000-0000-4000-8000-00000000a021"
+        Code       = "TENANTS_E2E_ENTITY_MAKER"
+        Name       = "Tenants e2e entity maker (one E2E entity)"
+        Principal  = $PRINCIPAL_ID
+        BundleCode = "TENANTS_E2E_ENTITY_MAKER"
+        Actions    = @("ENTITY_UPDATE", "ENTITY_PROFILE_AMEND", "APPROVAL_REQUEST_READ")
+    },
+    @{
+        RoleId     = "5eed0000-0000-4000-8000-00000000a022"
+        Code       = "TENANTS_E2E_ENTITY_CHECKER"
+        Name       = "Tenants e2e entity checker (one E2E entity)"
+        Principal  = $APPROVER_ID
+        BundleCode = "TENANTS_E2E_ENTITY_CHECKER"
+        Actions    = @("ENTITY_PROFILE_AMEND_APPROVE", "APPROVAL_REQUEST_READ")
+    }
+)
+
+foreach ($r in $TENANTS_E2E_ROLES) {
+    $roleMissing = @()
+    foreach ($action in $r.Actions) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+            principal_id = $r.Principal; legal_entity_id = $TENANTS_E2E_ENTITY; action_type = $action
+        }
+        if ($probe.body.decision_outcome -ne "GRANTED") { $roleMissing += $action }
+    }
+    if ($roleMissing.Count -eq 0) {
+        Write-Host "$($r.Code): already granted to $($r.Principal)" -ForegroundColor Green
+        continue
+    }
+    Write-Host "$($r.Code): $($roleMissing.Count) grants missing" -ForegroundColor Yellow
+    Write-Host "role $($r.Code)" -NoNewline
+    try {
+        $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+            role_id                 = $r.RoleId
+            tenant_id               = $TENANT_ID
+            role_code               = $r.Code
+            role_name               = $r.Name
+            role_scope_type         = "LEGAL_ENTITY"
+            created_by_principal_id = $SEED_ADMIN_ID
+        }
+        Write-Host "  -> $($role.status)"
+    } catch {
+        Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+    }
+    $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$($r.RoleId)/permission-bundles" -Body @{
+        bundle_code       = $r.BundleCode
+        permitted_actions = $r.Actions
+    }
+    Write-Host "bundle $($r.BundleCode)  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+    Add-Ref05Assignment -PrincipalId $r.Principal -RoleId $r.RoleId -Scope $TENANTS_E2E_ENTITY -Label "tenants e2e entity"
+}
+
+Write-Host "Verifying tenants e2e entity grants:" -ForegroundColor Cyan
+foreach ($r in $TENANTS_E2E_ROLES) {
+    foreach ($action in $r.Actions) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+            principal_id = $r.Principal; legal_entity_id = $TENANTS_E2E_ENTITY; action_type = $action
+        }
+        if ($probe.body.decision_outcome -ne "GRANTED") {
+            $failed += "$action ($($r.Code) for $($r.Principal) on $TENANTS_E2E_ENTITY)"
+            Write-Host ("     {0,-38} {1,-30} -> {2}" -f $r.Principal, $action, $probe.body.decision_outcome) -ForegroundColor Red
+        } else {
+            Write-Host ("     {0,-38} {1,-30} -> GRANTED" -f $r.Principal, $action) -ForegroundColor Green
+        }
+    }
+}
+# Maker-checker stays split: the maker may not approve, the checker may not propose.
+foreach ($pair in @(@($PRINCIPAL_ID, "ENTITY_PROFILE_AMEND_APPROVE"), @($APPROVER_ID, "ENTITY_PROFILE_AMEND"))) {
+    $outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{
+        principal_id = $pair[0]; legal_entity_id = $TENANTS_E2E_ENTITY; action_type = $pair[1]
+    }).body.decision_outcome
+    if ($outcome -eq "GRANTED") {
+        $failed += "$($pair[0]) unexpectedly holds $($pair[1]) on $TENANTS_E2E_ENTITY"
+        Write-Host "     $($pair[0]) holds $($pair[1]) on the e2e entity -- too broad" -ForegroundColor Red
+    } else {
+        Write-Host "     $($pair[0]) does not hold $($pair[1]) on the e2e entity ($outcome)" -ForegroundColor Green
+    }
+}
+
+# Read gate phase 2 (RG-2, 9 Dec 2026): tenant-entity-registry-svc checks
+# ENTITY_READ on the entity list and entity reads. The list is the entity picker
+# of twelve console pages, and services that forward the caller's envelope
+# (workflow, evidence-requirements, obligations, ...) read an entity as that
+# caller, so every demo person needs it, not only those holding Console Demo
+# Operator: hr.director@, procurement@ and security.audit@ hold no role at all,
+# tax.officer@ and cfo@ hold it on the platform scope only. One narrow role,
+# ENTITY_READ alone (no iam.* action, so no approver is needed), assigned to all
+# seven on the scopes the console reads at. It mirrors the ENTITY_DIRECTORY_READER
+# template (access-control 000075). Requested by the user on 9 Dec 2026.
+$ENTITY_READER_ROLE_ID = "5eed0000-0000-4000-8000-00000000a030"
+$ENTITY_READER_PRINCIPALS = @(
+    "33333333-3333-3333-3333-333333333333",  # admin@
+    "44444444-4444-4444-4444-444444444444",  # tax.officer@
+    "55555555-5555-5555-5555-555555555555",  # cfo@
+    "66666666-6666-6666-6666-666666666666",  # legal.counsel@
+    "77777777-7777-7777-7777-777777777777",  # hr.director@
+    "88888888-8888-8888-8888-888888888888",  # procurement@
+    "99999999-9999-9999-9999-999999999999"   # security.audit@
+)
+# The demo entity, the platform scope (a registry read naming no entity is
+# checked there) and the tenants e2e entity. Not the tenant id: authorization-svc
+# answers a decision there 403 tenant_scope_mismatch, it is not a legal entity.
+$ENTITY_READER_SCOPES = @($LEGAL_ENTITY, $PLATFORM_SCOPE, $TENANTS_E2E_ENTITY)
+$readerMissing = @()
+foreach ($p in $ENTITY_READER_PRINCIPALS) {
+    foreach ($scope in $ENTITY_READER_SCOPES) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $p; legal_entity_id = $scope; action_type = "ENTITY_READ" }
+        if ($probe.body.decision_outcome -ne "GRANTED") { $readerMissing += "$p@$scope" }
+    }
+}
+if ($readerMissing.Count -eq 0) {
+    Write-Host "ENTITY_DIRECTORY_READER: already granted to all seven demo people" -ForegroundColor Green
+} else {
+    Write-Host "ENTITY_DIRECTORY_READER: $($readerMissing.Count) grants missing" -ForegroundColor Yellow
+    Write-Host "role ENTITY_DIRECTORY_READER" -NoNewline
+    try {
+        $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+            role_id                 = $ENTITY_READER_ROLE_ID
+            tenant_id               = $TENANT_ID
+            role_code               = "ENTITY_DIRECTORY_READER"
+            role_name               = "Entity directory reader (entity picker)"
+            role_scope_type         = "LEGAL_ENTITY"
+            created_by_principal_id = $SEED_ADMIN_ID
+        }
+        Write-Host "  -> $($role.status)"
+    } catch {
+        Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+    }
+    try {
+        $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$ENTITY_READER_ROLE_ID/permission-bundles" -Body @{
+            bundle_code       = "ENTITY_DIRECTORY_READER"
+            permitted_actions = @("ENTITY_READ")
+        }
+        Write-Host "bundle ENTITY_DIRECTORY_READER  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+    } catch {
+        Write-Host "bundle ENTITY_DIRECTORY_READER  -> already exists" -ForegroundColor DarkGray
+    }
+    foreach ($p in $ENTITY_READER_PRINCIPALS) {
+        foreach ($scope in $ENTITY_READER_SCOPES) {
+            if ($readerMissing -contains "$p@$scope") {
+                Add-Ref05Assignment -PrincipalId $p -RoleId $ENTITY_READER_ROLE_ID -Scope $scope -Label "entity directory scope $scope"
+            }
+        }
+    }
+}
+Write-Host "Verifying entity directory reads (RG-2):" -ForegroundColor Cyan
+foreach ($p in $ENTITY_READER_PRINCIPALS) {
+    foreach ($scope in $ENTITY_READER_SCOPES) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $p; legal_entity_id = $scope; action_type = "ENTITY_READ" }
+        if ($probe.body.decision_outcome -ne "GRANTED") {
+            $failed += "ENTITY_READ ($p on $scope)"
+            Write-Host ("     {0,-38} {1,-38} -> {2}" -f $p, $scope, $probe.body.decision_outcome) -ForegroundColor Red
+        }
+    }
+}
+# The narrow role reads the directory only: no master data, no writes.
+$outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{
+    principal_id = "77777777-7777-7777-7777-777777777777"; legal_entity_id = $LEGAL_ENTITY; action_type = "MASTER_DATA_READ"
+}).body.decision_outcome
+if ($outcome -eq "GRANTED") {
+    $failed += "hr.director@ unexpectedly holds MASTER_DATA_READ"
+    Write-Host "     hr.director@ holds MASTER_DATA_READ -- too broad" -ForegroundColor Red
+} else {
+    Write-Host "     hr.director@ reads the directory only (MASTER_DATA_READ: $outcome)" -ForegroundColor Green
+}
+
+# Support agent (11 Dec 2026, access-control 000077): a holder of
+# IDENTITY_SUPPORT_SESSION_WORK can be chosen as the helper on a person's
+# self-service support request (identity-context-svc /v1/me/support-requests).
+# The role is created here but assigned to nobody: an administrator assigns it
+# in the Authorization console, which is part of what the walkthrough tests.
+$SUPPORT_AGENT_ROLE_ID = "5eed0000-0000-4000-8000-00000000a040"
+Write-Host "role SUPPORT_AGENT" -NoNewline
+try {
+    $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+        role_id                 = $SUPPORT_AGENT_ROLE_ID
+        tenant_id               = $TENANT_ID
+        role_code               = "SUPPORT_AGENT"
+        role_name               = "Support agent (can be asked for help)"
+        role_scope_type         = "LEGAL_ENTITY"
+        created_by_principal_id = $SEED_ADMIN_ID
+    }
+    Write-Host "  -> $($role.status)"
+} catch {
+    Write-Host "  -> already exists" -ForegroundColor DarkGray
+}
+try {
+    $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$SUPPORT_AGENT_ROLE_ID/permission-bundles" -Body @{
+        bundle_code       = "SUPPORT_AGENT"
+        permitted_actions = @("IDENTITY_SUPPORT_SESSION_WORK")
+    }
+    Write-Host "bundle SUPPORT_AGENT  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+} catch {
+    Write-Host "bundle SUPPORT_AGENT  -> already exists" -ForegroundColor DarkGray
 }
 
 # Separate powers: the people who ask for a handoff must not be able to answer it.

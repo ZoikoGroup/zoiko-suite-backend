@@ -153,6 +153,12 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "legal_entity_id, jurisdiction_id, and fiscal_year are required")
 		return
 	}
+	// The period and effective dates are DATE columns: an empty or malformed one
+	// failed at the insert as a 500. Refuse it here, naming the field.
+	if msg := validateReturnDates(req); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
 
 	if !h.checkAuthorized(w, r, principalID, req.LegalEntityID, ActionTaxReturnCreate) {
 		return

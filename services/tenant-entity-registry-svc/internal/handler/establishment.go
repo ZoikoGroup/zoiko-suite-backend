@@ -39,12 +39,12 @@ func registerEstablishmentRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/establishments", h.CreateEstablishment)
-	r.Get("/establishments/{establishmentID}", h.GetEstablishment)
+	r.With(h.entityReadGate).Get("/establishments/{establishmentID}", h.GetEstablishment)
 	r.Post("/establishments/{establishmentID}:activate", h.statusCommand(domain.EstActive))
 	r.Post("/establishments/{establishmentID}:deactivate", h.statusCommand(domain.EstInactive))
 	r.Post("/establishments/{establishmentID}:close", h.statusCommand(domain.EstClosed))
-	r.Get("/entities/{entityID}/establishments", h.ListEntityEstablishments)
-	r.Get("/entities/{entityID}/addresses", h.ListEntityAddresses)
+	r.With(h.entityReadGate).Get("/entities/{entityID}/establishments", h.ListEntityEstablishments)
+	r.With(h.entityReadGate).Get("/entities/{entityID}/addresses", h.ListEntityAddresses)
 }
 
 func (h *Handler) establishments() EstablishmentService {
