@@ -181,8 +181,8 @@ func (c *Clients) GetForecastedInflows(ctx context.Context, tenantID, legalEntit
 	return domain.Decimal(domain.CanonicalAmount(sum)), nil
 }
 
-// GetLiquidityForecastData queries AR, AP and obligations-svc and builds the expected inflows and outflows that FX
-// exposure (BNK-10) and the liquidity forecast are composed from.
+// GetLiquidityForecastData queries AR, AP and obligations-svc and builds the expected inflows and outflows the
+// liquidity forecast is composed from. FX exposure (BNK-10) reads GetFXExposureFlows instead (TR-17b1).
 //
 // Every source must answer. A source that is unreachable, answers anything but 200, or sends a body that does not
 // decode is an error (domain.ErrARServiceUnavailable / ErrAPServiceUnavailable / ErrObligationsUnavailable), never an
@@ -192,6 +192,42 @@ func (c *Clients) GetForecastedInflows(ctx context.Context, tenantID, legalEntit
 // published with a falsely low figure (SPEC_DEVIATIONS A38; the bank-balance half of the same rule is A11). A source
 // answering 200 with an empty list is a real empty population and is kept.
 func (c *Clients) GetLiquidityForecastData(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error) {
+	inflows, outflows, err := c.receivablesAndPayables(ctx, tenantID, legalEntityID, currencyCode)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 3. Obligations.
+	var obs []obligation
+	if err := c.fetchList(ctx, c.obligationsURL+"/v1/obligations", tenantID, url.Values{"legal_entity_id": {legalEntityID}}, "obligations-svc", domain.ErrObligationsUnavailable, &obs); err != nil {
+		return nil, nil, err
+	}
+	// V1 DOCUMENTED GAP: no monetary field on Obligation — use due_date
+	// for schedule forecasting only; amount is excluded until the field exists.
+	for _, o := range obs {
+		if o.ObligationStatus == "CLOSED" {
+			continue
+		}
+		outflows = append(outflows, domain.ExpectedCashFlow{
+			Amount:   "0", // No monetary field available in obligations-svc v1
+			DueDate:  o.DueDate,
+			Category: "OBLIGATION",
+		})
+	}
+
+	return inflows, outflows, nil
+}
+
+// GetFXExposureFlows (TR-17b1, B56) is the flows an FX exposure counts: open receivables and payables in currencyCode,
+// with the same sources, statuses and fail-closed reads as GetLiquidityForecastData. Obligations are not read: they
+// carry no amount and no currency, and ACC-10 gives them no monetary basis, so an exposure lists them as not integrated
+// (domain.FXCoverage) and an obligations-svc outage does not stop it.
+func (c *Clients) GetFXExposureFlows(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error) {
+	return c.receivablesAndPayables(ctx, tenantID, legalEntityID, currencyCode)
+}
+
+// receivablesAndPayables reads AR (inflows) and AP (outflows) in currencyCode.
+func (c *Clients) receivablesAndPayables(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error) {
 	var inflows, outflows []domain.ExpectedCashFlow
 
 	// 1. AR invoices: receivables still to be collected.
@@ -221,25 +257,6 @@ func (c *Clients) GetLiquidityForecastData(ctx context.Context, tenantID, legalE
 			outflows = append(outflows, domain.ExpectedCashFlow{Amount: inv.Amount, DueDate: inv.DueDate, Category: "PAYABLE"})
 		}
 	}
-
-	// 3. Obligations.
-	var obs []obligation
-	if err := c.fetchList(ctx, c.obligationsURL+"/v1/obligations", tenantID, url.Values{"legal_entity_id": {legalEntityID}}, "obligations-svc", domain.ErrObligationsUnavailable, &obs); err != nil {
-		return nil, nil, err
-	}
-	// V1 DOCUMENTED GAP: no monetary field on Obligation — use due_date
-	// for schedule forecasting only; amount is excluded until the field exists.
-	for _, o := range obs {
-		if o.ObligationStatus == "CLOSED" {
-			continue
-		}
-		outflows = append(outflows, domain.ExpectedCashFlow{
-			Amount:   "0", // No monetary field available in obligations-svc v1
-			DueDate:  o.DueDate,
-			Category: "OBLIGATION",
-		})
-	}
-
 	return inflows, outflows, nil
 }
 

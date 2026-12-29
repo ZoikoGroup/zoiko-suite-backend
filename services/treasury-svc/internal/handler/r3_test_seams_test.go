@@ -47,7 +47,16 @@ func (settlementAsValueDate) BankValueDate(_ context.Context, t *domain.Treasury
 	return *t.SettledAt, true, nil
 }
 
-// newTestHandler is handler.New with those two stand-ins.
+// usdFunctional stands in for REF-01 (TR-17b1): every legal entity's functional currency is USD, entity record version
+// 7. FX tests ask for EUR exposure, so it is foreign; tr17b1_fx_basis_test.go varies the answer.
+type usdFunctional struct{}
+
+func (usdFunctional) FunctionalCurrency(context.Context, string, string) (*domain.EntityFunctionalCurrency, error) {
+	return &domain.EntityFunctionalCurrency{Currency: "USD", EntityVersion: 7}, nil
+}
+
+// newTestHandler is handler.New with those stand-ins.
 func newTestHandler(store handler.Store, authz handler.AuthZClient, clients handler.Clients, tc handler.TransferClients, banking handler.BankingConnector, log *zap.Logger, currency handler.CurrencyClient) *handler.Handler {
-	return handler.New(store, authz, clients, tc, banking, log, currency).WithDispatchPolicy(allowDispatch{}).WithBankValueDates(settlementAsValueDate{}).WithRailCalendar(eligibleRail{})
+	return handler.New(store, authz, clients, tc, banking, log, currency).WithDispatchPolicy(allowDispatch{}).WithBankValueDates(settlementAsValueDate{}).WithRailCalendar(eligibleRail{}).
+		WithEntityFunctionalCurrencies(usdFunctional{})
 }

@@ -3600,9 +3600,10 @@ services:
       # fx_rates take no new rates. See treasury-svc SPEC_DEVIATIONS.md A37.
       FX_RATE_SOURCE_MODE: "off"
       TENANT_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
-      # REF-03 reads go to the registry's mTLS listener with this service's own
-      # client identity (bootstrap token below). The identity is provisioned only
-      # when FX_RATE_SOURCE_MODE is not off, so with rates off nothing changes.
+      # Registry reads (every FX exposure's REF-01 functional currency, TR-17b1;
+      # REF-03 rates in registry mode) go to its mTLS listener with this service's
+      # own client identity (bootstrap token below). With this URL set the identity
+      # is provisioned at startup, whatever FX_RATE_SOURCE_MODE is (treasury B56).
       TENANT_REGISTRY_MTLS_URL: "https://tenant-entity-registry-svc:8449"
       MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
       MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"

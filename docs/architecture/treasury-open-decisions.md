@@ -590,6 +590,11 @@ Built without waiting, because the specifications already decide them or they st
 (T15a), the coverage list (T15b), the classification basis of each counted class (T15e) and the "translated at spot"
 label (T15f). Everything else waits for its decision.
 
+**Built 2026-12-29** (tracker TR-17b1, treasury SPEC_DEVIATIONS B56): the functional currency from REF-01 with the
+caller's currency as `reporting_currency`, the coverage list (facts only; publication unchanged until T15b), each counted
+class's ACC-10 classification basis, and the rate basis with "not a forward valuation". Obligations, which carry no
+amount or currency, were taken out of the FX population.
+
 ### T15a. Functional currency: settled by the specifications
 
 **What the specifications say.** BNK-10 lists functional currency as server-resolved context and reporting currency as a

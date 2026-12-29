@@ -868,6 +868,13 @@ func (m *mockStore) CreateFXExposureSnapshot(ctx context.Context, p domain.Calcu
 		Status: domain.FXExposureCalculated, EffectiveStatus: domain.FXExposureCalculated, HasStaleComponent: calc.HasStaleComponent,
 		CalculatedByPrincipalID: p.ActorPrincipalID, CorrelationID: p.CorrelationID, CreatedAt: time.Now().UTC(),
 		SourcePopulationHash: calc.SourcePopulationHash, SourcePopulationCount: calc.SourcePopulationCount, BankBalances: calc.BankBalances,
+		// TR-17b1, as the real store records it.
+		ReportingCurrency: p.FunctionalCurrency, EntityFunctionalCurrency: calc.EntityFunctional.Currency,
+		Coverage: calc.Coverage, RateBasis: calc.RateBasis, RateBasisNote: domain.FXRateBasisNote(calc.RateBasis),
+	}
+	if calc.EntityFunctional.Currency != "" {
+		v := calc.EntityFunctional.EntityVersion
+		snap.EntityFunctionalCurrencySource, snap.EntityFunctionalCurrencyVersion = domain.FXFunctionalCurrencySourceREF01, &v
 	}
 	m.fxExposures[snap.SnapshotID] = snap
 	return snap, nil
@@ -1245,6 +1252,11 @@ func (m *mockClients) GetLiquidityForecastData(ctx context.Context, tenantID, le
 		return nil, nil, m.fcErr
 	}
 	return m.inflowsData, m.outflowsData, nil
+}
+
+// GetFXExposureFlows (TR-17b1) answers from the same data; the real client reads only AR and AP.
+func (m *mockClients) GetFXExposureFlows(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error) {
+	return m.GetLiquidityForecastData(ctx, tenantID, legalEntityID, currencyCode)
 }
 
 // mockTransferClients is a stub — none of the tests in this file exercise

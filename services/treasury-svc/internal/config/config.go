@@ -45,15 +45,16 @@ type Config struct {
 	// treasury's own fx_rates) or "registry" (REF-03, tenant-entity-registry-svc: the approved SPOT rate; treasury's
 	// own fx_rates take no new rates). Anything else fails startup.
 	FXRateSourceMode string
-	// TenantRegistryURL is tenant-entity-registry-svc (REF-03). TenantRegistryMTLSURL (TENANT_REGISTRY_MTLS_URL) is
-	// its mTLS listener, used with treasury's mTLS identity (AUTHZ_MTLS_ENABLED) when set: outside local the
-	// registry's identity gate refuses unverified callers.
+	// TenantRegistryURL is tenant-entity-registry-svc: REF-01 (every FX exposure reads the legal entity's functional
+	// currency there, TR-17b1) and REF-03. TenantRegistryMTLSURL (TENANT_REGISTRY_MTLS_URL) is its mTLS listener: when
+	// set, treasury provisions its mTLS identity at startup and reads the registry there (outside local the
+	// registry's identity gate refuses unverified callers).
 	TenantRegistryURL     string
 	TenantRegistryMTLSURL string
 	// FXRateMaxAgeDays (FX_RATE_MAX_AGE_DAYS, default 31, 0 to 366) is how old a REF-03 rate exposure may use. A
 	// rate older than a day is still flagged stale (FXRateStalenessThreshold); one older than this is not used.
 	FXRateMaxAgeDays int
-	// FXRateRegistryTimeout (FX_RATE_REGISTRY_TIMEOUT, default 2s) bounds one REF-03 read.
+	// FXRateRegistryTimeout (FX_RATE_REGISTRY_TIMEOUT, default 2s) bounds one registry read (REF-01 or REF-03).
 	FXRateRegistryTimeout time.Duration
 
 	// LedgerServiceURL is the base URL of general-ledger-svc.

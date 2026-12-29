@@ -131,6 +131,8 @@ type Clients interface {
 	GetOutstandingObligations(ctx context.Context, tenantID, legalEntityID, currencyCode string) (domain.Decimal, domain.Decimal, error)
 	GetForecastedInflows(ctx context.Context, tenantID, legalEntityID, currencyCode string) (domain.Decimal, error)
 	GetLiquidityForecastData(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error)
+	// GetFXExposureFlows is the receivables and payables an FX exposure counts (TR-17b1: not obligations).
+	GetFXExposureFlows(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error)
 }
 
 // TransferClients defines BNK-09's outbound calls to
@@ -219,6 +221,9 @@ type Handler struct {
 	// fxRates (FX_RATE_SOURCE_MODE=registry) is REF-03: exposure is translated at its approved SPOT rate and
 	// treasury's own fx_rates take no new rates. nil reads treasury's own table, as before.
 	fxRates FXRates
+	// entityCurrencies (TR-17b1) is REF-01: the legal entity's functional currency an FX exposure is measured against;
+	// nil answers every exposure calculation 503.
+	entityCurrencies EntityFunctionalCurrencies
 	// cashRates (TR-08) is REF-03's direct SPOT rate cash positions
 	// translate other currencies at; nil excludes them (partial position).
 	cashRates CashTranslationRates

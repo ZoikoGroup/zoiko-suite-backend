@@ -143,7 +143,7 @@ listed below; **Missing** = no route.
 
 | Spec command / query | Route | Status |
 |---|---|---|
-| CalculateFXExposure | `POST /fx/exposure-snapshot/calculate` | Partial — source population incomplete (A31) |
+| CalculateFXExposure | `POST /fx/exposure-snapshot/calculate` | Partial — source population incomplete (A31); functional currency from REF-01, coverage and rate basis (B56) |
 | RefreshFXExposure | `POST /fx/exposure-snapshot/refresh` | Done after A32 |
 | PublishFXExposureSnapshot | `POST /fx/exposure-snapshot/{id}/publish` | Done after A32 |
 | RunFXScenario | `POST /fx/scenario` | Done after A30 — permission is the view permission (A33) |
@@ -153,7 +153,7 @@ listed below; **Missing** = no route.
 | GetCurrencyBreakdown | `GET /fx/exposure-snapshot/currency-breakdown` | Done |
 | GetMaturityProfile | `GET /fx/exposure-snapshot/maturity-profile` | Done — fixed buckets |
 | GetScenario | none | Missing — deliberate (B12) |
-| GetSourceLineage | `GET /fx/exposure-snapshot/{id}/lineage` | Done after A32 — thin lineage (A31) |
+| GetSourceLineage | `GET /fx/exposure-snapshot/{id}/lineage` | Done after A32 — names the functional currency, coverage and rate basis (B56); sources still thin (A31) |
 | (rates) | `POST /fx/rates` | Done after A29 |
 
 ## A. Not implemented / weaker than the spec
@@ -652,6 +652,11 @@ trigger.
   default, and the classification is general-ledger-svc's ACC-10 rule. Also
   found then: an overdue item lands in the 0-30D bucket, and obligations are
   counted at 0 because obligations-svc has no amount field.
+  *Partly closed (TR-17b1, 2026-12-29, B56):* the functional currency is now the entity's, from REF-01, and the
+  caller's currency is the reporting currency; every exposure lists its coverage with each counted class's ACC-10
+  classification basis, and says what it was translated at ("not a forward valuation"); obligations are no longer
+  counted. Still open (TR-17b): intercompany and loan positions (T15c), FIN forecasts (T15d), which classes a
+  publishable snapshot needs (T15b), forward rates (T15f) and the buckets (T15g).
 - **A37. Exchange rates from REF-03 (`FX_RATE_SOURCE_MODE=registry`).**
   BNK-10 resolves "approved spot/forward/reference rates" as server-resolved
   context and depends on "REF FX"; REF-03 (tenant-entity-registry-svc) owns
@@ -679,8 +684,8 @@ trigger.
   - Treasury has no rate types; SPOT is the type for a position's current
     value. Forward rates are still not supported (A31).
   - The REF-03 call carries the tenant and `X-Workload-Id: treasury-svc`, and
-    goes over treasury's mTLS identity when `AUTHZ_MTLS_ENABLED` and
-    `TENANT_REGISTRY_MTLS_URL` are set; outside local the registry's identity
+    goes over treasury's mTLS identity when `TENANT_REGISTRY_MTLS_URL` is set
+    (B56); outside local the registry's identity
     gate refuses unverified callers. No caching: a corrected REF-03 rate set
     applies from approval.
 - **A38. An unavailable AR, AP or obligations source read as an empty one —
@@ -2937,16 +2942,96 @@ These BNK-10 rules are met and verified in the code:
   Existing tests whose "passed" date was the UTC day before now use two days before; the approval stand-in calendar
   answers with a real today. Mutation checks: 46 of 46 caught (the first pass left the handler not passing its instant
   to the store and amend reading the wall clock; closed by the approval and amend cases above).
+- **B56. An FX exposure is measured against the legal entity's functional currency from REF-01, names the currency it
+  is reported in, lists what it covers and says what it was translated at (tracker TR-17b1; ZS-SVC-E-001 BNK-10;
+  decision request T15a, T15b facts only, T15e, T15f label only).** BNK-10 takes "reporting currency" as a business
+  input and resolves "functional currency; monetary/non-monetary classification where relevant; approved
+  spot/forward/reference rates" itself; the Service Requirements catalogue's provenance class S: "Client may request
+  context but cannot override result". Before, the caller's `functional_currency` stood in for the functional currency,
+  so nothing refused an exposure in the entity's own currency, and a snapshot did not say what it covered or what rate
+  basis it used.
+  1. **Functional currency from REF-01** (`internal/ref01`): tenant-entity-registry-svc `GET /v1/entities/{id}`, the
+     entity's `default_currency_code` (the Canonical Data Model's "Default functional currency") and its
+     `record_version`. Asked after authorization on every exposure route (live view, scenario, calculate, refresh), and
+     never cached. An exposure in that currency: 422 `not_a_foreign_currency`, with nothing read or stored. No such
+     entity in the tenant (404 `NOT_FOUND`, or a record of another tenant or entity): 422 `legal_entity_not_found`.
+     Registry down, refusing, or answering something unusable (no version, a currency that is not three capitals): 503
+     `functional_currency_unavailable`, never the caller's currency in its place. Five failures in a row open a breaker
+     for 10 s; a not-found is an answer, not a failure.
+  2. **Reporting currency.** `reporting_currency` (query or body) is the currency the figures are translated into.
+     `functional_currency`, its former name, is still accepted with the same meaning, so no caller breaks. Both sent and
+     different: 400 `conflicting_fields`; neither: 400 `missing_fields`; a calculation's currencies must be three capital
+     letters: 400 `invalid_currency`. Snapshot reads (latest, as-of, maturity profile) accept either name without the
+     format check, so a snapshot stored before stays readable. The column `functional_currency` and the event field keep
+     their meaning (the reporting currency); responses and events add `reporting_currency` with the same value, and
+     `entity_functional_currency`, `entity_functional_currency_source` (`REF-01`) and `entity_functional_currency_version`.
+  3. **Coverage** (`domain.FXCoverage`): every source class BNK-10 names, in a fixed order. BANK_BALANCE, RECEIVABLE and
+     PAYABLE are `COUNTED`, classified `MONETARY` by ACC-10 control type (`CONTROL_TYPE_BANK`, `_AR`, `_AP`: the rule
+     general-ledger-svc migration 000021 applies); OBLIGATION, INTERCOMPANY, LOAN and FORECAST are `NOT_INTEGRATED`, each
+     with its reason. Facts only: which classes are material, and so whether a snapshot missing one may be published, is
+     decision T15b; publication is unchanged.
+  4. **Obligations leave the FX population.** obligations-svc records carry no amount and no currency, so they were
+     counted at 0, and an obligations-svc outage made every FX exposure 503. FX exposure now reads AR and AP only
+     (`Clients.GetFXExposureFlows`); the liquidity forecast still reads obligations and still fails closed on them. A flow
+     of a class the coverage does not count is refused (503), never counted unlisted.
+  5. **Rate basis**, with its sentence: `REF03_SPOT` (registry mode), `TREASURY_RECORDED` (treasury's own `fx_rates`,
+     which have no rate type), `IDENTITY` (exposure currency = reporting currency: nothing translated, no rate asked
+     for) and, on a scenario's hypothetical side, `HYPOTHETICAL` (never stored). Every bucket is translated at today's
+     rate, and the sentence says "this is not a forward valuation" (T15f: forward rates wait for that decision).
+  6. **Stored and shown.** Migration 000040 adds the five basis columns to `fx_exposure_snapshots`. A CHECK makes them
+     all present or all NULL, and when present: a REF-01 currency of three capitals that is not the exposure currency, a
+     non-empty coverage array, a known rate basis, `IDENTITY` exactly when nothing was translated. A BEFORE INSERT
+     trigger requires them on every new snapshot; a BEFORE UPDATE trigger makes them immutable. Rows written before keep
+     NULL, because nothing is backfilled (a guessed functional currency would be lineage nobody recorded); they read,
+     publish and are superseded as before. Down refuses while any snapshot records a basis. Lineage and the maturity
+     profile show the basis; `fx-exposure.calculated` carries all of it; `became-stale` and `published` carry
+     `reporting_currency` and `entity_functional_currency` (empty on a snapshot from before).
+  7. **Startup.** treasury's mTLS identity is provisioned whenever `TENANT_REGISTRY_MTLS_URL` is set (or
+     `AUTHZ_MTLS_ENABLED`), no longer only when `FX_RATE_SOURCE_MODE` is not `off`: every FX exposure reads the registry
+     (`cmd/server/registry.go`). REF-01 and REF-03 share one registry client, each read bounded by
+     `FX_RATE_REGISTRY_TIMEOUT`.
+  **Interpretations a reviewer may reverse:** the treasury view follows the entity default even where a parallel book's
+  functional currency differs (the Canonical Data Model; the Controller is asked to confirm, T15a); an entity's status
+  does not block an exposure; `functional_currency` is kept as an alias rather than renamed (no consumer found: no
+  frontend screen calls the FX routes and no service reads the events); obligations are removed rather than counted at
+  0; a stored `IDENTITY` snapshot whose entity currency is its exposure currency can no longer be refreshed (it is not a
+  foreign exposure).
+  **Deploy:** migration 000040 (additive). Outside local the registry's identity gate needs `TENANT_REGISTRY_MTLS_URL`
+  (compose sets it); without it every FX exposure answers 503 `functional_currency_unavailable`. With that URL set the
+  service now provisions its mTLS identity at startup even with rates `off`, so mtls-management-svc must be reachable
+  (compose: treasury waits for authorization-svc, which waits for it). **Frontend:** no screen calls the FX routes yet.
+  When one does: send `reporting_currency`; show the entity's functional currency, the coverage (each `NOT_INTEGRATED`
+  class with its reason) and the rate basis sentence beside the figures; handle 422 `not_a_foreign_currency` and
+  `legal_entity_not_found`, 503 `functional_currency_unavailable`, 400 `conflicting_fields` and `invalid_currency`.
+  Tests: `internal/ref01/entities_test.go` (headers, path escaping, UUIDs compared case-blind, every not-found and
+  unusable answer, oversized body, unreachable, the breaker and its cooldown, a not-found not tripping it),
+  `internal/domain/tr17b1_fx_basis_test.go` (coverage order, content and a fresh copy each call; counted categories;
+  currency form; basis sentences), `internal/clients/tr17b1_fx_flows_test.go` (AR and AP only, obligations never asked,
+  the liquidity forecast still failing closed on them), `internal/handler/tr17b1_fx_basis_test.go` (the basis in each
+  response, REF03_SPOT, IDENTITY with no rate asked, `not_a_foreign_currency` on all four routes with nothing read or
+  stored, every registry answer on all four routes, 403 on all four with the registry not asked, the parameter matrix,
+  the snapshot stored with its basis and shown in refresh, lineage and maturity profile, snapshots from before readable
+  by either name, the scenario's two bases, uncounted flow classes refused), `internal/store/tr17b1_fx_basis_test.go`
+  (round trip; the calculated, became-stale and published events, one from before naming no functional currency; eleven missing or inconsistent bases refused, the CHECK from raw SQL, each
+  column immutable while publishing still works, a row from before readable, publishable and superseded, down refused
+  then down and up), `cmd/server/registry_test.go` (identity provisioned for either peer, whatever the rate mode; the
+  registry client's URL, timeout and copied identity). Existing tests give their stand-in the REF-01 answer and their
+  sample calculations a basis; the events stay schema 1.0.0 (fields added, none changed, as TR-17 did). Mutation checks:
+  46 of 46 caught (the first pass left three uncaught: the calculation and scenario asking the registry before
+  authorization, closed by the 403 case on all four routes; the startup condition, closed by moving it into
+  `cmd/server/registry.go` with its test; `entity_functional_currency` on the became-stale and published events, closed
+  by the event cases above).
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
-REF-03 rate reads can go to the registry's mTLS listener with this service's own
+REF-01 and REF-03 reads can go to the registry's mTLS listener with this service's own
 client identity. The identity is provisioned from mtls-management-svc with the
 service's bootstrap token (`MTLS_BOOTSTRAP_TOKEN_PATH`, header
 `X-Mtls-Bootstrap-Token`, register M-01): the earlier client sent no token and
 would have been refused. It is provisioned when `AUTHZ_MTLS_ENABLED` is on, or
-when `TENANT_REGISTRY_MTLS_URL` is set and `FX_RATE_SOURCE_MODE` is not `off`;
-failing to provision then stops the service. docker-compose sets the mTLS URL,
+when `TENANT_REGISTRY_MTLS_URL` is set (since TR-17b1, B56, whatever
+`FX_RATE_SOURCE_MODE` is: every FX exposure reads the entity's functional
+currency there); failing to provision then stops the service. docker-compose sets the mTLS URL,
 the token volume (`mtls-bootstrap-keygen` issues the token) and adds the
-service to the registry's `MTLS_ALLOWED_CLIENTS`; with rates `off` nothing
-changes at boot. Test: `internal/mtls/bootstrap_test.go`.
+service to the registry's `MTLS_ALLOWED_CLIENTS`. Tests:
+`internal/mtls/bootstrap_test.go`, `cmd/server/registry_test.go`.

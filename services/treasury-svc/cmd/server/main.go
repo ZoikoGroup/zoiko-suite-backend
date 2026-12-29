@@ -36,6 +36,7 @@ import (
 	"zoiko.io/treasury-svc/internal/mtls"
 	"zoiko.io/treasury-svc/internal/postingresumer"
 	"zoiko.io/treasury-svc/internal/problem"
+	"zoiko.io/treasury-svc/internal/ref01"
 	"zoiko.io/treasury-svc/internal/ref03"
 	"zoiko.io/treasury-svc/internal/stalewatch"
 	"zoiko.io/treasury-svc/internal/store"
@@ -177,11 +178,9 @@ func main() {
 	}))
 
 	var authzClient authz.Client
-	var mtlsHTTPClient *http.Client // treasury's mTLS identity, when provisioned; reused for REF-03
-	// treasury's mTLS identity is provisioned when any peer is reached over mTLS: authorization-svc
-	// (AUTHZ_MTLS_ENABLED) or tenant-entity-registry-svc (TENANT_REGISTRY_MTLS_URL, used for REF-03 rates when
-	// FX_RATE_SOURCE_MODE is not off). Asked for and not obtained, the service does not start.
-	if cfg.AuthzMTLSEnabled || (cfg.TenantRegistryMTLSURL != "" && cfg.FXRateSourceMode != "off") {
+	var mtlsHTTPClient *http.Client // treasury's mTLS identity, when provisioned; reused for REF-01 and REF-03
+	// Asked for and not obtained (mtlsIdentityNeeded), the service does not start.
+	if mtlsIdentityNeeded(cfg) {
 		var err error
 		mtlsHTTPClient, err = mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "treasury-svc", platformScopeID,
 			loadMTLSBootstrapToken(cfg.MTLSBootstrapTokenPath, log))
@@ -261,17 +260,12 @@ func main() {
 		// TR-05d3: a verified return's general-ledger and intercompany correction, sent as treasury's own workload
 		// (TR-05d4c, TREASURY_WORKLOAD_IDENTITY) or, for a tenant still on the interim, with the caller's principal.
 		WithReturnCorrections(pgStore, transferClients)
+	registryURL, registryHTTP := registryClient(cfg, mtlsHTTPClient, log)
+	// TR-17b1 (B56): every FX exposure is measured against the legal entity's functional currency from REF-01.
+	h.WithEntityFunctionalCurrencies(ref01.New(registryURL, registryHTTP))
 	// BNK-10 exchange rates: REF-03 (FX_RATE_SOURCE_MODE=registry) or treasury's own fx_rates (off).
 	if cfg.FXRateSourceMode == "registry" {
-		registryURL, hc := cfg.TenantRegistryURL, &http.Client{Timeout: cfg.FXRateRegistryTimeout}
-		if cfg.TenantRegistryMTLSURL != "" && mtlsHTTPClient != nil {
-			clone := *mtlsHTTPClient
-			clone.Timeout = cfg.FXRateRegistryTimeout
-			registryURL, hc = cfg.TenantRegistryMTLSURL, &clone
-		} else {
-			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set TENANT_REGISTRY_MTLS_URL and MTLS_BOOTSTRAP_TOKEN_PATH)")
-		}
-		rates := ref03.New(registryURL, hc, cfg.FXRateMaxAgeDays)
+		rates := ref03.New(registryURL, registryHTTP, cfg.FXRateMaxAgeDays)
 		h.WithFXRates(rates)
 		// TR-08: cash positions translate other currencies at the same source (direct pair only).
 		h.WithCashTranslationRates(rates)
