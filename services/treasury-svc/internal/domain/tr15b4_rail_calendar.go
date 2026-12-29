@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 var (
@@ -94,9 +95,9 @@ func (e *RailDateRefusal) Error() string {
 func (e *RailDateRefusal) Is(target error) bool { return target == ErrRailDateRefused }
 
 // CheckRailEligibility turns the calendar's answer into treasury's decision for an approval (dueNow=false) or a release
-// (dueNow=true), and returns the profile relied on. An answer that is not about the question asked, or that is eligible
-// without naming its profile, is no answer.
-func CheckRailEligibility(d *RailEligibility, bankIdentifier, currencyCode, executionDate string, dueNow bool) (RailCalendarEvidence, error) {
+// (dueNow=true), at now, and returns the profile relied on. An answer that is not about the question asked, that is
+// eligible without naming its profile, or whose rail-local today does not fit (TR-15b4c), is no answer.
+func CheckRailEligibility(d *RailEligibility, bankIdentifier, currencyCode, executionDate string, dueNow bool, now time.Time) (RailCalendarEvidence, error) {
 	if d == nil || d.BankIdentifier != bankIdentifier || d.CurrencyCode != currencyCode || d.ExecutionDate != executionDate {
 		return RailCalendarEvidence{}, fmt.Errorf("%w: the answer is not about %s %s on %s", ErrRailCalendarUnavailable, bankIdentifier, currencyCode, executionDate)
 	}
@@ -109,6 +110,13 @@ func CheckRailEligibility(d *RailEligibility, bankIdentifier, currencyCode, exec
 	ev := RailCalendarEvidence{ProfileID: d.ProfileID, ProfileDigest: d.ProfileDigest}
 	if !ev.Bound() {
 		return RailCalendarEvidence{}, fmt.Errorf("%w: an eligible answer names no certified profile", ErrRailCalendarUnavailable)
+	}
+	// TR-15b4c: the rail's today decides whether the date is due, so it must hold together: a real date that is today
+	// somewhere by this service's clock (else the two clocks disagree), not after the date (an eligible date is not
+	// past), and due_today exactly when it is the date.
+	if !IsTodaySomewhere(d.LocalDate, now) || d.LocalDate > executionDate || d.DueToday != (d.LocalDate == executionDate) {
+		return RailCalendarEvidence{}, fmt.Errorf("%w: the rail's today %q does not fit an eligible answer for %s at %s", ErrRailCalendarUnavailable,
+			d.LocalDate, executionDate, now.UTC().Format(time.RFC3339))
 	}
 	if !d.ValueDateGuaranteed {
 		return RailCalendarEvidence{}, ErrValueDateNotGuaranteed

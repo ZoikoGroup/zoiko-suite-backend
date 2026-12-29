@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
+
+// railNow is 05:00 UTC on 2027-01-04: the 4th is today from UTC-5 eastwards, the 3rd still today west of UTC-5.
+var railNow = time.Date(2027, 1, 4, 5, 0, 0, 0, time.UTC)
 
 func railOK() *RailEligibility {
 	return &RailEligibility{Eligible: true, BankIdentifier: "BANK01", CurrencyCode: "USD", ExecutionDate: "2027-01-04", LocalDate: "2027-01-04",
@@ -18,26 +22,40 @@ func TestCheckRailEligibility(t *testing.T) {
 		edit   func(d *RailEligibility)
 		nilAns bool
 		dueNow bool
+		date   string // asked about; default 2027-01-04
 		err    error
 		msg    string
 	}{
 		"eligible, due today, release":       {dueNow: true},
 		"eligible, approval":                 {},
-		"a future date is fine for approval": {edit: func(d *RailEligibility) { d.DueToday = false; d.LocalDate = "2027-01-01" }},
-		"a future date is not released now": {edit: func(d *RailEligibility) { d.DueToday = false; d.LocalDate = "2027-01-01" }, dueNow: true,
-			err: ErrRailNotDueToday, msg: "today there is 2027-01-01"},
-		"no answer":                 {nilAns: true, err: ErrRailCalendarUnavailable},
-		"about another bank":        {edit: func(d *RailEligibility) { d.BankIdentifier = "BANK02" }, err: ErrRailCalendarUnavailable, msg: "not about BANK01 USD on 2027-01-04"},
-		"about another currency":    {edit: func(d *RailEligibility) { d.CurrencyCode = "EUR" }, err: ErrRailCalendarUnavailable},
-		"about another date":        {edit: func(d *RailEligibility) { d.ExecutionDate = "2027-01-05" }, err: ErrRailCalendarUnavailable},
-		"an unrecognised refusal":   {edit: func(d *RailEligibility) { d.Eligible = false; d.Reason = "maybe_later" }, err: ErrRailCalendarUnavailable, msg: `"maybe_later"`},
-		"a refusal with no reason":  {edit: func(d *RailEligibility) { d.Eligible = false; d.Reason = "" }, err: ErrRailCalendarUnavailable},
-		"eligible, no profile":      {edit: func(d *RailEligibility) { d.ProfileID = "" }, err: ErrRailCalendarUnavailable, msg: "names no certified profile"},
-		"eligible, no digest":       {edit: func(d *RailEligibility) { d.ProfileDigest = "" }, err: ErrRailCalendarUnavailable},
-		"eligible, a blank profile": {edit: func(d *RailEligibility) { d.ProfileID = "  " }, err: ErrRailCalendarUnavailable},
-		"not guaranteed, approval":  {edit: func(d *RailEligibility) { d.ValueDateGuaranteed = false }, err: ErrValueDateNotGuaranteed},
+		"a future date is fine for approval": {edit: func(d *RailEligibility) { d.DueToday = false; d.LocalDate = "2027-01-03" }},
+		"a future date is not released now": {edit: func(d *RailEligibility) { d.DueToday = false; d.LocalDate = "2027-01-03" }, dueNow: true,
+			err: ErrRailNotDueToday, msg: "today there is 2027-01-03"},
+		// TR-15b4c: the rail's today must hold together
+		"no local date":           {edit: func(d *RailEligibility) { d.LocalDate = "" }, err: ErrRailCalendarUnavailable, msg: "the rail's today"},
+		"unreadable local date":   {edit: func(d *RailEligibility) { d.LocalDate = "04/01/2027" }, err: ErrRailCalendarUnavailable},
+		"the rail's clock is off": {edit: func(d *RailEligibility) { d.DueToday = false; d.LocalDate = "2027-01-02" }, err: ErrRailCalendarUnavailable},
+		"eligible, but past rail-local": {date: "2027-01-03", edit: func(d *RailEligibility) { d.ExecutionDate = "2027-01-03"; d.DueToday = false },
+			err: ErrRailCalendarUnavailable},
+		"due today on another day":         {edit: func(d *RailEligibility) { d.LocalDate = "2027-01-03" }, dueNow: true, err: ErrRailCalendarUnavailable},
+		"not due on its own day, release":  {edit: func(d *RailEligibility) { d.DueToday = false }, dueNow: true, err: ErrRailCalendarUnavailable},
+		"not due on its own day, approval": {edit: func(d *RailEligibility) { d.DueToday = false }, err: ErrRailCalendarUnavailable},
+		"no answer":                        {nilAns: true, err: ErrRailCalendarUnavailable},
+		"about another bank":               {edit: func(d *RailEligibility) { d.BankIdentifier = "BANK02" }, err: ErrRailCalendarUnavailable, msg: "not about BANK01 USD on 2027-01-04"},
+		"about another currency":           {edit: func(d *RailEligibility) { d.CurrencyCode = "EUR" }, err: ErrRailCalendarUnavailable},
+		"about another date":               {edit: func(d *RailEligibility) { d.ExecutionDate = "2027-01-05" }, err: ErrRailCalendarUnavailable},
+		"an unrecognised refusal":          {edit: func(d *RailEligibility) { d.Eligible = false; d.Reason = "maybe_later" }, err: ErrRailCalendarUnavailable, msg: `"maybe_later"`},
+		"a refusal with no reason":         {edit: func(d *RailEligibility) { d.Eligible = false; d.Reason = "" }, err: ErrRailCalendarUnavailable},
+		"eligible, no profile":             {edit: func(d *RailEligibility) { d.ProfileID = "" }, err: ErrRailCalendarUnavailable, msg: "names no certified profile"},
+		"eligible, no digest":              {edit: func(d *RailEligibility) { d.ProfileDigest = "" }, err: ErrRailCalendarUnavailable},
+		"eligible, a blank profile":        {edit: func(d *RailEligibility) { d.ProfileID = "  " }, err: ErrRailCalendarUnavailable},
+		"not guaranteed, approval":         {edit: func(d *RailEligibility) { d.ValueDateGuaranteed = false }, err: ErrValueDateNotGuaranteed},
 		// the guarantee is checked before the date, so a non-guaranteed rail is never released on any day
-		"not guaranteed, not due, release": {edit: func(d *RailEligibility) { d.ValueDateGuaranteed = false; d.DueToday = false }, dueNow: true, err: ErrValueDateNotGuaranteed},
+		"not guaranteed, not due, release": {edit: func(d *RailEligibility) {
+			d.ValueDateGuaranteed = false
+			d.DueToday = false
+			d.LocalDate = "2027-01-03"
+		}, dueNow: true, err: ErrValueDateNotGuaranteed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := railOK()
@@ -47,7 +65,11 @@ func TestCheckRailEligibility(t *testing.T) {
 			if tc.nilAns {
 				d = nil
 			}
-			got, err := CheckRailEligibility(d, "BANK01", "USD", "2027-01-04", tc.dueNow)
+			date := "2027-01-04"
+			if tc.date != "" {
+				date = tc.date
+			}
+			got, err := CheckRailEligibility(d, "BANK01", "USD", date, tc.dueNow, railNow)
 			if tc.err == nil {
 				if err != nil || got != want {
 					t.Fatalf("got %+v %v, want %+v", got, err, want)
@@ -70,7 +92,7 @@ func TestCheckRailEligibility_Refusals(t *testing.T) {
 		for _, dueNow := range []bool{false, true} {
 			d := railOK()
 			d.Eligible, d.Reason, d.Detail = false, reason, "why "+reason
-			got, err := CheckRailEligibility(d, "BANK01", "USD", "2027-01-04", dueNow)
+			got, err := CheckRailEligibility(d, "BANK01", "USD", "2027-01-04", dueNow, railNow)
 			var r *RailDateRefusal
 			if !errors.Is(err, ErrRailDateRefused) || !errors.As(err, &r) || r.Reason != reason || got.Bound() {
 				t.Fatalf("%s: %+v %v", reason, got, err)

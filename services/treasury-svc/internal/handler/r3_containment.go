@@ -26,10 +26,11 @@ func (h *Handler) WithDispatchPolicy(p DispatchPolicy) *Handler {
 	return h
 }
 
-// checkDispatch is the containment gate before a payment leaves: a future value date first (Q3), then the policy; with
-// no policy, the transfer is untyped and the calendar unverified.
+// checkDispatch is the containment gate before a payment leaves: a value date not yet today in any time zone first (Q3,
+// TR-15b4c: refused without asking; whether it is today in the paying rail's zone is the calendar's answer, through the
+// policy), then the policy; with no policy, the transfer is untyped and the calendar unverified.
 func (h *Handler) checkDispatch(ctx context.Context, transfer *domain.TreasuryTransfer, source *domain.BankAccount, correlationID string, now time.Time) (domain.RailCalendarEvidence, error) {
-	if domain.ValueDateNotReached(transfer.ValueDate, now) {
+	if domain.ValueDateNotReachedAnywhere(transfer.ValueDate, now) {
 		return domain.RailCalendarEvidence{}, fmt.Errorf("%w: value date %s", domain.ErrValueDateNotReached, transfer.ValueDate)
 	}
 	if h.dispatch == nil {

@@ -21,13 +21,19 @@ func (allowDispatch) CheckDispatch(context.Context, *domain.TreasuryTransfer, *d
 	return testRail, nil
 }
 
-// eligibleRail stands in for banking-connector-svc's calendar at approval (TR-15b4b): every date is eligible, due today
-// and guaranteed, under testRail.
+// eligibleRail stands in for banking-connector-svc's calendar at approval (TR-15b4b): a guaranteed 24/7 rail on UTC
+// under testRail. Today and later are eligible (due today when it is the UTC date); an earlier date is refused as past,
+// as the real calendar answers (TR-15b4c: the rail's today is checked).
 type eligibleRail struct{}
 
 func (eligibleRail) RailEligibility(_ context.Context, _, _, bank, ccy, date string) (*domain.RailEligibility, error) {
-	return &domain.RailEligibility{Eligible: true, BankIdentifier: bank, CurrencyCode: ccy, ExecutionDate: date, LocalDate: date,
-		DueToday: true, ValueDateGuaranteed: true, ProfileID: testRail.ProfileID, ProfileDigest: testRail.ProfileDigest}, nil
+	today := time.Now().UTC().Format(time.DateOnly)
+	d := &domain.RailEligibility{Eligible: date >= today, BankIdentifier: bank, CurrencyCode: ccy, ExecutionDate: date, LocalDate: today,
+		DueToday: date == today, ValueDateGuaranteed: true, ProfileID: testRail.ProfileID, ProfileDigest: testRail.ProfileDigest}
+	if !d.Eligible {
+		d.Reason = "date_in_past"
+	}
+	return d, nil
 }
 
 // settlementAsValueDate stands in for evidenced bank value dates (TR-05c): the settlement time, as TR-16b posted on

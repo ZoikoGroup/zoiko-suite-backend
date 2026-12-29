@@ -193,10 +193,11 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 
 // validTransferSubject (TR-15, A26) checks a create or amend request's
 // value date and purpose and returns them normalized. A malformed or past
-// value date and a missing or over-long purpose are the request's fault:
-// 400, never a transfer without them.
-func validTransferSubject(w http.ResponseWriter, req domain.InitiateTransferRequest) (valueDate, purpose string, ok bool) {
-	valueDate, purpose, err := domain.ValidateTransferSubject(req.ValueDate, req.Purpose, time.Now())
+// value date (TR-15b4c: past in every time zone, at now) and a missing or
+// over-long purpose are the request's fault: 400, never a transfer without
+// them.
+func validTransferSubject(w http.ResponseWriter, req domain.InitiateTransferRequest, now time.Time) (valueDate, purpose string, ok bool) {
+	valueDate, purpose, err := domain.ValidateTransferSubject(req.ValueDate, req.Purpose, now)
 	switch {
 	case err == nil:
 		return valueDate, purpose, true
@@ -352,7 +353,7 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "missing_field", "correlation_id")
 		return
 	}
-	valueDate, purpose, ok := validTransferSubject(w, req)
+	valueDate, purpose, ok := validTransferSubject(w, req, h.now())
 	if !ok {
 		return
 	}
@@ -496,18 +497,20 @@ func (h *Handler) ApproveTreasuryTransfer(w http.ResponseWriter, r *http.Request
 	}
 	// ZS-FIN-CTO-003 Q4 (TR-15b4b): a pending transfer is approved only for a value date the paying bank's certified rail
 	// can execute on and guarantees; the profile that answered is bound into the approval. The store's own refusals that
-	// need no outbound call come first (any other status is refused there as an invalid transition).
+	// need no outbound call come first (any other status is refused there as an invalid transition). TR-15b4c: a date
+	// past in every time zone is refused without asking; past in the rail's own is the calendar's refusal.
+	now := h.now()
 	var rail domain.RailCalendarEvidence
 	if transfer.Status == domain.TransferPendingApproval {
 		if transfer.MakerPrincipalID == principalID {
 			h.writeTransferErr(w, domain.ErrTransferSelfApproval)
 			return
 		}
-		if domain.ValueDatePassed(transfer.ValueDate, time.Now()) {
+		if domain.ValueDatePassedEverywhere(transfer.ValueDate, now) {
 			h.writeTransferErr(w, domain.ErrValueDatePassed)
 			return
 		}
-		ev, err := checkRailCalendar(r.Context(), h.rails, transfer, src, r.Header.Get("X-Correlation-ID"), false)
+		ev, err := checkRailCalendar(r.Context(), h.rails, transfer, src, r.Header.Get("X-Correlation-ID"), false, now)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -515,7 +518,7 @@ func (h *Handler) ApproveTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		rail = ev
 	}
 	updated, err := h.store.ApproveTreasuryTransfer(r.Context(), domain.ApproveTreasuryTransferParams{
-		TenantID: tenantID, TransferID: transferID, CheckerPrincipalID: principalID, Rail: rail,
+		TenantID: tenantID, TransferID: transferID, CheckerPrincipalID: principalID, Rail: rail, At: now,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)
@@ -723,6 +726,7 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		return
 	}
 	correlationID := r.Header.Get("X-Correlation-ID")
+	now := h.now() // TR-15b4c: one instant for the zone bounds, the calendar and the execution date
 
 	transfer, srcAcct, tgtAcct, ok := h.loadAuthorizedTransfer(w, r, principalID, actionExecuteTransfer)
 	if !ok {
@@ -776,8 +780,9 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		}
 		// A value date that has passed is not moved forward silently: the
 		// approval was for that date. The maker cancels the transfer and
-		// raises a new one.
-		if domain.ValueDatePassed(transfer.ValueDate, time.Now()) {
+		// raises a new one. TR-15b4c: passed in every time zone here, without
+		// asking; passed in the rail's own zone is the calendar's refusal.
+		if domain.ValueDatePassedEverywhere(transfer.ValueDate, now) {
 			h.writeTransferErr(w, domain.ErrValueDatePassed)
 			return
 		}
@@ -788,7 +793,7 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			h.writeTransferErr(w, domain.ErrExecutorNotIndependent)
 			return
 		}
-		rail, err := h.checkDispatch(r.Context(), transfer, srcAcct, correlationID, time.Now())
+		rail, err := h.checkDispatch(r.Context(), transfer, srcAcct, correlationID, now)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -833,7 +838,7 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		}
 		attemptID, err := h.transferClients.SubmitTreasuryPayment(r.Context(), tenantID, principalID, correlationID,
 			srcAcct.LegalEntityID, domain.TransferPaymentKey(transfer.TransferID, transfer.PaymentGeneration), transfer.SourceBankAccountID, transfer.TargetBankAccountID, fingerprint, transfer.Amount, transfer.CurrencyCode,
-			transferExecutionDate(transfer, time.Now()))
+			transferExecutionDate(transfer, now))
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -950,7 +955,7 @@ func (h *Handler) AmendTreasuryTransfer(w http.ResponseWriter, r *http.Request) 
 	if !h.validateCurrencyPrecision(w, r, amendAmountRat, req.CurrencyCode) {
 		return
 	}
-	valueDate, purpose, ok := validTransferSubject(w, req)
+	valueDate, purpose, ok := validTransferSubject(w, req, h.now())
 	if !ok {
 		return
 	}

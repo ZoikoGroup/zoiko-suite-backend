@@ -5,10 +5,10 @@ package domain
 // correction." And Q18: "TR-16b date — Reject. UTC BNK-07 status receipt date is not the accounting or bank value date.
 // ... Hold PENDING_ACCOUNTING; do not fabricate date."
 
-import "time"
-
 var (
-	// ErrValueDateNotReached (Q3): a forward-dated transfer is never sent before its value date.
+	// ErrValueDateNotReached (Q3): a forward-dated transfer is never sent before its value date. Since TR-15b4c (B55) this
+	// is the refusal made without asking: the date is not yet today in any time zone in use. Not yet today in the paying
+	// rail's time zone is the calendar's refusal (execution_date_not_today).
 	ErrValueDateNotReached = errorString("the transfer's value date has not been reached; it is not sent before then")
 	// ErrTransferTypeRequired (Q1): no transfer is dispatched without a governed, enabled transfer type. None exists until
 	// the type register (TR-15b) is built and its types enabled by their owners.
@@ -20,13 +20,3 @@ var (
 	// settlement is evidenced; the date BNK-07 reported the status is not used.
 	ErrBankValueDateRequired = errorString("the bank's value date of the settlement is not evidenced; the journal is held, not posted")
 )
-
-// ValueDateNotReached reports whether valueDate (YYYY-MM-DD) is after now's UTC date. A transfer with no value date
-// (created before TR-15) is for immediate execution.
-func ValueDateNotReached(valueDate string, now time.Time) bool {
-	if valueDate == "" {
-		return false
-	}
-	d, err := time.Parse(time.DateOnly, valueDate)
-	return err == nil && d.After(UTCDate(now))
-}

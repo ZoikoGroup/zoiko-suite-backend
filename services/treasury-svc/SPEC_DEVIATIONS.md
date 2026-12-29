@@ -2264,7 +2264,8 @@ These BNK-10 rules are met and verified in the code:
   "UTC BNK-07 status receipt date is not the accounting or bank value date ... Hold PENDING_ACCOUNTING; do not fabricate
   date."
   1. **Dispatch.** Before anything leaves for BNK-06, Execute refuses, with no outbound call: a value date after today's
-     UTC date (409 `value_date_not_reached`; a transfer is sent on its date, never earlier, and never rolled); then,
+     UTC date (409 `value_date_not_reached`; a transfer is sent on its date, never earlier, and never rolled; since B55
+     the date is the paying rail's local day, and this refusal is for a date not yet today in any time zone); then,
      with no dispatch policy, every transfer (409 `transfer_type_required`, naming the missing certified calendar too).
      The policy is the seam for the governed type register (TR-15b, Q1) and banking-connector-svc's certified calendar
      (Q4); production wires none, so **no treasury payment is dispatched until both exist and their owners enable them**.
@@ -2343,7 +2344,8 @@ These BNK-10 rules are met and verified in the code:
   3. **Rechecks at release** already in place: account status and ownership (mandate), three distinct people (TR-16c),
      restrictions and liquidity (TR-09, TR-02), balance freshness (TR-03), type enablement (B44), subject hash;
      concurrent releases send one instruction (status compare-and-set and the BNK-06 idempotency key).
-  **Interpretation a reviewer may reverse:** the approval's expiry is the end of its value date (UTC). **Not built:**
+  **Interpretation a reviewer may reverse:** the approval's expiry is the end of its value date (UTC; since B55 the end
+  of the value date in the paying rail's time zone, as the rail calendar says). **Not built:**
   the "certified dispatch window" (needs the Q4 calendar), route binding (no routes are modelled yet), limits, and fee
   reservation (Q5–Q7).
   **Frontend:** Execute by the maker, approver or authorizer is 403 `executor_not_independent` (show who may release);
@@ -2851,8 +2853,8 @@ These BNK-10 rules are met and verified in the code:
   refused at approval and release (fail closed) until Treasury decides how such a payment may go (Q4 names the case and
   gives no rule). (c) The calendar is keyed by the paying bank and the transfer currency; a route or rail choice per
   transfer is not modelled.
-  **Known limitation:** treasury's own UTC bounds (B43: not before the value date's UTC day; `value_date_passed` after it)
-  stay an outer guard and are stricter than the rail's local day. A rail east of UTC is released only from UTC midnight
+  **Known limitation (resolved by B55, TR-15b4c):** treasury's own UTC bounds (B43: not before the value date's UTC day;
+  `value_date_passed` after it) stayed an outer guard, stricter than the rail's local day. A rail east of UTC is released only from UTC midnight
   of the value date (Asia/Tokyo: not before 09:00 local); after UTC midnight a same-day value date counts as passed for a
   rail west of UTC (America/New_York: from 19:00 local), which matters only for a cut-off later than that. Fail closed,
   never early; replacing the UTC bounds with the rail-local day is tracker TR-15b4c.
@@ -2881,6 +2883,53 @@ These BNK-10 rules are met and verified in the code:
   calendars (`storeTestRail`, `eligibleRail`, `allowDispatch`). Mutation checks: 63 mutants, 62 caught; the first pass
   left a non-200 answer that decodes as a decision and a release with half a calendar untested (both added). The one
   survivor is equivalent (checking the due date only for a guaranteed rail: a non-guaranteed one is already refused).
+- **B55. A value date is a day in the paying rail's own time zone: the rail calendar's today decides approval and
+  release, and treasury refuses without asking only a date no time zone is on (tracker TR-15b4c; CTO directive
+  ZS-FIN-CTO-003 Q3, Q4).** Q4: "Banking-connector-svc owns timezone ... Check at approval and dispatch"; Q3: "Manual
+  distinct executor releases only within certified dispatch window." Before, treasury judged "today" by the UTC day
+  (B43, TR-15) in front of the calendar (B54), so a rail east of UTC could not release before UTC midnight of its value
+  date (Asia/Tokyo: 09:00 local), and a same-day date counted as passed from UTC midnight for a rail west of UTC
+  (America/New_York: from 19:00 local in winter, 20:00 in summer).
+  1. **The zone bounds** (`domain.ValueDatePassedEverywhere`, `ValueDateNotReachedAnywhere`, `IsTodaySomewhere`). Civil
+     time in use runs from UTC-12 to UTC+14, so a date is today somewhere from 10:00 UTC the day before until 12:00 UTC
+     the day after (50 hours). Outside that window no rail can be on the date, and treasury refuses without asking:
+     409 `value_date_passed` (past everywhere: create and amend 400, approval, execute) and 409 `value_date_not_reached`
+     (not yet today anywhere: execute). They replace the UTC-day checks (`ValueDatePassed`, `ValueDateNotReached`, removed).
+  2. **Inside the window the calendar decides**, in the rail's zone (banking B19): at approval, eligible (a date past
+     rail-local is 409 `rail_date_in_past`); at release, due today rail-local (else 409 `execution_date_not_today`, or
+     `rail_date_in_past`). So a Tokyo payment for the 15th is released from 00:00 Tokyo time (15:00 UTC on the 14th), and
+     a New York one until 24:00 New York time (04:00 UTC on the 16th in summer).
+  3. **The calendar's today is checked**, now that it decides: an eligible answer's `local_date` must be a real date that
+     is today somewhere by treasury's clock (else the two clocks disagree), not after the date asked about, and
+     `due_today` exactly when it is that date; otherwise the answer is no answer (503 `rail_calendar_unavailable`) and
+     nothing is approved or released.
+  4. **One instant.** The handler reads its clock once per request (`Handler.WithClock`, default `time.Now`): the zone
+     bounds, the calendar's answer check, the store's backstop (new `ApproveTreasuryTransferParams.At`; zero means now)
+     and the execution date use the same instant.
+  5. **Drafts.** Create and amend ask no calendar (Q4 "allow drafts only"), so they keep a date that is still today
+     somewhere (before: refused from UTC midnight); the approval asks the rail's calendar.
+  **What did not change:** the codes; the execution date sent to BNK-06 (the value date, compared as a date by the
+  adapter, which has no clock check); a transfer with no value date (before TR-15) still asks nothing and is refused
+  `cutoff_unverified`.
+  **Interpretation a reviewer may reverse:** the window is the zones in use (UTC-12 to UTC+14), not the rail's own zone
+  (treasury does not keep the rail's zone: Banking owns it); inside it, a transfer without a calendar answer is never
+  approved or released, so the window only decides which dates are worth asking about.
+  **Deploy:** nothing to configure. **Frontend:** the same codes, at new times: `value_date_passed` and
+  `value_date_not_reached` mean no time zone is on the date; `rail_date_in_past` and `execution_date_not_today` mean the
+  paying rail's zone is not. Show the rail's time zone and cut-off beside the value date (ZS-FIN-CTO-003, front end:
+  "value date, time zone/cutoff").
+  Tests: `internal/domain/tr15b4c_value_date_zones_test.go` (each bound to the second at UTC+14 and UTC-12, a clock read
+  in another zone, empty, unreadable and malformed dates), `internal/domain/tr15b4_rail_calendar_test.go` (no, unreadable
+  or implausible local date; eligible though past rail-local; due today on another day; not due on its own day),
+  `internal/domain/tr15_transfer_subject_test.go` (create keeps the date until 12:00 UTC the day after),
+  `internal/handler/tr15b4c_day_boundaries_test.go` (real zones through the production policy at fixed instants: Tokyo
+  released before UTC midnight, not before its own; New York released and approved after UTC midnight, refused after
+  its own; nothing asked outside the window; London on the UTC day; the store given the calendar's instant; create and
+  amend; every inconsistent today 503),
+  `internal/store/tr15b4_rail_calendar_store_test.go` (the store's bound at the approval's instant, to the second).
+  Existing tests whose "passed" date was the UTC day before now use two days before; the approval stand-in calendar
+  answers with a real today. Mutation checks: 46 of 46 caught (the first pass left the handler not passing its instant
+  to the store and amend reading the wall clock; closed by the approval and amend cases above).
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

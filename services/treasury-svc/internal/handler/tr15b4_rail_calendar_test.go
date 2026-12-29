@@ -40,9 +40,10 @@ func (f *fakeRails) RailEligibility(_ context.Context, tenantID, corr, bank, ccy
 	return railAnswer(q, nil), nil
 }
 
+// railAnswer is a guaranteed rail on UTC at tr15b4Now: its today is tr15b4Today(), due when asked about that date.
 func railAnswer(q railQuestion, edit func(*domain.RailEligibility)) *domain.RailEligibility {
-	d := &domain.RailEligibility{Eligible: true, BankIdentifier: q.bank, CurrencyCode: q.ccy, ExecutionDate: q.date, LocalDate: q.date,
-		DueToday: true, ValueDateGuaranteed: true, ProfileID: tr15b4Rail.ProfileID, ProfileDigest: tr15b4Rail.ProfileDigest}
+	d := &domain.RailEligibility{Eligible: true, BankIdentifier: q.bank, CurrencyCode: q.ccy, ExecutionDate: q.date, LocalDate: tr15b4Today(),
+		DueToday: q.date == tr15b4Today(), ValueDateGuaranteed: true, ProfileID: tr15b4Rail.ProfileID, ProfileDigest: tr15b4Rail.ProfileDigest}
 	if edit != nil {
 		edit(d)
 	}
@@ -55,7 +56,8 @@ func answering(edit func(*domain.RailEligibility)) func(railQuestion) (*domain.R
 
 // tr15b4Router is the production handler with the given calendar (nil: none) and dispatch policy.
 func tr15b4Router(s *mockStore, rails *fakeRails, policy handler.DispatchPolicy, tc handler.TransferClients) chi.Router {
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency()).WithDispatchPolicy(policy)
+	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency()).WithDispatchPolicy(policy).
+		WithClock(func() time.Time { return tr15b4Now })
 	if rails != nil {
 		h = h.WithRailCalendar(rails)
 	}
@@ -86,16 +88,19 @@ func tr15b4Pending(s *mockStore, valueDate string) *domain.TreasuryTransfer {
 	return s.transfers["t1"]
 }
 
-func tr15b4Today() string { return time.Now().UTC().Format(time.DateOnly) }
+// tr15b4Now is the handler's clock in these tests (TR-15b4c): 05:00 UTC on 2099-06-15.
+var tr15b4Now = time.Date(2099, 6, 15, 5, 0, 0, 0, time.UTC)
+
+func tr15b4Today() string { return tr15b4Now.Format(time.DateOnly) }
 
 // The approval asks about the paying account's bank (trimmed), the transfer's currency and its value date, as the
 // tenant, with the request's correlation id, and binds the profile that answered. A future date is approvable.
 func TestTR15b4b_ApprovalAsksTheCalendarAndBindsIt(t *testing.T) {
-	future := time.Now().UTC().AddDate(0, 0, 9).Format(time.DateOnly)
+	future := tr15b4Now.AddDate(0, 0, 9).Format(time.DateOnly)
 	s := newMockStore()
 	tr15b4Pending(s, future)
 	s.bankAccounts["acct-src-t1"].BankIdentifier = "  BANKTEST01 "
-	rails := &fakeRails{answer: answering(func(d *domain.RailEligibility) { d.DueToday = false })}
+	rails := &fakeRails{}
 	code, e, body := tr15b4Do(t, tr15b4Router(s, rails, allowDispatch{}, &mockTransferClients{}), http.MethodPost, "/v1/treasury/transfers/t1/approve", "checker-1")
 	if code != http.StatusOK {
 		t.Fatalf("approve: %d %s %s", code, e, body)
@@ -156,7 +161,7 @@ func TestTR15b4b_ApprovalRefusals(t *testing.T) {
 // Without a calendar, a value date or a bank identifier there is nothing to check against: cutoff_unverified, and the
 // calendar is not asked. The store's own refusals come first and ask nothing.
 func TestTR15b4b_ApprovalWithNothingToCheck(t *testing.T) {
-	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+	passed := tr15b4Now.AddDate(0, 0, -2).Format(time.DateOnly) // past in every time zone
 	for name, tc := range map[string]struct {
 		edit     func(s *mockStore, tr *domain.TreasuryTransfer)
 		noRails  bool
@@ -167,7 +172,7 @@ func TestTR15b4b_ApprovalWithNothingToCheck(t *testing.T) {
 		"no value date":     {edit: func(_ *mockStore, tr *domain.TreasuryTransfer) { tr.ValueDate = "" }, by: "checker-1", code: "cutoff_unverified", status: http.StatusConflict},
 		"no bank":           {edit: func(s *mockStore, _ *domain.TreasuryTransfer) { s.bankAccounts["acct-src-t1"].BankIdentifier = " " }, by: "checker-1", code: "cutoff_unverified", status: http.StatusConflict},
 		"self approval":     {by: "maker-1", code: "self_approval_forbidden", status: http.StatusForbidden},
-		"value date passed": {edit: func(_ *mockStore, tr *domain.TreasuryTransfer) { tr.ValueDate = yesterday }, by: "checker-1", code: "value_date_passed", status: http.StatusConflict},
+		"value date passed": {edit: func(_ *mockStore, tr *domain.TreasuryTransfer) { tr.ValueDate = passed }, by: "checker-1", code: "value_date_passed", status: http.StatusConflict},
 		"not pending":       {edit: func(_ *mockStore, tr *domain.TreasuryTransfer) { tr.Status = domain.TransferApproved }, by: "checker-1", code: "invalid_transition", status: http.StatusConflict},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -244,7 +249,8 @@ func TestTR15b4b_ReleaseRefusals(t *testing.T) {
 		status int
 		code   string
 	}{
-		"not due today in the rail's zone": {answer: answering(func(d *domain.RailEligibility) { d.DueToday = false }), status: http.StatusConflict, code: "execution_date_not_today"},
+		// a rail west of UTC-5: still the 14th there
+		"not due today in the rail's zone": {answer: answering(func(d *domain.RailEligibility) { d.DueToday, d.LocalDate = false, "2099-06-14" }), status: http.StatusConflict, code: "execution_date_not_today"},
 		"cut-off passed":                   {answer: answering(func(d *domain.RailEligibility) { d.Eligible, d.Reason = false, "cutoff_passed" }), status: http.StatusConflict, code: "rail_cutoff_passed"},
 		"holiday": {answer: answering(func(d *domain.RailEligibility) {
 			d.Eligible, d.Reason, d.NonBusiness = false, "non_business_day", "HOLIDAY"

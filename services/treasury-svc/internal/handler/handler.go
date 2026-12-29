@@ -229,6 +229,9 @@ type Handler struct {
 	// rails (TR-15b4b, tr15b4_rail_calendar.go): the certified bank and rail calendar approvals are checked against; nil
 	// approves nothing.
 	rails RailCalendar
+	// now (TR-15b4c) is the clock a transfer's dates are decided by: the same instant is checked against the zone bounds,
+	// asked of the calendar and held by the store.
+	now func() time.Time
 
 	// returnCorrections and returnCorrectionClients (TR-05d3, tr05d3_return_correction.go): nil answers 503.
 	returnCorrections       ReturnCorrectionStore
@@ -247,7 +250,14 @@ func New(store Store, authz AuthZClient, clients Clients, transferClients Transf
 		banking:         banking,
 		currency:        currency,
 		log:             log,
+		now:             time.Now,
 	}
+}
+
+// WithClock sets the clock transfer dates are decided by (TR-15b4c: tests of the day boundaries in each time zone).
+func (h *Handler) WithClock(now func() time.Time) *Handler {
+	h.now = now
+	return h
 }
 
 // WithTokenization wires the key-management-svc client RegisterBankAccount,

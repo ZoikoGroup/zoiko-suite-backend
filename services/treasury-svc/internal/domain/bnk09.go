@@ -333,6 +333,8 @@ type ApproveTreasuryTransferParams struct {
 	TenantID, TransferID, CheckerPrincipalID string
 	// Rail (TR-15b4b) is the certified rail calendar profile the value date was checked against; required to approve.
 	Rail RailCalendarEvidence
+	// At (TR-15b4c) is the instant the approval was decided at, the one the calendar was asked at (zero: now).
+	At time.Time
 }
 
 type AuthorizeTreasuryTransferParams struct {
@@ -447,9 +449,12 @@ var (
 // into the authorization.
 var (
 	ErrValueDateInvalid = errorString("value_date must be a date, YYYY-MM-DD")
-	// ErrValueDatePassed: a value date before today (UTC) at create, amend
-	// or execution. An approved transfer whose value date has passed is not
-	// sent; it is amended (as a draft) or cancelled and created again.
+	// ErrValueDatePassed: a value date before today in every time zone in
+	// use (TR-15b4c, B55; before, the UTC day) at create, amend, approval or
+	// execution. One that has passed only in the paying rail's time zone is
+	// the rail calendar's refusal (rail_date_in_past). An approved transfer
+	// whose value date has passed is not sent; it is cancelled and created
+	// again.
 	ErrValueDatePassed = errorString("value_date has passed")
 	ErrPurposeRequired = errorString("purpose is required, at most 500 characters")
 	// ErrCrossCurrencyTransfer: the transfer's currency is not the currency
@@ -464,15 +469,16 @@ const MaxTransferPurposeLength = 500
 
 // ValidateTransferSubject checks a new or amended transfer's value date and
 // purpose and returns them normalized: the date as YYYY-MM-DD, the purpose
-// trimmed. today is the current UTC date; a value date before it is refused.
-// There is no upper bound: the bank or provider refuses a date it cannot
-// execute, and cut-off calendars are launch configuration (BNK spec).
-func ValidateTransferSubject(valueDate, purpose string, today time.Time) (string, string, error) {
+// trimmed. A value date that is before today in every time zone in use at
+// now is refused (TR-15b4c: a draft asks no calendar, so a date still today
+// somewhere is kept; approval asks the paying rail's calendar). There is no
+// upper bound: the rail calendar refuses a date it does not cover.
+func ValidateTransferSubject(valueDate, purpose string, now time.Time) (string, string, error) {
 	d, err := time.Parse(time.DateOnly, strings.TrimSpace(valueDate))
 	if err != nil {
 		return "", "", ErrValueDateInvalid
 	}
-	if d.Before(UTCDate(today)) {
+	if d.Before(dateAt(now, LastZoneOffset)) {
 		return "", "", ErrValueDatePassed
 	}
 	purpose = strings.TrimSpace(purpose)
@@ -486,16 +492,6 @@ func ValidateTransferSubject(valueDate, purpose string, today time.Time) (string
 func UTCDate(t time.Time) time.Time {
 	y, m, d := t.UTC().Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
-}
-
-// ValueDatePassed reports whether a transfer's value date is before today
-// (UTC). A transfer without one (created before TR-15) has none to pass.
-func ValueDatePassed(valueDate string, now time.Time) bool {
-	if valueDate == "" {
-		return false
-	}
-	d, err := time.Parse(time.DateOnly, valueDate)
-	return err != nil || d.Before(UTCDate(now))
 }
 
 // TransferFingerprint (Wave 11b) is treasury-svc's own analogue of

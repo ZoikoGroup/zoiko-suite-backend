@@ -155,10 +155,18 @@ profile in force at that moment, which may have superseded the approval's; both 
 | `409 cutoff_unverified` | treasury has no calendar wired, or the transfer has no value date or its paying account no bank identifier | Fix the data (BNK-01 account `bank_identifier`), or raise the transfer with a value date. |
 | `503 rail_calendar_unavailable` | banking-connector-svc not answering (3 s, retried on 5xx), or an answer treasury cannot trust | Check `BANKING_CONNECTOR_SERVICE_URL` and banking-connector health; retry. Nothing was approved or released. |
 
-**UTC outer bound (known limitation, B54):** treasury still refuses a release before the value date's UTC day
-(`value_date_not_reached`) and an approval or release after it (`value_date_passed`). For a rail east of UTC the release
-window starts at UTC midnight (Asia/Tokyo: 09:00 local); for a rail west of UTC a same-day approval or release after UTC
-midnight is refused (America/New_York: from 19:00 local). Never early, only narrower.
+**The rail's day decides (B55, TR-15b4c).** The value date is a day in the paying rail's time zone: the calendar's
+`due_today` opens and closes the release (Asia/Tokyo for the 15th: 00:00 to 24:00 Tokyo time, from 15:00 UTC on the
+14th). treasury refuses without asking only a date no time zone is on (UTC-12 to UTC+14), so outside 10:00 UTC the day
+before to 12:00 UTC the day after:
+
+| Treasury answer | Meaning | Action |
+|---|---|---|
+| `409 value_date_passed` | The value date is over in every time zone (create, amend, approve, execute) | Cancel and raise the transfer with another date; it is never rolled. |
+| `409 value_date_not_reached` | The value date has not started in any time zone (execute) | Execute on the value date. |
+| `503 rail_calendar_unavailable` with "does not fit an eligible answer" | The calendar's `local_date` is not today anywhere by treasury's clock, or disagrees with `due_today` | Compare the clocks of treasury and banking-connector (NTP); nothing was approved or released. |
+
+A draft (create, amend) asks no calendar, so it keeps a date that is still today somewhere; the approval asks the rail's.
 
 **Deploy:** run treasury migration `000039` with the release. Before then, have Banking certify the profiles for the banks
 and currencies treasury pays from, or approvals stop with `rail_calendar_unknown`. List the transfers that will need

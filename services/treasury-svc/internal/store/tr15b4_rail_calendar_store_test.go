@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -286,5 +287,31 @@ func TestTR15b4b_MigrationDownAndUp(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TR-15b4c (B55): the store refuses an approval only once the value date has passed in every time zone, at the instant
+// the approval was decided (the calendar refused it in the rail's own zone before this).
+func TestTR15b4c_TheStoreHoldsTheZoneBound(t *testing.T) {
+	f := newR5(t)
+	r5Activate(t, f.ctx, r5Params(f.tenantID, f.entity, f.bank, "OUR", "CAPPED", "2.5"))
+	approveAt := func(id string, at time.Time) (*domain.TreasuryTransfer, error) {
+		return testStore.ApproveTreasuryTransfer(f.ctx, domain.ApproveTreasuryTransferParams{TenantID: f.tenantID, TransferID: id, CheckerPrincipalID: "checker-1", Rail: railA, At: at})
+	}
+	// tr15ValueDate is 2099-12-31: past at UTC-12 from 12:00 UTC on 2100-01-01
+	late := f.create(t, "c5", "OUR", "100")
+	if _, err := approveAt(late.TransferID, time.Date(2100, 1, 1, 12, 0, 0, 0, time.UTC)); !errors.Is(err, domain.ErrValueDatePassed) {
+		t.Fatalf("past everywhere: %v", err)
+	}
+	if got := tr15b4Get(t, f, late.TransferID); got.Status != domain.TransferPendingApproval || got.ApprovalRail().Bound() {
+		t.Fatalf("a refused approval changed the transfer: %+v", got)
+	}
+	if got, err := approveAt(late.TransferID, time.Date(2100, 1, 1, 11, 59, 59, 0, time.UTC)); err != nil || got.Status != domain.TransferApproved {
+		t.Fatalf("still the 31st at UTC-12: %v %+v", err, got)
+	}
+	// no instant given: now
+	now := f.create(t, "c6", "OUR", "100")
+	if got, err := approveAt(now.TransferID, time.Time{}); err != nil || got.Status != domain.TransferApproved {
+		t.Fatalf("at now: %v %+v", err, got)
 	}
 }

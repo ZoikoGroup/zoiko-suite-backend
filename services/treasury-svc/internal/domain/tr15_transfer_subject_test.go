@@ -11,8 +11,9 @@ import (
 // (ZS-SVC-E-001 BNK-09) and part of what its approval binds (§2 invariant 21).
 
 func TestTR15_ValidateTransferSubject(t *testing.T) {
-	// 23:30 UTC on 2026-12-17 is already 2026-12-18 in UTC+1: "today" is
-	// the UTC date, whatever zone the clock is read in.
+	// 23:30 UTC on 2026-12-17, read in UTC+1. TR-15b4c: a date is refused
+	// only once it is past in every time zone (UTC-12 is at 11:30 on the
+	// 17th), whatever zone the clock is read in.
 	now := time.Date(2026, 12, 18, 0, 30, 0, 0, time.FixedZone("UTC+1", 3600))
 	ok := []struct {
 		date, purpose, wantDate, wantPurpose string
@@ -35,7 +36,7 @@ func TestTR15_ValidateTransferSubject(t *testing.T) {
 		want          error
 	}{
 		{"", "x", ErrValueDateInvalid},
-		{"2026-12-16", "x", ErrValueDatePassed}, // yesterday (UTC)
+		{"2026-12-16", "x", ErrValueDatePassed}, // past in every time zone
 		{"1999-01-01", "x", ErrValueDatePassed},
 		{"2027-1-4", "x", ErrValueDateInvalid},
 		{"2027-02-29", "x", ErrValueDateInvalid}, // not a leap year
@@ -54,21 +55,21 @@ func TestTR15_ValidateTransferSubject(t *testing.T) {
 	}
 }
 
-func TestTR15_ValueDatePassed(t *testing.T) {
-	now := time.Date(2026, 12, 17, 23, 59, 59, 0, time.UTC)
-	for date, want := range map[string]bool{
-		"":           false, // a transfer from before TR-15 has none to pass
-		"2026-12-17": false, // today, to the last second
-		"2026-12-18": false,
-		"2026-12-16": true,
-		"garbage":    true, // unreadable is not executable
+// TR-15b4c: yesterday by the UTC day is still a value date while it is today somewhere (a draft asks no calendar;
+// approval asks the rail's).
+func TestTR15b4c_ValidateTransferSubjectKeepsADateStillTodaySomewhere(t *testing.T) {
+	for _, c := range []struct {
+		now  time.Time
+		want error
+	}{
+		{time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC), nil},                                     // 17:00 on the 17th at UTC-12
+		{time.Date(2026, 12, 18, 11, 59, 59, 0, time.UTC), nil},                                  // its last second there
+		{time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC), ErrValueDatePassed},                     // past everywhere
+		{time.Date(2026, 12, 19, 0, 0, 0, 0, time.FixedZone("X", -12*3600)), ErrValueDatePassed}, // 12:00 UTC on the 19th
 	} {
-		if got := ValueDatePassed(date, now); got != want {
-			t.Errorf("ValueDatePassed(%q) = %v, want %v", date, got, want)
+		if _, _, err := ValidateTransferSubject("2026-12-17", "p", c.now); !errors.Is(err, c.want) {
+			t.Errorf("at %s: %v, want %v", c.now.UTC().Format(time.RFC3339), err, c.want)
 		}
-	}
-	if !ValueDatePassed("2026-12-17", now.Add(time.Second)) {
-		t.Error("at 00:00 UTC on 2026-12-18 the value date 2026-12-17 has passed")
 	}
 }
 

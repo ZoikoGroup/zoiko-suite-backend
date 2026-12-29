@@ -101,7 +101,7 @@ func (p *TypeRegisterDispatchPolicy) CheckDispatch(ctx context.Context, t *domai
 	if !t.ApprovalRail().Bound() {
 		return none, domain.ErrRailCalendarNotBound
 	}
-	return checkRailCalendar(ctx, p.rails, t, source, correlationID, true)
+	return checkRailCalendar(ctx, p.rails, t, source, correlationID, true, now)
 }
 
 func (h *Handler) writeTypeEnablementErr(w http.ResponseWriter, err error) {

@@ -335,8 +335,14 @@ func (s *PgStore) ApproveTreasuryTransfer(ctx context.Context, p domain.ApproveT
 	}
 	// TR-15: approving a transfer whose value date has passed would approve
 	// a payment that cannot be sent as approved (the execute step refuses
-	// it too); the maker cancels it and raises a new one.
-	if domain.ValueDatePassed(existing.ValueDate, time.Now()) {
+	// it too); the maker cancels it and raises a new one. TR-15b4c: passed
+	// in every time zone; passed in the paying rail's own is the calendar's
+	// refusal, made before this.
+	at := p.At
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if domain.ValueDatePassedEverywhere(existing.ValueDate, at) {
 		return nil, domain.ErrValueDatePassed
 	}
 

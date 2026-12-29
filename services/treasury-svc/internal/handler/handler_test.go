@@ -62,6 +62,8 @@ type mockStore struct {
 
 	accountVersionsAsked []int64 // TR-18: the version each account command was given
 
+	approvedAt time.Time // TR-15b4c: the instant the last approval was decided at, as the handler passed it
+
 	// TR-09: the governed restrictions every entity/currency reads (zero
 	// and known unless a test sets them), the requests proposed and
 	// decided, and what the register answers.
@@ -420,7 +422,12 @@ func (m *mockStore) ApproveTreasuryTransfer(ctx context.Context, p domain.Approv
 	if !domain.CanApproveTransfer(t.Status) {
 		return nil, domain.ErrInvalidTransferTransition
 	}
-	if domain.ValueDatePassed(t.ValueDate, time.Now()) { // as the store does (TR-15)
+	m.approvedAt = p.At
+	at := p.At
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if domain.ValueDatePassedEverywhere(t.ValueDate, at) { // as the store does (TR-15, TR-15b4c)
 		return nil, domain.ErrValueDatePassed
 	}
 	if !p.Rail.Bound() { // as the store does (TR-15b4b)

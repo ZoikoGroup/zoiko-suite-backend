@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"zoiko.io/treasury-svc/internal/domain"
 )
@@ -27,8 +28,9 @@ func (h *Handler) WithRailCalendar(c RailCalendar) *Handler {
 
 // checkRailCalendar asks whether the transfer may execute on its value date through its paying account's bank: for an
 // approval (dueNow=false) the date must be eligible and its value date guaranteed; for a release (dueNow=true) it must
-// also be today in the rail's time zone. It returns the certified profile the answer came from.
-func checkRailCalendar(ctx context.Context, rails RailCalendar, t *domain.TreasuryTransfer, source *domain.BankAccount, correlationID string, dueNow bool) (domain.RailCalendarEvidence, error) {
+// also be today in the rail's time zone. now is the instant the decision is made at (TR-15b4c: the rail's today in the
+// answer must be today somewhere at now). It returns the certified profile the answer came from.
+func checkRailCalendar(ctx context.Context, rails RailCalendar, t *domain.TreasuryTransfer, source *domain.BankAccount, correlationID string, dueNow bool, now time.Time) (domain.RailCalendarEvidence, error) {
 	if rails == nil {
 		return domain.RailCalendarEvidence{}, domain.ErrDispatchCutoffUnverified
 	}
@@ -49,7 +51,7 @@ func checkRailCalendar(ctx context.Context, rails RailCalendar, t *domain.Treasu
 		}
 		return domain.RailCalendarEvidence{}, fmt.Errorf("%w: %v", domain.ErrRailCalendarUnavailable, err)
 	}
-	return domain.CheckRailEligibility(d, bank, t.CurrencyCode, t.ValueDate, dueNow)
+	return domain.CheckRailEligibility(d, bank, t.CurrencyCode, t.ValueDate, dueNow, now)
 }
 
 // railEvidenceOrNil is the evidence for a read model: nil when none was recorded.
