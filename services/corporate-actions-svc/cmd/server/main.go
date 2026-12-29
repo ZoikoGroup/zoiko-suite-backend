@@ -151,7 +151,7 @@ func main() {
 	handler.RegisterRegisterEvidenceRoutes(r, handler.NewRegisterEvidenceHandler(shareH, pgStore).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL))).WithCallbackAuth(callbackVerifier, pgStore).WithCallbackWorkloads(cfg.RegistryCallbackWorkloads).WithSplitActions(cfg.SplitActionsEnforced))
 	handler.RegisterContainmentRoutes(r, h)
 	// L20 cap-table certification (maker-checker over an ownership snapshot).
-	handler.RegisterCapTableCertificationRoutes(r, handler.NewCapTableCertification(shareH, pgStore).WithMaxAge(cfg.CapTableGate.MaxAge))
+	handler.RegisterCapTableCertificationRoutes(r, handler.NewCapTableCertification(shareH, pgStore).WithMaxAge(cfg.CapTableGate.MaxAge).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL))))
 	// Governed redrive of quarantined outbox events (Q16): list, single requeue, scoped redrive, maker-checker for bulk.
 	redriveCfg, err := handler.RedriveConfigFromEnv()
 	if err != nil {

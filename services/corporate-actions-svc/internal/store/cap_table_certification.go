@@ -92,6 +92,31 @@ func loadCert(ctx context.Context, tx pgx.Tx, id string, forUpdate bool) (*domai
 	return c, err
 }
 
+// loadManifestCheck restores what the vault said about the manifest at approval from the append-only history. A
+// certification with no recorded lookup keeps the default UNVERIFIED label.
+func loadManifestCheck(ctx context.Context, tx pgx.Tx, c *domain.CapTableCertification) error {
+	if c.PopulationManifestRef == "" {
+		return nil
+	}
+	var check, reason *string
+	err := tx.QueryRow(ctx, `SELECT detail->>'manifest_check', detail->>'manifest_check_reason' FROM cap_table_certification_history
+		WHERE certification_id = $1 AND tenant_id = $2 AND action = 'APPROVE' ORDER BY row_version DESC LIMIT 1`,
+		c.CertificationID, c.TenantID).Scan(&check, &reason)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if check != nil && *check == domain.CheckVerified {
+		c.ManifestCheck = domain.CheckVerified
+	}
+	if reason != nil {
+		c.ManifestCheckReason = *reason
+	}
+	return nil
+}
+
 // loadCertEvidence reads the cited references that are still visible: a reference whose evidence link has since been
 // restricted is not disclosed (the same filter as every normal evidence read).
 func loadCertEvidence(ctx context.Context, tx pgx.Tx, c *domain.CapTableCertification) error {
@@ -115,6 +140,10 @@ func loadCertEvidence(ctx context.Context, tx pgx.Tx, c *domain.CapTableCertific
 		return err
 	}
 	c.Decorate()
+	// After Decorate: it sets the default label, the history holds what the vault said at approval.
+	if err := loadManifestCheck(ctx, tx, c); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -508,7 +537,17 @@ func (s *PgStore) DecideCertification(ctx context.Context, id, principalID strin
 	detail := map[string]interface{}{"reason": c.DecisionReason}
 	if approve {
 		detail["population_manifest_ref"], detail["attestation_statement"] = manifest, attestation
-		detail["manifest_check"] = "UNVERIFIED"
+		detail["manifest_check"], c.ManifestCheck = "UNVERIFIED", "UNVERIFIED"
+		if l := req.ManifestLookup; l != nil {
+			if l.Check == domain.CheckVerified {
+				detail["manifest_check"], c.ManifestCheck = domain.CheckVerified, domain.CheckVerified
+			} else {
+				detail["manifest_check_reason"], c.ManifestCheckReason = l.Reason, l.Reason
+			}
+			detail["manifest_lookup"] = l.Detail
+		} else {
+			detail["manifest_check_reason"], c.ManifestCheckReason = "NOT_LOOKED_UP", "NOT_LOOKED_UP"
+		}
 	}
 	if err := insertCertHistory(ctx, tx, c, action, principalID, string(domain.CertProposed), detail); err != nil {
 

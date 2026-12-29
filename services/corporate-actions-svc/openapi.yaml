@@ -1383,7 +1383,11 @@ paths:
           Directive 083 C10: approval needs population_manifest_ref and attestation_statement (422 population_manifest_required,
           422 independent_attestation_required) and at least one cited evidence reference VERIFIED against the document vault
           (422 evidence_unverified; NOT_CHECKED or UNVERIFIED evidence cannot support CERTIFIED, and without a configured vault
-          the approve path refuses). The manifest reference is recorded as given and labelled UNVERIFIED (manifest_check).
+          the approve path refuses). Q11: the document vault resolves the manifest reference (a vault version id or
+          vault://.../<version id>). With population_manifest_digest_sha256, a committed version whose content hash equals it is
+          VERIFIED; a version that is absent or whose hash differs is 422 population_manifest_not_verified; anything else (no
+          digest, not a vault reference, vault not configured, unreachable or refusing) is recorded UNVERIFIED with
+          manifest_check_reason and never read as a pass.
         required: false
         content:
           application/json:
@@ -3678,6 +3682,7 @@ components:
         reason: {type: string, description: Required to reject}
         population_manifest_ref: {type: string, description: Required to approve (directive 083 C10)}
         attestation_statement: {type: string, description: Required to approve (directive 083 C10)}
+        population_manifest_digest_sha256: {type: string, description: SHA-256 of the manifest; lets the vault verify it (Q11)}
         expected_version: {type: integer, minimum: 1}
     SuspendCapTableCertification:
       type: object
@@ -3706,7 +3711,10 @@ components:
         status: {type: string, enum: [PROPOSED, CERTIFIED, SUSPENDED, REJECTED, INVALIDATED, REVOKED, SUPERSEDED]}
         population_manifest_ref: {type: string}
         attestation_statement: {type: string}
-        manifest_check: {type: string, description: UNVERIFIED when a manifest reference is held}
+        manifest_check: {type: string, description: "VERIFIED when the document vault confirmed the manifest at approval, otherwise UNVERIFIED while a manifest reference is held"}
+        manifest_check_reason:
+          type: string
+          description: "Why the manifest is not VERIFIED: NO_DIGEST_TO_COMPARE, NOT_A_VAULT_REFERENCE, NOT_CONFIGURED, UNAVAILABLE, ACCESS_DENIED, VERSION_NOT_COMMITTED or NOT_LOOKED_UP"
         suspended_by: {type: string}
         suspended_at: {type: string, format: date-time}
         suspend_reason: {type: string}

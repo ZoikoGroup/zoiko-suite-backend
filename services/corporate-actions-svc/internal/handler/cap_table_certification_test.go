@@ -15,6 +15,8 @@ import (
 
 	"zoiko.io/corporate-actions-svc/internal/containment"
 	"zoiko.io/corporate-actions-svc/internal/domain"
+	"zoiko.io/corporate-actions-svc/internal/recordchecks"
+	"zoiko.io/corporate-actions-svc/internal/vault"
 	"zoiko.io/corporate-actions-svc/internal/store"
 )
 
@@ -357,5 +359,72 @@ func TestSubmit_MakerActionAndContainment(t *testing.T) {
 	fc.submitE = domain.ErrCertificationOpen
 	if w := certServe(mk(allowGuard{}, &recordingAuthz{}), buildRequest("POST", "/v1/cap-table-certifications", body)); w.Code != 409 {
 		t.Fatalf("open: %d", w.Code)
+	}
+}
+
+// fakeManifestVault answers the document-vault lookup behind the Q11 manifest check.
+type fakeManifestVault struct {
+	v   *vault.Version
+	err error
+}
+
+func (f fakeManifestVault) GetVersion(context.Context, vault.Caller, string) (*vault.Version, error) {
+	return f.v, f.err
+}
+
+const manifestVersionID = "6f1c1c58-6a64-4b0e-9d5c-2f9a3f9c1a11"
+
+func approveManifest(t *testing.T, vf recordchecks.Vault, ref, digest string) (*fakeCerts, *httptest.ResponseRecorder) {
+	t.Helper()
+	fc := &fakeCerts{cert: newCert()}
+	base := New(newStubStore(), &recordingAuthz{}, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
+	base.guard = allowGuard{}
+	r := chi.NewRouter()
+	h := NewCapTableCertification(NewShareRegister(base, &fakeShares{snaps: nil}), fc)
+	if vf != nil {
+		h = h.WithChecks(recordchecks.New(vf, nil))
+	}
+	RegisterCapTableCertificationRoutes(r, h)
+	body := map[string]string{"population_manifest_ref": ref, "population_manifest_digest_sha256": digest, "attestation_statement": "I attest"}
+	return fc, certServe(r, versioned("POST", "/v1/cap-table-certifications/ctc-1/approve", body, "1"))
+}
+
+// Q11 (decided 29 Dec 2026): the document vault resolves and verifies the population manifest. VERIFIED only when the vault
+// holds the committed version and its hash equals the digest; a vault that says "not there" or "different" refuses the
+// approval; a vault that cannot answer is recorded with its reason and never read as a pass.
+func TestApprove_ManifestIsResolvedByTheVault(t *testing.T) {
+	ref := "vault://document-versions/" + manifestVersionID
+	good := &vault.Version{VersionID: manifestVersionID, ContentHash: "ABCD", CommitStatus: "COMMITTED"}
+
+	fc, w := approveManifest(t, fakeManifestVault{v: good}, ref, "abcd")
+	if w.Code != 200 || fc.lastDecide.ManifestLookup == nil || fc.lastDecide.ManifestLookup.Check != domain.CheckVerified {
+		t.Fatalf("verified: %d %s %+v", w.Code, w.Body.String(), fc.lastDecide.ManifestLookup)
+	}
+	for name, tc := range map[string]struct {
+		vf     recordchecks.Vault
+		ref    string
+		digest string
+		reason string
+	}{
+		"no digest supplied":    {fakeManifestVault{v: good}, ref, "", domain.ReasonNoDigest},
+		"vault unavailable":     {fakeManifestVault{err: vault.ErrUnavailable}, ref, "abcd", domain.ReasonUnavailable},
+		"vault refused caller":  {fakeManifestVault{err: vault.ErrAccessDenied}, ref, "abcd", domain.ReasonAccessDenied},
+		"not a vault reference": {fakeManifestVault{v: good}, "manifest-ref-1", "abcd", domain.ReasonNotVaultRef},
+		"vault not configured":  {nil, ref, "abcd", domain.ReasonNotConfigured},
+	} {
+		fc, w := approveManifest(t, tc.vf, tc.ref, tc.digest)
+		l := fc.lastDecide.ManifestLookup
+		if w.Code != 200 || l == nil || l.Check == domain.CheckVerified || l.Reason != tc.reason {
+			t.Errorf("%s: %d %s lookup=%+v want reason %s", name, w.Code, w.Body.String(), l, tc.reason)
+		}
+	}
+	for name, vf := range map[string]recordchecks.Vault{
+		"hash differs":  fakeManifestVault{v: &vault.Version{VersionID: manifestVersionID, ContentHash: "ffff", CommitStatus: "COMMITTED"}},
+		"not in vault": fakeManifestVault{err: vault.ErrNotFound},
+	} {
+		fc, w := approveManifest(t, vf, ref, "abcd")
+		if w.Code != 422 || codeOf(t, w) != "population_manifest_not_verified" || len(fc.calls) != 0 {
+			t.Errorf("%s: %d %s calls=%v", name, w.Code, w.Body.String(), fc.calls)
+		}
 	}
 }

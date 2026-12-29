@@ -72,6 +72,8 @@ var (
 	// Directive 083 C10: approval rests on verified evidence, a population manifest and an independent attestation.
 	ErrCertificationEvidenceUnverified = errors.New("no cited evidence reference is VERIFIED against the document vault (NOT_CHECKED or UNVERIFIED evidence cannot support a CERTIFIED state)")
 	ErrCertificationManifestRequired   = errors.New("a population manifest reference is required to approve a certification")
+	// Q11: the vault answered and the cited manifest is not what it holds.
+	ErrCertificationManifestMismatch = errors.New("the population manifest reference is not in the document vault, or its content hash differs from the digest supplied")
 	ErrCertificationAttestation        = errors.New("an independent attestation statement is required to approve a certification")
 	// Directive 083 E4: suspension and maker-checker revocation.
 	ErrSuspendEvidenceRequired    = errors.New("a protective suspension needs a reason and an evidence reference")
@@ -121,6 +123,8 @@ type CapTableCertification struct {
 	PopulationManifestRef string `json:"population_manifest_ref,omitempty"`
 	AttestationStatement  string `json:"attestation_statement,omitempty"`
 	ManifestCheck         string `json:"manifest_check,omitempty"`
+	// ManifestCheckReason says why the manifest is not VERIFIED (vault not configured, not a vault reference, no digest...).
+	ManifestCheckReason string `json:"manifest_check_reason,omitempty"`
 	// Directive 083 E4.
 	SuspendedBy         string                  `json:"suspended_by,omitempty"`
 	SuspendedAt         *time.Time              `json:"suspended_at,omitempty"`
@@ -168,6 +172,20 @@ type DecideCertificationRequest struct {
 	// Required to approve (directive 083 C10); ignored on reject.
 	PopulationManifestRef string `json:"population_manifest_ref,omitempty"`
 	AttestationStatement  string `json:"attestation_statement,omitempty"`
+	// Q11 (decided 29 Dec 2026): the document vault resolves the manifest. The digest is the SHA-256 of the manifest the
+	// approver holds; without it the vault is asked only whether the version exists, and nothing is claimed as VERIFIED.
+	PopulationManifestDigestSHA256 string `json:"population_manifest_digest_sha256,omitempty"`
+	// ManifestLookup is set by the handler from the vault answer, never from the request body.
+	ManifestLookup *ManifestLookup `json:"-"`
+}
+
+// ManifestLookup is what the document vault said about the cited population manifest. Check is VERIFIED only when the vault
+// holds the committed version and its content hash equals the digest supplied; every other outcome is UNVERIFIED with the
+// reason, so an answer that could not be had is never read as a pass.
+type ManifestLookup struct {
+	Check  string                 `json:"check"`
+	Reason string                 `json:"reason,omitempty"`
+	Detail map[string]interface{} `json:"detail,omitempty"`
 }
 
 // SuspendCertificationRequest is a protective suspension of reliance (directive 083 E4): reason and evidence mandatory.

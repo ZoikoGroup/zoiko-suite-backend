@@ -12,6 +12,8 @@ import (
 
 	"zoiko.io/corporate-actions-svc/internal/containment"
 	"zoiko.io/corporate-actions-svc/internal/domain"
+	"zoiko.io/corporate-actions-svc/internal/middleware"
+	"zoiko.io/corporate-actions-svc/internal/recordchecks"
 	"zoiko.io/corporate-actions-svc/internal/store"
 )
 
@@ -32,10 +34,18 @@ type CapTableCertificationHandler struct {
 	*ShareRegisterHandler
 	certs  store.CapTableCertificationStore
 	maxAge time.Duration
+	checks *recordchecks.Checker
 }
 
 func NewCapTableCertification(base *ShareRegisterHandler, certs store.CapTableCertificationStore) *CapTableCertificationHandler {
 	return &CapTableCertificationHandler{ShareRegisterHandler: base, certs: certs}
+}
+
+// WithChecks sets the vault lookup for the population manifest (Q11, decided 29 Dec 2026). Without it the manifest is
+// recorded as UNVERIFIED with reason not_configured.
+func (h *CapTableCertificationHandler) WithChecks(c *recordchecks.Checker) *CapTableCertificationHandler {
+	h.checks = c
+	return h
 }
 
 // WithMaxAge sets the maximum age reported by the "current" read (zero: no limit). It must match the gate's.
@@ -82,6 +92,8 @@ func (h *CapTableCertificationHandler) certErr(w http.ResponseWriter, err error,
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, domain.ErrCertificationEvidenceUnverified):
 		writeCoded(w, http.StatusUnprocessableEntity, "evidence_unverified", err.Error())
+	case errors.Is(err, domain.ErrCertificationManifestMismatch):
+		writeCoded(w, http.StatusUnprocessableEntity, "population_manifest_not_verified", err.Error())
 	case errors.Is(err, domain.ErrCertificationManifestRequired):
 		writeCoded(w, http.StatusUnprocessableEntity, "population_manifest_required", err.Error())
 	case errors.Is(err, domain.ErrCertificationAttestation):
@@ -167,6 +179,24 @@ func (h *CapTableCertificationHandler) decide(w http.ResponseWriter, r *http.Req
 	}
 	if !requireExpectedVersion(w, r) {
 		return
+	}
+	if approve && strings.TrimSpace(req.PopulationManifestRef) != "" {
+		// Q11: the document vault resolves the manifest. A vault that says the version is not there, or holds a different
+		// hash than the digest supplied, refuses the approval; a vault that cannot answer is recorded, never read as a pass.
+		res := h.checks.Document(r.Context(), recordchecks.Caller{TenantID: middleware.GetTenantID(r.Context()),
+			PrincipalID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID")}, req.PopulationManifestRef, req.PopulationManifestDigestSHA256)
+		if res.Result == domain.CheckMismatch || res.Result == domain.CheckNotFound {
+			h.certErr(w, domain.ErrCertificationManifestMismatch, "")
+			return
+		}
+		look := &domain.ManifestLookup{Check: domain.CheckNotChecked, Reason: res.Reason, Detail: res.Detail}
+		if res.Result == domain.CheckVerified {
+			look.Check, look.Reason = domain.CheckVerified, ""
+		}
+		if look.Reason == "" && look.Check != domain.CheckVerified {
+			look.Reason = domain.ReasonUnavailable
+		}
+		req.ManifestLookup = look
 	}
 	ctx := store.WithCorrelationID(r.Context(), r.Header.Get("X-Correlation-ID"))
 	c, err := h.certs.DecideCertification(ctx, id, principalID, approve, req)

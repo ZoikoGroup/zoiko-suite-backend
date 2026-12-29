@@ -660,3 +660,38 @@ func TestCertification_ExecutorOfLaterTransactionIsNotExcluded(t *testing.T) {
 		t.Fatalf("executing a transaction dated after the certification date does not exclude: %+v %v", out, err)
 	}
 }
+
+// Q11 (decided 29 Dec 2026): what the vault said about the manifest at approval is kept in the append-only history and is
+// shown on every later read. Without a lookup the label stays UNVERIFIED, with the reason.
+func TestCertification_ManifestVaultAnswerIsRecordedAndRead(t *testing.T) {
+	c := newCertFx(t)
+	verified := approveReq("")
+	verified.ManifestLookup = &domain.ManifestLookup{Check: domain.CheckVerified, Detail: map[string]interface{}{"vault_version_id": "v-1"}}
+	p := c.propose(t, "2026-03-01", "snapper", "maker")
+	out, err := c.s.DecideCertification(c.ctx, p.CertificationID, "checker", true, verified)
+	if err != nil || out.ManifestCheck != domain.CheckVerified || out.ManifestCheckReason != "" {
+		t.Fatalf("approve with a verified lookup: %+v %v", out, err)
+	}
+	got, err := c.s.GetCertification(c.ctx, p.CertificationID)
+	if err != nil || got.ManifestCheck != domain.CheckVerified {
+		t.Fatalf("a later read must show the recorded vault answer: %+v %v", got, err)
+	}
+
+	unverified := approveReq("")
+	unverified.ManifestLookup = &domain.ManifestLookup{Check: domain.CheckNotChecked, Reason: domain.ReasonNoDigest}
+	p2 := c.propose(t, "2026-03-02", "snapper", "maker")
+	out2, err := c.s.DecideCertification(c.ctx, p2.CertificationID, "checker", true, unverified)
+	if err != nil || out2.ManifestCheck != "UNVERIFIED" || out2.ManifestCheckReason != domain.ReasonNoDigest {
+		t.Fatalf("approve with an unanswered lookup: %+v %v", out2, err)
+	}
+	got2, _ := c.s.GetCertification(c.ctx, p2.CertificationID)
+	if got2 == nil || got2.ManifestCheck != "UNVERIFIED" || got2.ManifestCheckReason != domain.ReasonNoDigest {
+		t.Fatalf("a later read must keep the reason: %+v", got2)
+	}
+
+	p3 := c.propose(t, "2026-03-03", "snapper", "maker")
+	out3, err := c.s.DecideCertification(c.ctx, p3.CertificationID, "checker", true, approveReq(""))
+	if err != nil || out3.ManifestCheck != "UNVERIFIED" || out3.ManifestCheckReason != "NOT_LOOKED_UP" {
+		t.Fatalf("approve with no lookup at all: %+v %v", out3, err)
+	}
+}
