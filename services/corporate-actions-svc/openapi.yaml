@@ -1369,7 +1369,11 @@ paths:
       operationId: approveCapTableCertification
       summary: Approve a proposed certification (the checker step)
       description: |
-        The checker must differ from the maker and from the person who certified the snapshot (403). expected_version is
+        The checker must differ from the maker and from the person who certified the snapshot (403). Directive 083 C2: a
+        person who took a counted transaction into effect or registered it cannot approve (403
+        cap_table_certification_checker_is_executor); counted means the transactions the ledger fingerprint covers up to the
+        certification date. Proposers and approvers of those transactions are not excluded, and rejecting is not restricted.
+        expected_version is
         required (400 when absent). The ledger is re-verified under the class locks: a changed register is 409
         cap_table_certification_stale. Refused 423 while the OWNERSHIP_SNAPSHOT_CERTIFICATION switch is engaged.
       x-required-action: CAP_TABLE_CERTIFICATION_APPROVE

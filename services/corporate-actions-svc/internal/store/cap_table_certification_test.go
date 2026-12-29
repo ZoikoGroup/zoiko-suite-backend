@@ -609,3 +609,49 @@ func TestCertification_ExistingReadsAndLifecycleStayUngated(t *testing.T) {
 		t.Fatalf("list: %v %v", list, err)
 	}
 }
+
+// Directive 083 C2 (Q13, decided 29 Dec 2026): a person who took a counted transaction into effect or registered it cannot
+// certify the cap table. Proposers and approvers of counted transactions are not excluded. Rejecting is not certifying.
+func TestCertification_ExecutorOfCountedTransactionCannotCertify(t *testing.T) {
+	c := newCertFx(t) // 600 issued on 2026-01-10: proposed and effected by "secretary", approved by "approver"
+	reg := c.run(t, domain.ShareTxnTransfer, 100, "alice", "bob", "2026-02-10")
+	if _, err := c.s.RegisterShareTransaction(c.ctx, reg.TxnID, "registrar", "reg-ref-1"); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	// A later transaction, after the certification date, is not counted: its executor is not excluded.
+	c.run(t, domain.ShareTxnIssue, 10, "", "carol", "2026-06-01")
+	cert := c.propose(t, "2026-03-01", "snapper", "maker")
+
+	for _, who := range []string{"secretary", "SECRETARY", " Secretary ", "registrar", "Registrar"} {
+		if _, err := c.s.DecideCertification(c.ctx, cert.CertificationID, who, true, approveReq("")); !errors.Is(err, domain.ErrCertificationExecutor) {
+			t.Errorf("executor %q must not certify: %v", who, err)
+		}
+	}
+	if got := c.status(t, cert.CertificationID); got != "PROPOSED" {
+		t.Fatalf("a refused approval must leave the certification PROPOSED, got %s", got)
+	}
+	// An executor may still reject: that is not certifying.
+	rej := c.propose(t, "2026-03-02", "snapper", "maker")
+	if out, err := c.s.DecideCertification(c.ctx, rej.CertificationID, "secretary", false, domain.DecideCertificationRequest{Reason: "not satisfied"}); err != nil || out.Status != domain.CertRejected {
+		t.Fatalf("an executor may reject: %+v %v", out, err)
+	}
+	// Approvers (and proposers who did not execute) are not excluded; neither is an unrelated checker.
+	if out, err := c.s.DecideCertification(c.ctx, cert.CertificationID, "approver", true, approveReq("")); err != nil || out.Status != domain.CertCertified {
+		t.Fatalf("an approver of a counted transaction is not excluded: %+v %v", out, err)
+	}
+}
+
+func TestCertification_ExecutorOfLaterTransactionIsNotExcluded(t *testing.T) {
+	c := newCertFx(t)
+	txn := c.shareFixture.propose(t, domain.ShareTxnIssue, 10, "", "carol", "2026-09-01")
+	if _, err := c.s.ApproveShareTransaction(c.ctx, txn.TxnID, "approver"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.s.EffectShareTransaction(c.ctx, txn.TxnID, "latecomer"); err != nil {
+		t.Fatal(err)
+	}
+	later := c.propose(t, "2026-03-01", "snapper", "maker")
+	if out, err := c.s.DecideCertification(c.ctx, later.CertificationID, "latecomer", true, approveReq("")); err != nil || out.Status != domain.CertCertified {
+		t.Fatalf("executing a transaction dated after the certification date does not exclude: %+v %v", out, err)
+	}
+}

@@ -75,6 +75,8 @@ func (h *CapTableCertificationHandler) certErr(w http.ResponseWriter, err error,
 		writeCoded(w, http.StatusConflict, domain.GateCodeStale, err.Error())
 	case errors.Is(err, domain.ErrCertificationChecker):
 		writeCoded(w, http.StatusForbidden, "cap_table_certification_checker_not_independent", err.Error())
+	case errors.Is(err, domain.ErrCertificationExecutor):
+		writeCoded(w, http.StatusForbidden, "cap_table_certification_checker_is_executor", err.Error())
 	case errors.Is(err, domain.ErrCertificationNoEvidence), errors.Is(err, domain.ErrCertificationReason),
 		errors.Is(err, domain.ErrSuspendEvidenceRequired):
 		writeError(w, http.StatusBadRequest, err.Error())

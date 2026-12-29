@@ -126,6 +126,7 @@ func TestApproveAndReject_ActionContainmentVersionAndErrors(t *testing.T) {
 		code   string
 	}{
 		"checker not independent": {domain.ErrCertificationChecker, 403, "cap_table_certification_checker_not_independent"},
+		"checker is executor":     {domain.ErrCertificationExecutor, 403, "cap_table_certification_checker_is_executor"},
 		"stale":                   {domain.ErrCertificationStale, 409, "cap_table_certification_stale"},
 		"wrong status":            {domain.ErrCertificationStatus, 409, "cap_table_certification_status"},
 		"reason":                  {domain.ErrCertificationReason, 400, ""},
