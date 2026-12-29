@@ -5,7 +5,7 @@
 // Each pass:
 //
 //  1. Alerts, once each, transfers still not COMPLETED longer than OverdueAfter after they settled (a Warn log, a
-//     counter, and treasury-transfer.posting-overdue from the outbox). This runs even with the resumer switched off.
+//     counter, and treasury-transfer.became-posting-overdue from the outbox). This runs even with the resumer switched off.
 //  2. Works due items of the queue (migration 000038), one at a time: claim it under a lease (another instance cannot
 //     take it meanwhile), run the transfer's remaining steps or retry the return's correction through the handler,
 //     then record how it ended and when to try again. An outage backs off exponentially from RetryBase to RetryMax;

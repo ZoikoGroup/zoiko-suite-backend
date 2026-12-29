@@ -2735,7 +2735,7 @@ These BNK-10 rules are met and verified in the code:
      and time are on the row (`last_outcome`, `last_detail`, `last_attempt_at`, `attempts`).
   7. **Overdue alert.** A transfer still outstanding `TREASURY_POSTING_OVERDUE_AFTER` (default 24 h; interim, decision
      user 2026-12-26) after treasury recorded its settlement is alerted once (per settlement): a Warn log, the counter
-     `treasury_posting_overdue_alerts_total`, and `treasury-transfer.posting-overdue` (schema 1.0.0; status, last outcome,
+     `treasury_posting_overdue_alerts_total`, and `treasury-transfer.became-posting-overdue` (schema 1.0.0, catalogued; a past-tense fact as ZS-EVENT-001 §5.1 requires; status, last outcome,
      attempts) from the outbox in the same transaction as the row's `overdue_alerted_at`, written once. The gauge
      `treasury_posting_overdue_transfers` counts them, alerted or not, until they complete. The clock starts when treasury
      recorded the settlement, not at the bank's settlement time: a settlement reported days late is not overdue before

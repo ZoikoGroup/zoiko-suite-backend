@@ -301,17 +301,17 @@ func TestTR05b3_AnOverdueTransferIsAlertedOnce(t *testing.T) {
 	if err != nil || len(again) != 0 {
 		t.Fatalf("second pass alerted again: %+v %v", again, err)
 	}
-	if n := x.outboxCount(tr.TransferID, tr16Prefix+"posting-overdue"); n != 1 {
-		t.Fatalf("%d posting-overdue events", n)
+	if n := x.outboxCount(tr.TransferID, tr16Prefix+"became-posting-overdue"); n != 1 {
+		t.Fatalf("%d became-posting-overdue events", n)
 	}
-	if n := x.outboxCount(fresh.TransferID, tr16Prefix+"posting-overdue"); n != 0 {
+	if n := x.outboxCount(fresh.TransferID, tr16Prefix+"became-posting-overdue"); n != 0 {
 		t.Fatal("a transfer inside the threshold was alerted")
 	}
 	var actor, outcome, since string
 	var after int
 	if err := testPool.QueryRow(x.ctx, `SELECT p->>'actorid', p->'data'->>'last_outcome', p->'data'->>'overdue_since', (p->'data'->>'overdue_after_seconds')::int
 		FROM (SELECT convert_from(payload, 'UTF8')::jsonb p FROM eventing_outbox WHERE aggregate_id = $1 AND event_type = $2) e`,
-		tr.TransferID, tr16Prefix+"posting-overdue").Scan(&actor, &outcome, &since, &after); err != nil {
+		tr.TransferID, tr16Prefix+"became-posting-overdue").Scan(&actor, &outcome, &since, &after); err != nil {
 		t.Fatal(err)
 	}
 	if actor != domain.PostingResumerActor || outcome != "leg_value_dates_differ" || since == "" || after != 86400 {

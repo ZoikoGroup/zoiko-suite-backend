@@ -148,7 +148,7 @@ func (s *PgStore) GetPostingWork(ctx context.Context, k domain.PostingWorkKey) (
 
 // AlertOverduePostings alerts, once each, at most limit transfers outstanding for longer than after since they settled:
 // in the transfer's tenant, the work row is locked and re-checked, marked alerted, and
-// treasury-transfer.posting-overdue is enqueued in the same transaction (so a crash alerts it on a later pass, never
+// treasury-transfer.became-posting-overdue is enqueued in the same transaction (so a crash alerts it on a later pass, never
 // twice). An error stops the pass with what it alerted so far.
 func (s *PgStore) AlertOverduePostings(ctx context.Context, after time.Duration, limit int) ([]domain.OverduePosting, error) {
 	keys, err := s.scanPostingWorkKeys(ctx, `
@@ -209,7 +209,7 @@ func (s *PgStore) alertOverduePosting(ctx context.Context, k domain.PostingWorkK
 		if w.LastAttemptAt != nil {
 			data["last_attempt_at"] = w.LastAttemptAt.UTC().Format(time.RFC3339Nano)
 		}
-		if err := s.enqueueTreasuryTransferEvent(ctx, tx, "posting-overdue", "treasury_transfer.posting_overdue", &t,
+		if err := s.enqueueTreasuryTransferEvent(ctx, tx, "became-posting-overdue", "treasury_transfer.became_posting_overdue", &t,
 			domain.PostingResumerActor, data); err != nil {
 			return err
 		}

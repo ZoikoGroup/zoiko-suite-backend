@@ -618,7 +618,7 @@ treasury's posting resumer (treasury B51, `TREASURY_POSTING_RESUMER`, on by defa
 cross-entity transfers and retries its return corrections pending on an outage within a minute or so, without anyone
 pressing Execute: a missing grant shows as `last_outcome` `ledger_refused` / `intercompany_refused` on the transfer's
 queue row (`treasury_posting_work`) and, after `TREASURY_POSTING_OVERDUE_AFTER` (24 h), as
-`treasury-transfer.posting-overdue`.
+`treasury-transfer.became-posting-overdue`.
 
 ### 13.3 Revoking
 

@@ -1,5 +1,5 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.posting-overdue (treasury-svc, schema 1.0.0). TR-05b3 (ZS-FIN-CTO-002 T8 'alert overdue correction'): a settled cross-entity transfer was still not posted, paired and completed TREASURY_POSTING_OVERDUE_AFTER after treasury recorded its settlement. Emitted once per settlement of the transfer; actor system:treasury-svc:posting-resumer. A notice only: it changes nothing, and the transfer's close blocker (financial-close TR-05c4) is what holds the close. Envelope legalentityid is the paying (source) entity.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.became-posting-overdue (treasury-svc, schema 1.0.0). TR-05b3 (ZS-FIN-CTO-002 T8 'alert overdue correction'): a settled cross-entity transfer was still not posted, paired and completed TREASURY_POSTING_OVERDUE_AFTER after treasury recorded its settlement. Emitted once per settlement of the transfer; actor system:treasury-svc:posting-resumer. A notice only: it changes nothing, and the transfer's close blocker (financial-close TR-05c4) is what holds the close. Envelope legalentityid is the paying (source) entity.",
   "properties": {
     "attempts": {
       "description": "How many times the posting resumer has attempted it so far.",

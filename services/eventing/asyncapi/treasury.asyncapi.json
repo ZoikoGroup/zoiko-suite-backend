@@ -107,6 +107,9 @@
         "authorized": {
           "$ref": "#/components/messages/treasury-transfer.authorized"
         },
+        "became-posting-overdue": {
+          "$ref": "#/components/messages/treasury-transfer.became-posting-overdue"
+        },
         "cancelled": {
           "$ref": "#/components/messages/treasury-transfer.cancelled"
         },
@@ -446,6 +449,18 @@
         "summary": "Treasury Transfer: authorized.",
         "title": "treasury-transfer authorized",
         "x-zoiko-event-type": "com.zoikosuite.treasury.treasury-transfer.authorized",
+        "x-zoiko-origin": "extension"
+      },
+      "treasury-transfer.became-posting-overdue": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.treasury-transfer.became-posting-overdue",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Treasury Transfer: became-posting-overdue.",
+        "title": "treasury-transfer became-posting-overdue",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.treasury-transfer.became-posting-overdue",
         "x-zoiko-origin": "extension"
       },
       "treasury-transfer.cancelled": {
@@ -799,6 +814,9 @@
         },
         {
           "$ref": "#/channels/treasury-transfer/messages/authorized"
+        },
+        {
+          "$ref": "#/channels/treasury-transfer/messages/became-posting-overdue"
         },
         {
           "$ref": "#/channels/treasury-transfer/messages/cancelled"
