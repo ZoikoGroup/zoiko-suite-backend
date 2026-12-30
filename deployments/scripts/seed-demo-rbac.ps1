@@ -2886,6 +2886,63 @@ if ($outcome -eq "GRANTED") {
     Write-Host "     hr.director@ does not hold DELEGATION_ADMINISTER ($outcome)" -ForegroundColor Green
 }
 
+# Workflow requester (30 Dec 2026; the user's go-ahead). cfo@ is the demo requester
+# (e2e-my-work, the console walks) on the demo legal entity, but holds WORKFLOW_FULL on
+# the platform scope only, so withdrawing their own request on 2222 was refused
+# (workflow-svc: the initiator cancels under WORKFLOW_CANCEL). This narrow role gives
+# WORKFLOW_CANCEL alone; workflow-svc still refuses cancelling anyone else's workflow
+# without WORKFLOW_ADMINISTER, so cfo@ can withdraw only what cfo@ started.
+$WORKFLOW_REQUESTER_ROLE_ID = "5eed0000-0000-4000-8000-00000000a060"
+$CFO_ID = "55555555-5555-5555-5555-555555555555"
+$probe = Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $CFO_ID; legal_entity_id = $LEGAL_ENTITY; action_type = "WORKFLOW_CANCEL" }
+if ($probe.body.decision_outcome -eq "GRANTED") {
+    Write-Host "WORKFLOW_REQUESTER: cfo@ already holds WORKFLOW_CANCEL on the demo entity" -ForegroundColor Green
+} else {
+    Write-Host "role WORKFLOW_REQUESTER" -NoNewline
+    try {
+        $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+            role_id                 = $WORKFLOW_REQUESTER_ROLE_ID
+            tenant_id               = $TENANT_ID
+            role_code               = "WORKFLOW_REQUESTER"
+            role_name               = "Workflow requester (withdraws their own requests)"
+            role_scope_type         = "LEGAL_ENTITY"
+            created_by_principal_id = $SEED_ADMIN_ID
+        }
+        Write-Host "  -> $($role.status)"
+    } catch {
+        Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+    }
+    try {
+        $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$WORKFLOW_REQUESTER_ROLE_ID/permission-bundles" -Body @{
+            bundle_code       = "WORKFLOW_REQUESTER"
+            permitted_actions = @("WORKFLOW_CANCEL")
+        }
+        Write-Host "bundle WORKFLOW_REQUESTER  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+    } catch {
+        Write-Host "bundle WORKFLOW_REQUESTER  -> already exists" -ForegroundColor DarkGray
+    }
+    Add-Ref05Assignment -PrincipalId $CFO_ID -RoleId $WORKFLOW_REQUESTER_ROLE_ID -Scope $LEGAL_ENTITY -Label "legal entity (workflow requester)"
+    Approve-PendingAssignments -Principals @($CFO_ID)
+}
+Write-Host "Verifying workflow requester:" -ForegroundColor Cyan
+$outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $CFO_ID; legal_entity_id = $LEGAL_ENTITY; action_type = "WORKFLOW_CANCEL" }).body.decision_outcome
+if ($outcome -ne "GRANTED") {
+    $failed += "WORKFLOW_CANCEL ($CFO_ID on $LEGAL_ENTITY)"
+    Write-Host "     cfo@ WORKFLOW_CANCEL -> $outcome" -ForegroundColor Red
+} else {
+    Write-Host "     cfo@ WORKFLOW_CANCEL -> GRANTED" -ForegroundColor Green
+}
+# Narrow: no administrative cancel, no approving.
+foreach ($action in @("WORKFLOW_ADMINISTER", "WORKFLOW_APPROVE")) {
+    $outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $CFO_ID; legal_entity_id = $LEGAL_ENTITY; action_type = $action }).body.decision_outcome
+    if ($outcome -eq "GRANTED") {
+        $failed += "cfo@ unexpectedly holds $action on $LEGAL_ENTITY"
+        Write-Host "     cfo@ holds $action -- too broad" -ForegroundColor Red
+    } else {
+        Write-Host "     cfo@ does not hold $action ($outcome)" -ForegroundColor Green
+    }
+}
+
 # IC-15: identity-context-svc provisioning operator must hold ROLE_MANAGE on the
 # demo legal entity (migration 000061 provisions it in every tenant).
 Write-Host "Verifying identity-context-svc provisioning operator (IC-15):" -ForegroundColor Cyan
