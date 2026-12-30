@@ -656,6 +656,44 @@ paths:
         '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
+  /v1/config/changes/{change_id}:
+    get:
+      tags: [config]
+      operationId: getChange
+      summary: Read one change set with its ETag
+      description: |
+        Returns a change with `ETag: "<record_version>"`, which approve,
+        activate and rollback take back as `If-Match` (API-3). Authorized by
+        the change's own scope, as the writes on it are: a tenant writer
+        cannot read a global change, and another tenant's change answers 403.
+      parameters:
+        - name: change_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/SourceChannel'
+      responses:
+        '200':
+          description: The change.
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigChange' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`change_not_found` — no such change id.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /v1/config/changes/{change_id}/approve:
     post:
       tags: [config]
@@ -857,6 +895,45 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/GovernedConflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/emergency-changes/{emergency_change_id}:
+    get:
+      tags: [config]
+      operationId: getEmergencyChange
+      summary: Read one emergency change with its ETag
+      description: |
+        Returns an emergency change with `ETag: "<record_version>"`, which
+        activate takes back as `If-Match` (API-3). Authorized by the emergency
+        change's scope, as GET /v1/config/changes/{change_id} is. (Until
+        29 Dec 2026 this answered 503 for every row: its scan named 17 targets
+        for 16 columns.)
+      parameters:
+        - name: emergency_change_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/SourceChannel'
+      responses:
+        '200':
+          description: The emergency change.
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EmergencyChange' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`change_not_found` — no such emergency change id.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
   /v1/emergency-changes/{emergency_change_id}/activate:
@@ -2236,6 +2313,7 @@ components:
         `invalid_snapshot_id` — the snapshot id is not a UUID.
         `environment_boundary_violation` — the value crosses its environment's boundary rule.
         `emergency_change_no_expiry` — a break-glass change must carry `expires_at`.
+        `emergency_change_expiry_past` — `expires_at` is already in the past (29 Dec 2026; it used to be accepted).
         `context_incomplete` — the evaluation context lacked a required attribute.
       content:
         application/problem+json:
@@ -2298,6 +2376,7 @@ components:
         `drift_detected` — the expected-before hash does not match the pinned snapshot.
         `consumer_incompatible` — a consumer pinned to an older version blocks this.
         `flag_key_retired` — the flag was retired.
+        `key_already_registered` — the key is already declared (29 Dec 2026; it used to answer a retryable 503).
         `change_not_found` — no such change or emergency change id (404).
         `emergency_change_not_activatable` — the emergency change is not `OPEN` or its window has passed.
         `change_not_yet_effective` — the change's `planned_effective_at` has not arrived.

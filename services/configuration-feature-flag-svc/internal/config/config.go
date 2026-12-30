@@ -123,8 +123,8 @@ func Load() (*Config, error) {
 			Password: env("DB_PASSWORD", ""),
 			SSLMode:  env("DB_SSLMODE", "require"),
 		},
-		SweepInterval:     envDuration("SWEEP_INTERVAL", time.Minute),
-		SweepEnvironments: envList("SWEEP_ENVIRONMENTS", []string{"staging", "production"}),
+		SweepInterval:          envDuration("SWEEP_INTERVAL", time.Minute),
+		SweepEnvironments:      envList("SWEEP_ENVIRONMENTS", []string{"staging", "production"}),
 		SecretVaultURL:         env("SECRET_VAULT_URL", ""),
 		SecretVaultPrincipalID: env("SECRET_VAULT_PRINCIPAL_ID", "svc-configuration"),
 	}

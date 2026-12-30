@@ -4,6 +4,22 @@ Status: **ESR complete — `scripts/audit.sh` 146/146 (100%) against a running
 stack, 22 Sep 2026.** See `RELEASE_CERTIFICATE.md` for what was verified,
 against what, and what was deliberately not done.
 
+## Gap-closing pass — 30 Dec 2026
+
+- **Drift tab walked live** (never opened on 29 Dec): fresh STALE / UNAUTHORIZED /
+  UNKNOWN findings made through `POST /v1/runtime/attest` (e2e section f15), then
+  the console: KPI tile → Drift tab, tab count and pager equal the DB, search by
+  runtime and by environment, status filter (toolbar and URL), each class's drawer
+  with its guidance, the six other tabs render and open a drawer. 29/0.
+- **`scripts/audit.sh` re-run live (CFG-6): 195/195**, store suite 340 tests. It first
+  read 130/52 because the run itself was broken (MSYS path conversion), then
+  183/10 on real findings, fixed here: openapi lacked `GET /v1/config/changes/{change_id}`
+  and `GET /v1/emergency-changes/{emergency_change_id}` and the two codes added
+  on 29 Dec (`key_already_registered`, `emergency_change_expiry_past`); the audit
+  read refusals as `{"error": …}` while the service answers RFC 7807 with `code`
+  (ecode now reads either); route count 25 → 27; gofmt alignment in
+  `internal/config/config.go` and `internal/handler/handler_test.go`.
+
 ## Live test, fixes and console v2.0 — 29 Dec 2026 (built and verified live)
 
 Every feature was driven live on the 9-container stack (postgres redis kafka, mtls, identity,
