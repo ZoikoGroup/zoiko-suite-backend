@@ -89,6 +89,9 @@ type Handler struct {
 
 	// secretRefs checks that a secret reference names a vault-governed path (S3-B3). Nil checks shape only.
 	secretRefs vaultref.Verifier
+
+	// console serves the list reads behind the console (CFG-FE-1). Nil: 503.
+	console ConsoleReader
 }
 
 // New constructs a Handler.
@@ -147,6 +150,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Post("/v1/flags/{key}/kill-switch", h.ActivateKillSwitch)
 	r.Post("/v1/flags/{key}/retire", h.RetireFlag)
 	r.Post("/v1/flags/{key}/removal", h.MarkFlagRemoved)
+
+	// Console list reads (CFG-FE-1): see handler_console.go.
+	registerConsoleRoutes(r, h)
 }
 
 func correlationIDMiddleware(next http.Handler) http.Handler {
@@ -162,11 +168,15 @@ func correlationIDMiddleware(next http.Handler) http.Handler {
 
 // upsertConfigEntryRequest is the wire shape for POST /v1/config.
 type upsertConfigEntryRequest struct {
-	Key                  string          `json:"key"`
-	Value                json.RawMessage `json:"value"`
-	Environment          string          `json:"environment"`
-	TenantID             *string         `json:"tenant_id,omitempty"`
-	CreatedByPrincipalID string          `json:"created_by_principal_id"`
+	Key         string          `json:"key"`
+	Value       json.RawMessage `json:"value"`
+	Environment string          `json:"environment"`
+	TenantID    *string         `json:"tenant_id,omitempty"`
+	// CreatedByPrincipalID is accepted for older callers and ignored: the
+	// author recorded on the version is the verified caller, never a body
+	// field (a body value let any writer record a change in someone else's
+	// name).
+	CreatedByPrincipalID string `json:"created_by_principal_id,omitempty"`
 }
 
 func (req upsertConfigEntryRequest) missingField() string {
@@ -177,8 +187,6 @@ func (req upsertConfigEntryRequest) missingField() string {
 		return "value"
 	case req.Environment == "":
 		return "environment"
-	case req.CreatedByPrincipalID == "":
-		return "created_by_principal_id"
 	default:
 		return ""
 	}
@@ -258,7 +266,7 @@ func (h *Handler) UpsertConfigEntry(w http.ResponseWriter, r *http.Request) {
 		Value:                req.Value,
 		Environment:          req.Environment,
 		TenantID:             req.TenantID,
-		CreatedByPrincipalID: req.CreatedByPrincipalID,
+		CreatedByPrincipalID: principalID,
 		CallerTenantID:       tenantScope,
 		CorrelationID:        correlationID,
 	}
@@ -436,12 +444,13 @@ func (h *Handler) ListConfigEntries(w http.ResponseWriter, r *http.Request) {
 // Enabled is *bool so an explicit `false` is distinguishable from an
 // omitted field.
 type upsertFeatureFlagRequest struct {
-	Key                  string  `json:"key"`
-	Enabled              *bool   `json:"enabled"`
-	Environment          string  `json:"environment"`
-	TenantID             *string `json:"tenant_id,omitempty"`
-	RolloutPercentage    *int    `json:"rollout_percentage,omitempty"`
-	CreatedByPrincipalID string  `json:"created_by_principal_id"`
+	Key               string  `json:"key"`
+	Enabled           *bool   `json:"enabled"`
+	Environment       string  `json:"environment"`
+	TenantID          *string `json:"tenant_id,omitempty"`
+	RolloutPercentage *int    `json:"rollout_percentage,omitempty"`
+	// CreatedByPrincipalID is accepted and ignored, as on upsertConfigEntryRequest.
+	CreatedByPrincipalID string `json:"created_by_principal_id,omitempty"`
 }
 
 func (req upsertFeatureFlagRequest) missingField() string {
@@ -452,8 +461,6 @@ func (req upsertFeatureFlagRequest) missingField() string {
 		return "enabled"
 	case req.Environment == "":
 		return "environment"
-	case req.CreatedByPrincipalID == "":
-		return "created_by_principal_id"
 	default:
 		return ""
 	}
@@ -532,7 +539,7 @@ func (h *Handler) UpsertFeatureFlag(w http.ResponseWriter, r *http.Request) {
 		Environment:          req.Environment,
 		TenantID:             req.TenantID,
 		RolloutPercentage:    rollout,
-		CreatedByPrincipalID: req.CreatedByPrincipalID,
+		CreatedByPrincipalID: principalID,
 		CallerTenantID:       tenantScope,
 		CorrelationID:        correlationID,
 	}
@@ -913,6 +920,7 @@ var governedCodeStatus = map[string]int{
 	"secret_reference_environment_mismatch": http.StatusBadRequest,
 	"environment_boundary_violation":        http.StatusBadRequest,
 	"emergency_change_no_expiry":            http.StatusBadRequest,
+	"emergency_change_expiry_past":          http.StatusBadRequest,
 	"context_incomplete":                    http.StatusBadRequest,
 
 	"scope_not_allowed":        http.StatusForbidden,
@@ -930,6 +938,7 @@ var governedCodeStatus = map[string]int{
 	"drift_detected":             http.StatusConflict,
 	"consumer_incompatible":      http.StatusConflict,
 	"flag_key_retired":           http.StatusConflict,
+	"key_already_registered":     http.StatusConflict,
 
 	"emergency_change_not_activatable": http.StatusConflict,
 	"change_not_yet_effective":         http.StatusConflict,
@@ -1053,6 +1062,19 @@ func (h *Handler) governedRefusal(w http.ResponseWriter, r *http.Request, action
 	}
 	status := http.StatusServiceUnavailable
 	code := "store_unavailable"
+	// A unique-constraint loss is a conflict the caller can see and act on
+	// (the key, retirement or scope already exists), never an outage: a 503
+	// told the caller to retry a write that can never succeed.
+	if errors.Is(err, domain.ErrScopeRaceConflict) {
+		status = http.StatusConflict
+		code = "scope_race_conflict"
+	}
+	// A flag with no row at the evaluated scope is a 404 like the plain
+	// GET's, not an outage (evaluate answered 503 for an unknown key).
+	if errors.Is(err, domain.ErrFeatureFlagNotFound) {
+		status = http.StatusNotFound
+		code = "feature_flag_not_found"
+	}
 	if c := domain.ErrorCode(err); c != "" {
 		if s, ok := governedCodeStatus[c]; ok {
 			status = s
@@ -1218,7 +1240,7 @@ func (h *Handler) FindConfigDefinition(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, def)
+	writeJSONWithETag(w, http.StatusOK, def, def.RecordVersion)
 }
 
 // ── GET /v1/config/changes/{change_id} ──────────────────────────────────────

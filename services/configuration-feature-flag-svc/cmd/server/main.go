@@ -178,9 +178,12 @@ func main() {
 	// The vendored envelope middleware answers refusals as legacy JSON; render
 	// them as RFC 9457 problem+json like every other error (ZS-API-001 §12).
 	r.Use(apicontract.EnvelopeRefusals)
-	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
+	// resolve and evaluate are reads that carry a body: no Idempotency-Key.
+	envelopePolicy := svcenvelope.ServicePolicy()
+	envelopePolicy.MaterialWrite = handler.IsMaterialWrite
+	r.Use(svcenvelope.Middleware(envelopePolicy, svcenvelope.DefaultReporter()))
 
-	h := handler.New(pgStore, authzClient, cfg.AuthZPlatformScopeID, domainMetrics, log)
+	h := handler.New(pgStore, authzClient, cfg.AuthZPlatformScopeID, domainMetrics, log).WithConsoleReads(pgStore)
 	if cfg.SecretVaultURL != "" {
 		h.WithSecretReferences(vaultref.NewClient(cfg.SecretVaultURL, cfg.SecretVaultPrincipalID, 2*time.Second, log))
 	} else {
