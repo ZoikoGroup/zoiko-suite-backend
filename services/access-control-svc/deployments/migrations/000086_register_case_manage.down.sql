@@ -1,4 +1,4 @@
--- Migration 000079 down. Refused while any bundle or role template names
+-- Migration 000086 down. Refused while any bundle or role template names
 -- CASE_OPEN or CASE_MANAGE: either would be left holding an unregistered action.
 DO $$
 DECLARE
@@ -8,13 +8,13 @@ BEGIN
       FROM permission_bundle_defs b, unnest(b.permitted_actions) a
      WHERE a IN ('CASE_OPEN', 'CASE_MANAGE');
     IF v_used IS NOT NULL THEN
-        RAISE EXCEPTION '000079 down refused: still granted by a bundle: %', v_used;
+        RAISE EXCEPTION '000086 down refused: still granted by a bundle: %', v_used;
     END IF;
     SELECT string_agg(DISTINCT a, ', ') INTO v_used
       FROM role_template_versions v, unnest(v.permitted_actions) a
      WHERE a IN ('CASE_OPEN', 'CASE_MANAGE');
     IF v_used IS NOT NULL THEN
-        RAISE EXCEPTION '000079 down refused: still granted by a role template: %', v_used;
+        RAISE EXCEPTION '000086 down refused: still granted by a role template: %', v_used;
     END IF;
     DELETE FROM permission_definitions WHERE action_name IN ('CASE_OPEN', 'CASE_MANAGE');
 END

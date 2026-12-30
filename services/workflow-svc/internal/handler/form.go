@@ -682,7 +682,7 @@ const actionCaseOpen = "CASE_OPEN"
 
 // actionCaseManage authorizes a case status change (triage, progress, wait,
 // resolve, close, reopen) on the case's own legal entity (access-control
-// 000079). Until 28 Dec 2026 a status change needed only WORKFLOW_READ at the
+// 000086). Until 28 Dec 2026 a status change needed only WORKFLOW_READ at the
 // platform scope, so a read grant could close any case in the tenant.
 const actionCaseManage = "CASE_MANAGE"
 

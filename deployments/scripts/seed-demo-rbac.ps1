@@ -578,7 +578,7 @@ $BUNDLES = @(
         # constants in workflow-svc/internal/handler; with no grant each of
         # those routes answered 403 to everyone. Sign-offs and plan approval
         # keep their own SoD in the service (preparer != reviewer).
-        # CASE_MANAGE (28 Dec 2026, access-control 000079) authorizes case
+        # CASE_MANAGE (28 Dec 2026, access-control 000086) authorizes case
         # status changes, which used to need only WORKFLOW_READ. It sits in
         # this bundle beside CASE_OPEN, so exactly the people who can open a
         # case can move it, and no new role assignment is needed (admin@'s

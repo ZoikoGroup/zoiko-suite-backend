@@ -404,7 +404,7 @@ The user decided the five open items above; four are built, the fifth is a relea
 - **Cases need CASE_MANAGE.** `POST /v1/cases/{id}/status` reads the case in the caller's tenant (unknown: 404
   before any authorization question) and asks authorization-svc for `CASE_MANAGE` on the case's own legal entity
   (resource owner = the case's opener), failing closed. Until now it asked `WORKFLOW_READ` at the platform scope,
-  so a read grant could close any case in the tenant. access-control 000079 registers `CASE_MANAGE` and the
+  so a read grant could close any case in the tenant. access-control 000086 (first numbered 000079) registers `CASE_MANAGE` and the
   enforced-but-unregistered `CASE_OPEN`; `seed-demo-rbac.ps1` adds `CASE_MANAGE` to the `WORKFLOW_FULL` bundle
   beside `CASE_OPEN`, so exactly the people who can open cases can move them and no role assignment is added.
 - **Work item escalate moves the item.** Body: `reason` (required) plus `queue` and/or
@@ -426,6 +426,6 @@ The user decided the five open items above; four are built, the fifth is a relea
 Evidence: `go vet` clean; `go test ./...` all packages ok (handler `testing_phase_fixes_test.go`: CASE_MANAGE
 check/403/503/404, escalate body rules, case list shape and cursor); store suite on scratch DB 102 pass / 0 fail
 (new `TestPgStore_AuditPlan_OnlyForAnAcceptedEngagement`; the plan test helper now accepts the engagement first);
-000079 up/down/up on `access_control`; image from host binaries (rollback `deployments-workflow-svc:pre-28dec-tp`);
+000079 (now 000086) up/down/up on `access_control`; image from host binaries (rollback `deployments-workflow-svc:pre-28dec-tp`);
 live probe 236 pass / 0 fail (21 new checks), `e2e-my-work.py` 29/0, operator probe 24/0; console: Workflows tabs
 clean, HR Cases tab lists the new shape and moves a case OPEN → Triaged.

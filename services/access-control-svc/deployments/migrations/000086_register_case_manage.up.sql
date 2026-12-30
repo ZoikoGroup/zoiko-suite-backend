@@ -1,4 +1,4 @@
--- Migration 000079: register CASE_MANAGE, and CASE_OPEN beside it (28 Dec 2026).
+-- Migration 000086 (numbered 000079 until the 30 Dec 2026 merge of main, which took 000079): register CASE_MANAGE, and CASE_OPEN beside it (28 Dec 2026).
 --
 -- workflow-svc's case engine (POST /v1/cases/{case_id}/status) moved a case
 -- through triage, progress, waiting, resolution, closure and reopening on
