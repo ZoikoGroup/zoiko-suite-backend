@@ -2817,6 +2817,75 @@ foreach ($p in @($PRINCIPAL_ID, $APPROVER_ID)) {
     }
 }
 
+# Delegation administrators (DA-3, 30 Dec 2026; the user's go-ahead to close DA-3).
+# DELEGATION_ADMINISTER lets a person PROPOSE a delegation naming someone else as the
+# delegator. The grant stays PROPOSED until the delegator, or a second administrator who
+# is neither its maker nor its delegate, activates it (delegated-authority-svc
+# ADMINISTRATOR_APPROVAL; the database enforces the same rule). Two holders, so the
+# maker-checker path can be walked live: admin@ proposes and legal.counsel@ approves, or
+# the other way round. Demo legal entity only. It stays OUT of DELEGATION_FULL (see the
+# comment there): moving authority between other people is a separate, deliberate role.
+$DELEGATION_ADMIN_ROLE_ID = "5eed0000-0000-4000-8000-00000000a050"
+$DELEGATION_ADMIN_PRINCIPALS = @($PRINCIPAL_ID, $APPROVER_ID)
+$daMissing = @()
+foreach ($p in $DELEGATION_ADMIN_PRINCIPALS) {
+    $probe = Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $p; legal_entity_id = $LEGAL_ENTITY; action_type = "DELEGATION_ADMINISTER" }
+    if ($probe.body.decision_outcome -ne "GRANTED") { $daMissing += $p }
+}
+if ($daMissing.Count -eq 0) {
+    Write-Host "DELEGATION_ADMINISTRATOR: already granted to admin@ and legal.counsel@" -ForegroundColor Green
+} else {
+    Write-Host "DELEGATION_ADMINISTRATOR: $($daMissing.Count) grants missing" -ForegroundColor Yellow
+    Write-Host "role DELEGATION_ADMINISTRATOR" -NoNewline
+    try {
+        $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+            role_id                 = $DELEGATION_ADMIN_ROLE_ID
+            tenant_id               = $TENANT_ID
+            role_code               = "DELEGATION_ADMINISTRATOR"
+            role_name               = "Delegation administrator (proposes delegations between other people)"
+            role_scope_type         = "LEGAL_ENTITY"
+            created_by_principal_id = $SEED_ADMIN_ID
+        }
+        Write-Host "  -> $($role.status)"
+    } catch {
+        Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+    }
+    try {
+        $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$DELEGATION_ADMIN_ROLE_ID/permission-bundles" -Body @{
+            bundle_code       = "DELEGATION_ADMINISTRATOR"
+            permitted_actions = @("DELEGATION_ADMINISTER")
+        }
+        Write-Host "bundle DELEGATION_ADMINISTRATOR  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+    } catch {
+        Write-Host "bundle DELEGATION_ADMINISTRATOR  -> already exists" -ForegroundColor DarkGray
+    }
+    foreach ($p in $daMissing) {
+        Add-Ref05Assignment -PrincipalId $p -RoleId $DELEGATION_ADMIN_ROLE_ID -Scope $LEGAL_ENTITY -Label "legal entity (delegation administrator)"
+    }
+    # DELEGATION_ADMINISTER is an iam.* action (iam.delegation.grant), so each assignment waits for a checker.
+    Approve-PendingAssignments -Principals $daMissing
+}
+Write-Host "Verifying delegation administrators (DA-3):" -ForegroundColor Cyan
+foreach ($p in $DELEGATION_ADMIN_PRINCIPALS) {
+    $outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $p; legal_entity_id = $LEGAL_ENTITY; action_type = "DELEGATION_ADMINISTER" }).body.decision_outcome
+    if ($outcome -ne "GRANTED") {
+        $failed += "DELEGATION_ADMINISTER ($p on $LEGAL_ENTITY)"
+        Write-Host ("     {0,-38} DELEGATION_ADMINISTER -> {1}" -f $p, $outcome) -ForegroundColor Red
+    } else {
+        Write-Host ("     {0,-38} DELEGATION_ADMINISTER -> GRANTED" -f $p) -ForegroundColor Green
+    }
+}
+# Nobody else: hr.director@ is the delegate in the e2e and must not administer delegations.
+$outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{
+    principal_id = "77777777-7777-7777-7777-777777777777"; legal_entity_id = $LEGAL_ENTITY; action_type = "DELEGATION_ADMINISTER"
+}).body.decision_outcome
+if ($outcome -eq "GRANTED") {
+    $failed += "hr.director@ unexpectedly holds DELEGATION_ADMINISTER"
+    Write-Host "     hr.director@ holds DELEGATION_ADMINISTER -- too broad" -ForegroundColor Red
+} else {
+    Write-Host "     hr.director@ does not hold DELEGATION_ADMINISTER ($outcome)" -ForegroundColor Green
+}
+
 # IC-15: identity-context-svc provisioning operator must hold ROLE_MANAGE on the
 # demo legal entity (migration 000061 provisions it in every tenant).
 Write-Host "Verifying identity-context-svc provisioning operator (IC-15):" -ForegroundColor Cyan

@@ -49,6 +49,14 @@ type Store interface {
 	// entity. Each step shows who delegated to whom, the action type, and the
 	// time window. Used for audit and debugging.
 	ExplainDelegationChain(ctx context.Context, tenantID, legalEntityID, startPrincipalID, targetPrincipalID, actionType string) ([]domain.DelegationChainStep, error)
+
+	// ListHistory reads delegation_history: one grant's transitions, or a
+	// register's event log (evidence.go).
+	ListHistory(ctx context.Context, f domain.HistoryFilter) ([]domain.HistoryEntry, error)
+	// ListRefusals reads refused_escalations — denials as evidence.
+	ListRefusals(ctx context.Context, f domain.RefusedEscalationFilter) ([]domain.RefusedEscalation, error)
+	// Summary counts the register in scope.
+	Summary(ctx context.Context, f domain.SummaryFilter) (*domain.DelegationSummary, error)
 }
 
 // AuthZClient is used twice, for two different purposes: (1) the normal
@@ -107,6 +115,11 @@ type Handler struct {
 	sod     SoDClient
 	log     *zap.Logger
 	metrics *telemetry.Domain
+
+	// Approval-bound delegation (approval.go): the action types named in
+	// APPROVAL_BOUND_ACTIONS and the workflow-svc client.
+	boundActions map[string]bool
+	workflow     WorkflowClient
 }
 
 // New builds the handler.
@@ -188,7 +201,13 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 			r.Post("/{delegation_id}/activate", h.ActivateDelegation)
 			r.Post("/{delegation_id}/suspend", h.SuspendDelegation)
 			r.Post("/{delegation_id}/resume", h.ResumeDelegation)
+			r.Post("/{delegation_id}/request-approval", h.RequestApproval)
+			r.Get("/approval-policy", h.GetApprovalPolicy)
+			r.Get("/{delegation_id}/history", h.GetDelegationHistory)
 			r.Get("/explain", h.ExplainDelegationChain)
+			r.Get("/history", h.ListHistory)
+			r.Get("/refusals", h.ListRefusals)
+			r.Get("/summary", h.GetSummary)
 		})
 	}
 }

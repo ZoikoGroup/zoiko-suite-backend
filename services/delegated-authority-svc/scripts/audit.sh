@@ -46,7 +46,9 @@ hasf() { if echo "$2" | grep -qF "$3"; then ok "$1"; else bad "$1 (missing $3)";
 
 code() { curl -s -m 25 -o /dev/null -w '%{http_code}' "$@"; }
 body() { curl -s -m 25 "$@"; }
-ecode() { python -c "import sys,json;print(json.load(sys.stdin).get('error_code',''))" 2>/dev/null | tr -d '\015'; }
+# API-2 problem details carry the machine code in `code`; `error_code` was the
+# legacy handler dialect (read too, for an older image).
+ecode() { python -c "import sys,json;d=json.load(sys.stdin);print(d.get('code') or d.get('error_code',''))" 2>/dev/null | tr -d '\015'; }
 psqlq() { docker exec -i "$PGCONTAINER" psql -U postgres -d delegated_authority -tAc "$1" 2>/dev/null | tr -d '\015'; }
 uuid() { python -c "import uuid;print(uuid.uuid4())" | tr -d '\015'; }
 
@@ -115,6 +117,31 @@ hasf "readiness reports authorization-svc" "$READY" "authorization-svc"
 hasf "readiness reports database" "$READY" "database"
 
 echo
+echo "-- 3b. Identity gate -----------------------------------------------"
+# Compose runs IDENTITY_VERIFY=require since 30 Dec 2026 (D1-8.F08): a request
+# without a signed envelope is 401 before any handler runs. Sections 4, 7 and
+# 8 probe the handlers' header contract with bare headers, so they run only
+# against a warn-mode instance (DELEGATED_AUTHORITY_IDENTITY_VERIFY=warn); in
+# require mode the gate itself is checked instead, and the signed e2e
+# (deployments/scripts/e2e-delegated-authority-deps.py) covers those rules.
+GATE_PROBE=$(code "$B/v1/delegations/" -H "X-Tenant-Id:$TEN" -H "X-Principal-Id:$ME" -H "X-Request-Id:audit-gate" \
+  -H "X-Source-Channel:system" -H "X-Correlation-ID:audit-gate")
+if [ "$GATE_PROBE" = "401" ]; then GATE=require; else GATE=warn; fi
+echo "        identity gate: $GATE"
+if [ "$GATE" = "require" ]; then
+  chk "bare-header read refused (require)" "$GATE_PROBE" "401"
+  K=$(uuid)
+  chk "bare-header write refused (require)" \
+    "$(code -X POST "$B/v1/delegations/" $(wh "$TEN" "$ME" "$K") -d '{}')" "401"
+  chk "bare-header approval policy refused (require)" \
+    "$(code "$B/v1/delegations/approval-policy" -H "X-Tenant-Id:$TEN" -H "X-Principal-Id:$ME" -H "X-Request-Id:audit-gate" -H "X-Source-Channel:system" -H "X-Correlation-ID:audit-gate")" "401"
+  chk "forged bearer refused (require)" \
+    "$(code "$B/v1/delegations/" -H "Authorization: Bearer eyJhbGciOiJFZERTQSJ9.e30.AAAA" -H "X-Tenant-Id:$TEN" -H "X-Principal-Id:$ME" -H "X-Request-Id:audit-gate" -H "X-Source-Channel:system" -H "X-Correlation-ID:audit-gate")" "401"
+  hasf "compose defaults the gate to require" "$(grep -F 'DELEGATED_AUTHORITY_IDENTITY_VERIFY' "$SVC/../../deployments/docker-compose.yml")" ':-require}'
+fi
+
+if [ "$GATE" = "warn" ]; then
+echo
 echo "-- 4. Envelope contract (ZS-ARCH-SVC-001 §4) -----------------------"
 chk "read with no tenant    401" "$(code "$B/v1/delegations/" -H "X-Principal-Id:$ME")" "401"
 chk "read with no principal 401" "$(code "$B/v1/delegations/" -H "X-Tenant-Id:$TEN")" "401"
@@ -125,6 +152,9 @@ chk "missing identity code"  "$(body "$B/v1/delegations/" -H "X-Tenant-Id:$TEN" 
 chk "write with no envelope 400" \
   "$(code -X POST "$B/v1/delegations/" -H "X-Tenant-Id:$TEN" -H "X-Principal-Id:$ME" \
       -H 'Content-Type:application/json' -d '{}')" "400"
+else
+  echo "        SKIP section 4: bare-header probes need a warn-mode instance (gate is require)"
+fi
 
 echo
 echo "-- 5. Route surface matches openapi.yaml ---------------------------"
@@ -132,14 +162,20 @@ echo "-- 5. Route surface matches openapi.yaml ---------------------------"
 # client generator down a dead end; a route the spec omits is a surface nobody
 # reviewed.
 SPEC_PATHS=$(Q openapi-paths openapi.yaml)
-for p in "/v1/delegations/" "/v1/delegations/{delegation_id}" "/v1/delegations/{delegation_id}/revoke" /healthz /readyz /metrics; do
+for p in "/v1/delegations/" "/v1/delegations/{delegation_id}" "/v1/delegations/{delegation_id}/revoke" \
+         "/v1/delegations/{delegation_id}/history" "/v1/delegations/history" "/v1/delegations/refusals" "/v1/delegations/summary" \
+         "/v1/delegations/{delegation_id}/request-approval" "/v1/delegations/approval-policy" \
+         /healthz /readyz /metrics; do
   hasf "openapi documents $p" "$SPEC_PATHS" "$p"
 done
 # Anchored. Unanchored, r\.(Get|Post)\( also matches inside
 # r.Header.Get("X-Principal-Id") — "Heade" + "r.Get(" — and reported a fifth
 # route that does not exist.
 CODE_ROUTES=$(grep -cE '^[[:space:]]*r\.(Get|Post)\("' internal/handler/handler.go)
-chk "handler registers 4 routes" "$CODE_ROUTES" "4"
+# 15 per mount (create, list, get, five transitions, request-approval, history
+# of one grant, explain, event log, refusals, summary, approval policy); both
+# mounts share the block.
+chk "handler registers 15 routes" "$CODE_ROUTES" "15"
 # Every error_code the handler can emit must be in the spec's enum, or a client
 # branching on the code meets one the contract never mentioned.
 SPEC_CODES=$(Q openapi-error-codes openapi.yaml)
@@ -163,6 +199,7 @@ EXPIRED_BLOCK=$(sed -n '/case EventExpired:/,/^	default:/p' internal/events/publ
 hasf "authority.expired sets no actor" "$EXPIRED_BLOCK" 'actorID = ""'
 hasf "authority.expired carries effective_to" "$EXPIRED_BLOCK" 'effective_to'
 
+if [ "$GATE" = "warn" ]; then
 echo
 echo "-- 7. Delegation invariant (Doc 03 §9.3) ---------------------------"
 # "Delegated authority must never exceed the delegator's own authority."
@@ -171,7 +208,7 @@ echo "-- 7. Delegation invariant (Doc 03 §9.3) ---------------------------"
 NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 LATER=$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)
 K=$(uuid)
-GRANT="{\"legal_entity_id\":\"$ENTITY\",\"delegator_principal_id\":\"$ME\",\"delegate_principal_id\":\"$THEM\",\"action_type\":\"AUDIT_PROBE_ACTION\",\"effective_from\":\"$NOW\",\"effective_to\":\"$LATER\",\"correlation_id\":\"$K\"}"
+GRANT="{\"legal_entity_id\":\"$ENTITY\",\"delegator_principal_id\":\"$ME\",\"delegate_principal_id\":\"$THEM\",\"action_type\":\"AUDIT_PROBE_ACTION\",\"effective_from\":\"$NOW\",\"effective_to\":\"$LATER\",\"correlation_id\":\"$K\",\"reason\":\"audit probe\"}"
 RC=$(body -X POST "$B/v1/delegations/" $(wh "$TEN" "$ME" "$K") -d "$GRANT" | ecode)
 if [ "$RC" = "delegator_lacks_authority" ] || [ "$RC" = "forbidden" ]; then
   ok "ungranted delegation refused ($RC)"
@@ -181,12 +218,12 @@ fi
 # A delegation to yourself is a no-op that reads as a chain. Refused before any
 # authz call, so it holds whatever the delegator's grants are.
 K=$(uuid)
-SELF="{\"legal_entity_id\":\"$ENTITY\",\"delegator_principal_id\":\"$ME\",\"delegate_principal_id\":\"$ME\",\"action_type\":\"AUDIT_PROBE_ACTION\",\"effective_from\":\"$NOW\",\"effective_to\":\"$LATER\",\"correlation_id\":\"$K\"}"
+SELF="{\"legal_entity_id\":\"$ENTITY\",\"delegator_principal_id\":\"$ME\",\"delegate_principal_id\":\"$ME\",\"action_type\":\"AUDIT_PROBE_ACTION\",\"effective_from\":\"$NOW\",\"effective_to\":\"$LATER\",\"correlation_id\":\"$K\",\"reason\":\"audit probe\"}"
 chk "delegate==delegator refused" \
   "$(body -X POST "$B/v1/delegations/" $(wh "$TEN" "$ME" "$K") -d "$SELF" | ecode)" "delegate_is_delegator"
 # A window with no positive duration is not time-bound at all.
 K=$(uuid)
-BADW="{\"legal_entity_id\":\"$ENTITY\",\"delegator_principal_id\":\"$ME\",\"delegate_principal_id\":\"$THEM\",\"action_type\":\"AUDIT_PROBE_ACTION\",\"effective_from\":\"$NOW\",\"effective_to\":\"$NOW\",\"correlation_id\":\"$K\"}"
+BADW="{\"legal_entity_id\":\"$ENTITY\",\"delegator_principal_id\":\"$ME\",\"delegate_principal_id\":\"$THEM\",\"action_type\":\"AUDIT_PROBE_ACTION\",\"effective_from\":\"$NOW\",\"effective_to\":\"$NOW\",\"correlation_id\":\"$K\",\"reason\":\"audit probe\"}"
 chk "zero-length window refused" \
   "$(body -X POST "$B/v1/delegations/" $(wh "$TEN" "$ME" "$K") -d "$BADW" | ecode)" "invalid_time_window"
 
@@ -211,6 +248,9 @@ chk "malformed delegation id 404" \
   "$(code "$B/v1/delegations/not-a-uuid" -H "X-Tenant-Id:$TEN" -H "X-Principal-Id:$ME")" "404"
 chk "malformed id is not_found" \
   "$(body "$B/v1/delegations/not-a-uuid" -H "X-Tenant-Id:$TEN" -H "X-Principal-Id:$ME" | ecode)" "not_found"
+else
+  echo "        SKIP sections 7-8: bare-header probes need a warn-mode instance (gate is require); the signed e2e covers them"
+fi
 
 echo
 echo "-- 9. Expiry: structure ---------------------------------------------"
@@ -245,9 +285,11 @@ if [ "$(psqlq "SELECT 1")" = "1" ]; then
   DID=$(uuid); CORR=$(uuid)
   psqlq "INSERT INTO delegation_grants (delegation_id,tenant_id,legal_entity_id,
       delegator_principal_id,delegate_principal_id,action_type,effective_from,effective_to,
-      status,created_by_principal_id,correlation_id,created_at,updated_at)
+      status,created_by_principal_id,correlation_id,created_at,updated_at,
+      reason,approved_by_principal_id,approved_at,approval_method)
     VALUES ('$DID','$OTHER_TEN','$ENTITY','$ME','$THEM','AUDIT_EXPIRY_PROBE',
-      now() - interval '2 hours', now() - interval '1 hour','ACTIVE','$ME','$CORR',now(),now());" >/dev/null
+      now() - interval '2 hours', now() - interval '1 hour','ACTIVE','$ME','$CORR',now(),now(),
+      'audit expiry probe','$ME',now() - interval '2 hours','DELEGATOR_SELF');" >/dev/null
   if [ "$(psqlq "SELECT count(*) FROM delegation_grants WHERE delegation_id='$DID';")" = "1" ]; then
     ok "probe grant seeded in a tenant nobody reads"
     EXPIRED=no

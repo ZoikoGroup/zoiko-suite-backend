@@ -156,7 +156,10 @@ func (h *Handler) CreateDelegation(w http.ResponseWriter, r *http.Request) {
 		AuthorityLimitCurrency: req.AuthorityLimitCurrency, AuthorityLimitQuantity: req.AuthorityLimitQuantity,
 		Reason: strings.TrimSpace(req.Reason),
 	}
-	if !onBehalf && !req.Propose {
+	// Approval-bound action types (approval.go) are never ACTIVE at creation,
+	// whoever creates them: a workflow-svc approval activates them.
+	d.WorkflowBound = h.isBound(req.ActionType)
+	if !onBehalf && !req.Propose && !d.WorkflowBound {
 		method := domain.ApprovalDelegatorSelf
 		d.Status, d.ApprovedByPrincipalID, d.ApprovedAt, d.ApprovalMethod = domain.DelegationStatusActive, &principalID, &now, &method
 	}
@@ -385,6 +388,11 @@ func (h *Handler) ActivateDelegation(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if d.WorkflowBound {
+		// Approved in workflow-svc, not by the delegator or an administrator.
+		h.activateBound(w, r, d, caller, version, reason)
+		return
+	}
 	method := domain.ApprovalDelegator
 	if caller != d.DelegatorPrincipalID {
 		if caller == d.CreatedByPrincipalID || caller == d.DelegatePrincipalID {
@@ -540,6 +548,14 @@ func (h *Handler) ExtendDelegation(w http.ResponseWriter, r *http.Request) {
 	}
 	if d.Status != domain.DelegationStatusActive {
 		writeError(w, r, http.StatusConflict, "cannot_extend", string(domain.ErrCannotExtend))
+		return
+	}
+	if d.WorkflowBound {
+		// The approval covered the window it was asked for. A longer window is
+		// a new delegation, which goes through approval again.
+		h.recordRefusedEscalation(r.Context(), "workflow_approval_required", requestOf(d, req.NewEffectiveTo), caller, r)
+		writeError(w, r, http.StatusConflict, "workflow_approval_required",
+			"an approval-bound delegation is not extended: create a new delegation for the longer window, which goes through approval")
 		return
 	}
 	if !req.NewEffectiveTo.After(d.EffectiveTo) {

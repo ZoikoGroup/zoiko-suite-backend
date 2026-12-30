@@ -23,6 +23,10 @@ const (
 	Resume   TransitionKind = "RESUME"
 	Revoke   TransitionKind = "REVOKE"
 	Extend   TransitionKind = "EXTEND"
+	// RequestApproval records the workflow-svc approval opened for an
+	// approval-bound PROPOSED grant (000014). The grant stays PROPOSED and
+	// nothing is published: no authority changed hands.
+	RequestApproval TransitionKind = "REQUEST_APPROVAL"
 )
 
 // Transition applies one protected change to a delegation, in one
@@ -66,9 +70,22 @@ func (s *PgStore) Transition(ctx context.Context, delegationID string, kind Tran
 			if cur.Status != domain.DelegationStatusProposed {
 				return domain.ErrInvalidTransition
 			}
+			approver := in.ActorPrincipalID
+			if in.ApprovedByPrincipalID != "" {
+				// A workflow approval records the workflow's decider, not the
+				// caller who asked for the activation.
+				approver = in.ApprovedByPrincipalID
+			}
 			set = "status = 'ACTIVE', approved_by_principal_id = $1, approved_at = $2, approval_method = $3"
-			args = []any{in.ActorPrincipalID, now, in.ApprovalMethod}
+			args = []any{approver, now, in.ApprovalMethod}
 			transition, event = domain.TransitionActivated, events.EventDelegated
+		case RequestApproval:
+			if cur.Status != domain.DelegationStatusProposed || !cur.WorkflowBound {
+				return domain.ErrInvalidTransition
+			}
+			set = "approval_workflow_id = $1, approval_workflow_approver_id = $2"
+			args = []any{in.WorkflowID, in.WorkflowApproverID}
+			transition = domain.TransitionApprovalRequested
 		case Suspend:
 			if cur.Status != domain.DelegationStatusActive {
 				return domain.ErrInvalidTransition
@@ -109,7 +126,7 @@ func (s *PgStore) Transition(ctx context.Context, delegationID string, kind Tran
 		if cur.Version != in.ExpectedVersion {
 			return domain.ErrVersionMismatch
 		}
-		if (kind == Activate || kind == Resume || kind == Extend) && !cur.EffectiveTo.After(now) {
+		if (kind == Activate || kind == Resume || kind == Extend || kind == RequestApproval) && !cur.EffectiveTo.After(now) {
 			return domain.ErrLapsed
 		}
 
@@ -130,6 +147,9 @@ func (s *PgStore) Transition(ctx context.Context, delegationID string, kind Tran
 		}
 		if err := recordHistory(ctx, tx, &out, transition, in.ActorPrincipalID, in.Reason); err != nil {
 			return err
+		}
+		if event == "" {
+			return nil
 		}
 		return enqueueBy(ctx, tx, event, out, in.ActorPrincipalID, in.Reason)
 	})

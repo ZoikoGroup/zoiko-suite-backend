@@ -1,5 +1,119 @@
 # delegated-authority-svc — implementation progress
 
+## 30 Dec 2026 — approval-bound delegation (DA-4), on-behalf path live (DA-3), delegator limit live (F05), identity `require` (F08)
+
+The four rows left open on 29 Dec were closed and proved live. No row of D1-8 is open.
+
+**Approval-bound delegation (Doc 03 §9.3, DA-4).** The deployment names in
+`APPROVAL_BOUND_ACTIONS` the action types whose delegation needs a second human
+beyond the delegator. Compose binds `CONTRACT_ACTIVATE`, `CONTRACT_TERMINATE`,
+`PAYMENT_RELEASE`, `TREASURY_TRANSFER_AUTHORIZE`, `TREASURY_TRANSFER_EXECUTE` and
+`BANK_ACCOUNT_CLOSE` (binding commitments, money movement, account closure); the
+governance owners change the list through change control. For those:
+
+| Step | Route | Rule |
+|---|---|---|
+| Create | `POST /v1/delegations` | Always PROPOSED with `workflow_bound: true`, even for the delegator's own authority. Nothing is published. |
+| Ask | `POST /{id}/request-approval` | Opens a single-stage `DELEGATION_APPROVAL` approval in workflow-svc (subject `delegation_grant`/id) as the caller. The approver is not the maker, delegator or delegate and holds the action in their own right (checked here, and again at activation). The caller is the delegator, the maker or a `DELEGATION_ADMINISTER` holder, never the delegate. History `APPROVAL_REQUESTED`. One open approval at a time; a rejected one may be replaced. |
+| Record | `POST /{id}/activate` | Reads the workflow as the caller: APPROVED, bound to this grant, decided by an independent person who holds the action. ACTIVE with `approval_method` `WORKFLOW_APPROVAL` and the decider as `approved_by_principal_id`. Otherwise `workflow_approval_required` or `approval_not_valid`, both recorded as refusals. workflow-svc down fails closed (503). |
+| Extend | `POST /{id}/extend` | Refused `workflow_approval_required`: the approval covered the window asked for; a longer one is a new delegation. |
+| Policy | `GET /approval-policy` | The bound list, the approver rule, whether workflow-svc is configured. |
+
+Migration 000014 adds `workflow_bound`, `approval_workflow_id`,
+`approval_workflow_approver_id`, the `WORKFLOW_APPROVAL` method (CHECK: a workflow
+and an approver independent of the three parties), "a bound grant takes no other
+approval method", the `APPROVAL_REQUESTED` history transition and two refusal
+reasons. The binding is fixed when the grant is created: adding an action to the
+list later does not re-bind proposals already open. openapi 1.4.0 (15 routes per
+mount).
+
+**On-behalf path live (DA-3).** `seed-demo-rbac.ps1` grants `DELEGATION_ADMINISTER`
+(role `DELEGATION_ADMINISTRATOR`, demo entity only) to admin@ and legal.counsel@
+(the user's go-ahead, 30 Dec). Live: admin@ proposes legal.counsel@ → hr; the maker,
+the delegate and cfo@ are refused; the delegator approves (DELEGATOR_APPROVAL);
+admin@ proposes cfo@ → hr (ENTITY_READ) and legal.counsel@ approves as second
+administrator (ADMINISTRATOR_APPROVAL); the maker cannot extend alone.
+
+**Delegator limit live (F05).** A demo authority limit (1,000,000.00 USD on admin@'s
+`CONTRACT_SUBMIT_FOR_APPROVAL`, made by legal.counsel@, approved by seed.admin@ in
+authorization-svc). A 2,000,000.00 ceiling is refused `delegator_exceeds_limit` and
+listed; a 500,000.00 grant is accepted, and authorization-svc lets the delegate act
+for 400,000 but not 700,000 (the delegated ceiling) nor 1,500,000.
+
+**Identity `require` (F08, X5 for this service).** Compose
+`DELEGATED_AUTHORITY_IDENTITY_VERIFY` defaults to `require`: no service calls this
+one over HTTP, and the console and the e2e send the signed envelope on every call.
+A bare-header call and a forged envelope are 401; a header that disagrees with the
+envelope is 403 `identity_mismatch` / `tenant_scope_mismatch`. `audit.sh` detects
+the gate: under `require` it checks the gate and skips its bare-header sections 4,
+7 and 8 (the signed e2e covers them); run it against a warn instance to exercise
+them.
+
+**Evidence.** `e2e-delegated-authority-deps.py` 165/0 (new sections identity,
+onbehalf, limit, workflow); unit 112/0; store suite 31/0 on a scratch DB as
+NOBYPASSRLS; 5/5 mutants killed; `audit.sh` 99/0 under `require`, 108/0 against a
+warn instance; console `delegations.spec.ts` 9/9 and a 28-check UI walk on
+`next start`. Image from host binaries, rollback `deployments-delegated-authority-svc:pre-30dec`.
+
+## 29 Dec 2026 — evidence reads, live dependency E2E (DA-2), console routing
+
+The service recorded three kinds of fact it never let anybody read. All three
+are now served, scoped exactly like `GET /v1/delegations` (with
+`legal_entity_id` the caller needs `DELEGATION_VIEW` on it; without one the
+answer is the caller's own; naming somebody else without an entity is 403).
+Every route is mounted under `/v1/delegations` and `/v1/iam/delegations`.
+
+| Route | What it answers | Why it matters |
+|---|---|---|
+| `GET /{id}/history` | Every transition of one grant, oldest first, from the append-only `delegation_history` (000010): version, window, actor, reason. Read like the grant (a party, or `DELEGATION_VIEW`); anyone else gets 404, as for a missing id. | The grant row keeps only the latest of each step, so a resume, an extension or a second suspension left no readable trace. Doc 04 §22: history replayable. |
+| `GET /history` | The register's event log, newest first; `?transition=`; keyset cursor (`X-Next-Cursor`), `offset` refused. | The console's Audit events tab was reconstructed from grant fields and missed resumes and extensions. |
+| `GET /refusals` | Refused attempts (`refused_escalations`), newest first; `?refusal_reason=` (12-value vocabulary, unknown is 400), `?caller_/delegator_/delegate_principal_id`; self scope = the caller's own attempts plus those naming the caller as delegator. | Doc 04 §6.3: "denials are as important as grants". The table had a writer and no reader. |
+| `GET /summary` | The register in figures, counted by the database: by status, in force, scheduled, expiring within `?expiring_within_days` (1–90, default 7), awaiting approval, live on-behalf, live capped, live per action, refusals over 30 days. Window-aware. | The console paged up to 500 rows to count; the tracker's KPI spec asked for this route. |
+
+Code: `internal/handler/evidence.go`, `internal/store/evidence_reads.go`,
+domain types in `internal/domain/types.go`; openapi 1.3.0 documents all eight
+operations (router-parity test passes, 13 routes per mount). No migration: the
+tables, RLS and grants already existed.
+
+Proof (all re-run in this session):
+
+- Unit: 97 pass (`TestEvidence_*` ×5 new); store suite on a scratch DB as a
+  NOSUPERUSER NOBYPASSRLS role: 28 pass / 0 fail (3 new: history in version
+  order with keyset pages and RLS, refusals scoped and paged, summary counts).
+- Mutants killed 4/4: named-principal refusal dropped; self scope not narrowed;
+  history view check skipped; history refusal answered 403 (existence leak).
+- Live `deployments/scripts/e2e-delegated-authority-deps.py` (new, DA-2):
+  **115 pass / 0 fail** with real envelope logins (admin@ delegator, legal.counsel@
+  entity viewer, hr.director@ delegate). Covers create + 11 refusals,
+  Idempotency-Key replay and mismatch, `correlation_reused`, overlap, capped
+  grant; projection into authorization-svc (hr is GRANTED on delegation, DENIED
+  again on suspend / revoke / expiry); identity-context-svc ending the delegate's
+  sessions on `authority.suspended` / `.revoked` / `.expired`; reads, cursor,
+  `as_of`, explain, IAM alias; lifecycle with 428/412/403/409; the
+  propose → delegator-approve path; the four evidence reads (summary totals equal
+  the register rows); the background expiry sweep with `expired_at = effective_to`.
+- `scripts/audit.sh` (SKIP_FE=1): **106 / 0**. Four checks were stale and are
+  fixed: `ecode` read the legacy `error_code` (the service answers API-2 `code`),
+  the route count was 4 (now 13), three probe bodies lacked the required
+  `reason`, and the expiry probe seeded an ACTIVE row without the approval
+  evidence 000010 requires.
+- Image rebuilt from host binaries over `deployments-delegated-authority-svc:latest`
+  (rollback `:pre-29dec`, build dir `.cache/da-img`).
+
+Console (`/admin/delegations`, frontend): the drawer's Audit history pane and
+the Audit events tab read the service history; new "Refused attempts" tab; the
+guardrail panel shows the 30-day refused figure; header "Explain a chain"
+(ExplainDelegationChain now, or the grants in force at a past instant via
+`as_of`); register reads follow the cursor (5 × 500 per scope) and the summary
+flags a short read. Console spec `delegations.spec.ts` 8/8, UI walk 27/0.
+
+Still open: the on-behalf path (`DELEGATION_ADMINISTER` → PROPOSED →
+`ADMINISTRATOR_APPROVAL`) is proved by unit tests and by its live refusals only —
+nobody holds `DELEGATION_ADMINISTER` locally, and granting it needs the owner's
+OK. The delegator's own authority limit (F05) has no demo `authority_limits` row
+to exercise live. `IDENTITY_VERIFY` stays `warn` in compose (estate-wide X5).
+No workflow approval step (see "Not done"). *All four closed on 30 Dec 2026 (section above).*
+
 ## 6 Oct 2026 — independent re-audit: three defects in the 5 Oct remediation, fixed
 
 The 5 Oct "23 of 23" was 20 of 23 in fact. Detail in
@@ -38,7 +152,7 @@ Last updated: 2026-09-22.
 |---|---|---|
 | "Time-bound" | **Done** | `effective_from`/`effective_to` required; a window with no positive duration is refused `invalid_time_window`. Expiry is enforced by a background sweeper, not by trusting the reader — see below. |
 | "Scope-bound" | **Done** | Every grant is bound to one `legal_entity_id` and one `action_type`. There is no "all actions" or "all entities" form. |
-| "Approval-bound" | **Partial** | Creation is gated on a live authorization decision, and administered creation needs a second grant (`DELEGATION_ADMINISTER`). There is no *workflow* approval step — no route submits a delegation to workflow-svc for a second human. See "Not done". |
+| "Approval-bound" | **Done** (30 Dec 2026) | Creation is gated on a live authorization decision, administered creation needs `DELEGATION_ADMINISTER` and a second approver, and the action types in `APPROVAL_BOUND_ACTIONS` are activated only through an APPROVED workflow-svc approval by an independent person who holds the action (DA-4, see the 30 Dec section). |
 | "Delegated authority must never exceed the delegator's own authority" | **Done** | `CheckAllowed` on the **delegator**, for the exact `action_type`, against authorization-svc at creation time. Never trusted from the request body. `TestCreateDelegation_DelegatorLacksAuthority`; audit §7. |
 | Publishes `authority.delegated` | **Done** | Through the transactional outbox. audit §6, §11. |
 | Publishes `authority.revoked` | **Done** | Through the outbox, in the same transaction as the status change. |
@@ -84,13 +198,10 @@ does not run: it points at working code and costs someone a morning.
 
 ## Not done, and deliberately
 
-- **No workflow approval step.** §9.3 says "approval-bound", and what is bound
-  here is *authorization* — the delegator must hold the authority, and an
-  administrator needs a second grant. No route submits a delegation to
-  workflow-svc for a second human to approve. Building one would mean choosing
-  an approval policy (which action types need it, at what seniority) that
-  belongs to the governance owners rather than to this service. It is the one
-  §9.3 clause not fully discharged and it is named as such above.
+- ~~**No workflow approval step.**~~ Built 30 Dec 2026 (DA-4): the action types in
+  `APPROVAL_BOUND_ACTIONS` are activated only through an APPROVED workflow-svc
+  approval by a person independent of the grant who holds the action. The list is
+  the governance owners' and lives in the deployment's configuration.
 
 - **No durable evidence row for refusals this service makes itself.** Doc 04
   §6.3 says denials matter evidentially. Refusals that reach authorization-svc

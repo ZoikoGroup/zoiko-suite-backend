@@ -71,12 +71,12 @@ Stages (from the AUTH-PLANE plan): **S0** baseline + feature matrix · **S1** ba
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | D1-1 | identity-context-svc :8080 | 🟡 | 36 | 0 | 19 | 6 | 6 | 2 | 1 | 2 | ✔ · ✔ · ✔ 26 pkgs (23 Nov with the store suite on a scratch DB: 769 pass / 3 fail) | S0–S6 verified 3 Nov; reopened 4 Nov (K-1…K-7, S1-14); 23 Nov verifier: the 9 🔵 rows → 7 🟡, 2 ❌ (F19, F33) | v2.0 · 43/79 | F19 suspension order, F33 IAM-8, IC-15 grant migration, IC-13/14/16 gaps, IC-FE-4 |
 | D1-2 | tenant-entity-registry-svc :8081 | 🟡 | 25 | 2 | 11 | 13 | 0 | 0 | 1 | 0 | ✔ · ✔ · ✔ 20 pkgs (23 Nov on a scratch DB: 713 pass / 0 fail / 1 skip, store 233/0/0; the `integration`-tagged `tenant_isolation_test.go` did not compile; fixed 24 Nov (96849218): tagged store suite 249 pass / 0 fail) | S0–S6 complete 19 Nov; 23 Nov verifier: 10 🔵 → 2 ✅ (F12, F20), 8 🟡 | v2.0 (TER-FE-1) · 42/79 | TER-FE-2,3 |
-| D1-3 | configuration-feature-flag-svc :8086 | 🟡 | 19 | 0 | 8 | 6 | 1 | 4 | 0 | 0 | ✔ · ✔ · ✔ 6 pkgs (23 Nov with store: 183/0/0) | 23 Nov verifier: F14 🔵 → 🟡 | legacy · 6/26 | CFG-0 |
+| D1-3 | configuration-feature-flag-svc :8086 | 🟡 | 9 | 10 | 0 | 7 | 0 | 2 | 0 | 0 | ✔ · ✔ · ✔ (29 Dec with store on a scratch DB: all pass; e2e 201/0) | 29 Dec live test: 8 faults fixed (2 critical, 1 security), 10 console reads added | v2.0 · 26/26 | CFG-1 rest, CFG-2…6, CFG-FE-3 |
 | D1-4 | secret-vault-integration-svc :8087 | 🟡 | 16 | 1 | 7 | 3 | 0 | 3 | 3 | 0 | ✔ · ✔ · ✔ 9 pkgs (23 Nov with store: 174/0/1, the skip a Unix file-mode test) | 23 Nov verifier: F05 🔵 → ✅ | legacy · 11/16 | SV-0 |
 | D1-5 | gateway-auth-svc :8092 | 🟡 | 9 | 11 | 0 | 2 | 0 | 0 | 3 | 4 | ✔ · ✔ · ✔ 11 pkgs (15 Dec: 181 tests; audit 62/0; e2e 36/0/1) | Walked live 15 Dec, all faults fixed; open rows wait on decisions or other services | v2.0 · operators only | none in this service (S5-B2 rollout, posture data) |
 | D1-6 | search-indexer-svc :8096 | 🟡 | 16 | 0 | 9 | 2 | 0 | 3 | 1 | 1 | ✔ · ✔ · ✔ 13 pkgs | none | legacy · 16/20 | SI-0 |
 | D1-7 | notification-svc :8133 | 🟡 | 24 | 0 | 9 | 8 | 0 | 7 | 0 | 0 | ✔ · ✔ · ✔ 25 pkgs (23 Nov with store: 733/0/0) | 23 Nov verifier: F15–F17, F21 🔵 → 🟡 | legacy · 6/91 | NT-0 |
-| D1-8 | delegated-authority-svc :8136 | 🟡 | 12 | 0 | 7 | 1 | 2 | 2 | 0 | 0 | ✔ · ✔ · ✔ 7 pkgs | none | legacy · 4/9 | DA-0 |
+| D1-8 | delegated-authority-svc :8136 | 🏁 | 0 | 13 | 0 | 0 | 0 | 0 | 0 | 0 | ✔ · ✔ · ✔ 7 pkgs (30 Dec: unit 112/0, store on a scratch DB 31/0; e2e 165/0; audit 99/0 require, 108/0 warn; mutants 5/5) | 30 Dec: DA-3, DA-4, F05, F08 closed and verified live; no open rows | v2.0 · 15/15 | none |
 | D1-9 | access-control-svc :8137 | 🟡 | 17 | 1 | 9 | 1 | 2 | 5 | 0 | 0 | ✔ · ✔ · ✔ 7 pkgs (23 Nov: unit 152/0; 4 Dec: integration suite 56 tests pass / 0 fail, 58 checks incl. 2 subtests, on a memory-limited `postgres:16` container) | none (AC-0…AC-FE-3 not started); 23 Nov verifier: F10 🔵 → ✅ | legacy · 3/50 | AC-0 |
 | D1-10 | mtls-management-svc :8140 | 🟡 | 13 | 0 | 3 | 4 | 0 | 5 | 0 | 1 | ✔ · ✔ · ✔ 5 pkgs (23 Nov: 55/0) | 23 Nov verifier: F04 🔵 → ❌ (CSR accepts extra SANs) | shared `/admin/security`, dead-wired · 7/9 | MT-0 |
 | D1-11 | siem-integration-svc :8141 | 🟡 | 11 | 0 | 0 | 2 | 0 | 8 | 1 | 0 | ✔ · ✔ · ✔ 1 pkg | none (phase6 compose only) | shared, dead-wired · 3/5 | SG-0 |
@@ -520,44 +520,33 @@ The page exists. What is missing:
 | Latest score | 47/49 (96%, 98% weighted) |
 | Since 2 Nov | Build restored, 000014 repaired, GetChange/GetEmergencyChange added, authorize before If-Match (`159ee017`, 283 pass on Postgres 16) |
 | Stages | `progress.md` last updated 22 Sep; no feature matrix in the S0 format |
-| Console | `/admin/settings` legacy |
+| Console | `/admin/settings` v2.0 (29 Dec 2026); original forms `/admin/settings/tools` |
 
 **Features**
 
 | ID | Feature | Status | Evidence | What is needed |
 |---|---|---|---|---|
-| D1-3.F01 | Config definitions registry: `POST /v1/config/definitions`, `GET …/{key}` (type, owner, scopes, fallback, safety class, regions) | 🟡 | Reconfirm (was ✅): Identity audit 3/9 | VC-1 |
-| D1-3.F02 | Immutable publish with `approval_reference` for S2/S3: `POST /v1/config/definitions/{key}/publish` | 🟡 | Reconfirm (was ✅): Identity audit 3/9 | VC-1 |
-| D1-3.F03 | Overrides on five layers with allowlist and fixed precedence: `PUT /v1/config/overrides/{scope}` | 🟡 | Reconfirm (was ✅): Identity audit 3/9 | VC-1 |
-| D1-3.F04 | Resolve with lineage and residency: `POST /v1/config/resolve` | 🟡 | Reconfirm (was ✅): Identity audit 3/9 | VC-1 |
-| D1-3.F05 | Immutable snapshots: `GET /v1/config/snapshots/{id}` | 🟡 | Reconfirm (was ✅): Identity audit 3/9 | VC-1 |
 | D1-3.F06 | Snapshot signing (decided S3-D2) | ❌ | Not built | CFG-3 |
-| D1-3.F07 | Feature flags: `GET/POST /v1/flags`, `GET …/{key}`, `POST …/evaluate`, `…/release-plans`, `…/kill-switch`, `…/retire`, `…/removal` | 🟡 | Reconfirm (was ✅): Identity audit 3/9 | VC-1 |
-| D1-3.F08 | Change sets C1/C2/C3: `POST /v1/config/changes`, `GET …/{id}`, `POST …/approve`, `…/activate`, `…/rollback` | 🟡 | Reconfirm (was ✅): Identity audit 3/9; `TestActivate_IfMatch`, `TestGetChange_ReturnsETag` (`159ee017`) | VC-1 |
-| D1-3.F09 | Emergency changes: `POST /v1/emergency-changes`, `GET …/{id}`, `POST …/activate`, `…/retrospective` | 🟡 | S3-B1: anyone with the action may break glass; no live break-glass session is required | CFG-2 (with G-11) |
-| D1-3.F10 | Runtime attestation and drift: `POST /v1/runtime/attest` | 🟡 | S3-B2: `X-Workload-Id` not taken from a verified identity | CFG-4 |
-| D1-3.F11 | Plan eligibility on release plans (INV-02) | 🟡 | Trusts `X-Commercial-Plan`; the edge does not set it yet (gateway GW-8) | After GW-8 |
+| D1-3.F09 | Emergency changes: `POST /v1/emergency-changes`, `GET …/{id}`, `POST …/activate`, `…/retrospective` | 🟡 | S3-B1: anyone with the action may break glass; no live break-glass session is required · 29 Dec 2026: GET/activate always answered 503 (scan of 17 targets from 16 columns) and a past expiry was accepted; both fixed, full flow live (create → activate → sweep revert → retrospective) | CFG-2 (with G-11) |
+| D1-3.F10 | Runtime attestation and drift: `POST /v1/runtime/attest` | 🟡 | S3-B2: `X-Workload-Id` is required and must equal `runtime_id`, but is still a header, not the mTLS identity · 29 Dec 2026: drift STALE / UNAUTHORIZED / UNKNOWN and replay refusal verified live | CFG-4 |
+| D1-3.F11 | Plan eligibility on release plans (INV-02) | 🟡 | Trusts `X-Commercial-Plan`; the gateway strips client copies since GW-10a (15 Dec) but does not set it yet (GW-8) · 29 Dec 2026: plan eligibility verified live (no header → 400 context_incomplete) | After GW-8 |
 | D1-3.F12 | `secret://<env>/<path>` references resolved through the secret broker (S3-B3) | 🟡 | Nothing resolves them | CFG-5 |
-| D1-3.F13 | 8 events through the transactional outbox | 🟡 | Reconfirm (was ✅): Identity audit 3/9 | Kafka proof: X3; VC-1 |
-| D1-3.F14 | Legacy key-value config: `GET/POST /v1/config`, `GET /v1/config/{key}` | 🟡 | Routed; not part of the CFG rows scored · Verifier 23 Nov 2026: the legacy routes go through the governed store gates: published declaration (`key_not_registered`), type / constraint, scope, and `material_key_requires_change` (409) so a material key must use `/v1/config/changes`; authorization with a separate global-scope action; `config.updated` written in the store transaction (`internal/handler/handler.go:200–300`). 27 legacy tests pass; suite on scratch Postgres 183 pass / 0 fail / 0 skip. Not met (R6): no Idempotency-Key and no If-Match on `POST /v1/config`, and openapi does not mark the routes deprecated | CFG-1: add Idempotency-Key and If-Match on the legacy upsert, or deprecate it in openapi (API-6) with a sunset date |
-| D1-3.F15 | ETag/If-Match (API-3) | 🟡 | Present on definitions, change activate and emergency activate only. Missing on change approve/rollback, release plans, kill switch, flag retire/removal, overrides · Built 24 Nov 2026 (f8a128dd), not verified: If-Match required (428/400) and compared under the row lock (412 `stale_version` + current ETag) on change approve, rollback, flag removal and release-plan publish (`If-None-Match: *` for the first plan); activate and emergency activate now also compare under the lock; create/approve/activate responses carry the true `record_version`. Tests `TestCFG1_*` (domain, handler, store on scratch DB); suite 196 pass / 0 fail / 0 skip; 13 mutants killed. Still open: override PUT (no version column; needs a migration), kill switch and retire (creates; decision), ETag on legacy `GET /v1/config/{key}` and `GET /v1/flags/{key}`. | CFG-1 rest: version for overrides; decide kill switch / retire; legacy GET ETags |
+| D1-3.F14 | Legacy key-value config: `GET/POST /v1/config`, `GET /v1/config/{key}` | 🟡 | 29 Dec 2026: author is now the verified caller (the body `created_by_principal_id` was recorded as-is: a writer could record a change in someone else's name); body field optional and ignored. Not met (R6): no Idempotency-Key / If-Match on `POST /v1/config`, routes not marked deprecated | CFG-1: deprecate the legacy routes in openapi (API-6) with a sunset date, or add Idempotency-Key and If-Match |
+| D1-3.F15 | ETag/If-Match (API-3) | 🟡 | 29 Dec 2026 live: If-Match 428/412/2xx verified on change approve/activate/rollback, emergency activate, release plans (If-None-Match: *), removal; definition GET now carries its ETag. Still open: override PUT (no version column; needs a migration), kill switch and retire (creates; decision), ETag on legacy `GET /v1/config/{key}` and `GET /v1/flags/{key}` | CFG-1 rest: version for overrides; decide kill switch / retire; legacy GET ETags |
 | D1-3.F16 | G-11 feature policy and capability exposure | ❌ | Not built | G-11 |
-| D1-3.F17 | Dev DB migrated and `scripts/audit.sh` live (S3-B4) | ❌ | Not run since 159ee017 | CFG-6 |
-| D1-3.F18 | Cursor paging (API-4) | 🔵 | — · Built 24 Nov 2026 (f8a128dd): `GET /v1/config` and `GET /v1/flags` page by keyset cursor on (key, environment, tenant), `limit` 1–500 (default 100), `X-Next-Cursor` + `Link rel="next"`; body stays an array. Tests `TestCFG1_ConfigListPagesByCursor` (limits 1–3, page boundary between a key's global and tenant rows), `TestCFG1_FlagListPagesByCursor`, `TestCFG1_ListPagingRefusesBadInput`. Awaiting verifier. The legacy console does not follow the cursor yet (first 100 rows). | CFG-1 |
-| D1-3.F19 | Console page v2.0 (definitions, overrides, changes, emergency changes, flags, snapshots) | ❌ | `/admin/settings` legacy | CFG-FE-1…3 |
+| D1-3.F17 | Dev DB migrated and `scripts/audit.sh` live (S3-B4) | 🟡 | 29 Dec 2026: dev DB 14/14, image rebuilt from host binaries (rollback `:pre-29dec`), new `deployments/scripts/e2e-configuration-feature-flag-deps.py` 201 pass / 0 fail. `scripts/audit.sh` not re-run | CFG-6: run `scripts/audit.sh` live |
 
 **Tasks**
 
-- [ ] **CFG-0 · Baseline (S0):** feature matrix in `progress.md`; suite on scratch Postgres with counts; delete the untracked `internal/handler/handler.go.bak`, `.tmp`, `.tmp2`.
 - [ ] **CFG-1 · API-3 and API-4 completion:** *(24 Nov, f8a128dd: built except override PUT, kill switch / retire, legacy GET ETags; see D1-3.F15, F18.)* `If-Match` (428/412/2xx tests each) on change approve/rollback, release plans, kill switch, flag retire/removal, overrides; ETag on every GET; cursor paging on lists. Decide the legacy `/v1/config` routes: route them through the governed path or mark them deprecated (Deprecation/Sunset).
 - [ ] **CFG-2 · S3-B1 emergency grant:** a dedicated emergency action in access-control (R5) and a required live break-glass context from authorization-svc on `/v1/emergency-changes`. Tests: `TestCFG2_EmergencyWithoutBreakGlassRefused`.
 - [ ] **CFG-3 · S3-D2 snapshot signing:** sign snapshots (local key until SEC-1, then key-management-svc); verify on read. Tests: tampered snapshot fails verification.
 - [ ] **CFG-4 · S3-B2 attestation identity:** take the workload id from the mTLS client certificate; refuse a header-only id when mTLS is required.
 - [ ] **CFG-5 · S3-B3 `secret://` resolution** through `POST /v1/secrets/broker` (secret-vault-integration-svc), never logged.
 - [ ] **G-11 · Feature policy** (IMPLEMENTATION-PLAN §6 G-11).
-- [ ] **CFG-6 · Live:** migrate the dev DB, rebuild, `scripts/audit.sh` live; new `deployments/scripts/e2e-configuration-feature-flag-deps.py`.
+- [ ] **CFG-6 · Live:** *(29 Dec: DB migrated, image rebuilt, e2e script added, 201/0.)* `scripts/audit.sh` live.
 
-**Console (frontend)** — `app/admin/settings` (legacy; keep the route and sidebar label) · clients `lib/api/configuration.ts`, `lib/api/config.ts` call 6 of 26 screen-relevant routes (Appendix B). Rebuild in v2.0 following "Frontend rules for every console" below.
+**Console (frontend)** — `app/admin/settings` (v2.0 since 29 Dec 2026; routes 26/26 incl. the 10 console reads) · clients `lib/api/configuration.ts`, `lib/api/config.ts` call 6 of 26 screen-relevant routes (Appendix B). Rebuild in v2.0 following "Frontend rules for every console" below.
 
 | Part | Content |
 |---|---|
@@ -569,9 +558,7 @@ The page exists. What is missing:
 | Footer | Required controls: the proposer never approves · an approval reference for S2/S3 keys · emergency changes revert at expiry and need a retrospective · a reason on every change |
 
 **Tasks**
-- [ ] **CFG-FE-1 · Summary route + API client** for every route in Appendix B D1-3.
-- [ ] **CFG-FE-2 · Page v2.0.**
-- [ ] **CFG-FE-3 · UI E2E** `tests/e2e/console/configuration.spec.ts`. Cover:
+- [ ] **CFG-FE-3 · UI E2E** `tests/e2e/console/configuration.spec.ts` *(29 Dec: console v2.0 live at `/admin/settings`, original forms at `/admin/settings/tools`; a scripted live walk passed 16/0 — maker/checker, activate, resolve, kill switch + evaluate, closed view without grant — but is not yet a committed spec)*. Cover:
   - a change proposed by one user and approved by a second;
   - activation with a stale If-Match shows the reload prompt;
   - a kill switch toggled and reverted;
@@ -839,53 +826,13 @@ Handed on from the walkthrough: identity-context-svc signs every console user ou
 | Item | Value |
 |---|---|
 | Spec | ORG-06 (delegation half) |
-| Latest score | 23/23 (100%) |
-| Stages | `progress.md` last updated 6 Oct |
-| Console | `/admin/delegations` legacy (last changed 18 Aug) |
+| Latest score | 30 Dec 2026: e2e 165/0, audit.sh 99/0 (gate `require`) and 108/0 (warn instance), store 31/0, unit 112/0, mutants 5/5, console spec 9/9, UI walk 28/0 |
+| Stages | `progress.md` 30 Dec 2026 (DA-3, DA-4, F05, F08) |
+| Console | `/admin/delegations` v2.0 · client calls 15/15 routes (30 Dec: approver field for approval-bound actions, Request approval / Record approval in the drawer, workflow link, guardrail count) |
 
-**Features**
+**Status: 🏁 no open rows (30 Dec 2026).** The last four were closed and verified the same day: F01 on-behalf path live (DA-3: `DELEGATION_ADMINISTER` granted to admin@ and legal.counsel@ by `seed-demo-rbac.ps1`, the user's go-ahead), F05 live `delegator_exceeds_limit` against a demo authority limit, F08 compose `IDENTITY_VERIFY=require`, F13 approval-bound delegation through workflow-svc (DA-4; `APPROVAL_BOUND_ACTIONS`, migration 000014). Detail in `progress.md` and the verifier log.
 
-| ID | Feature | Status | Evidence | What is needed |
-|---|---|---|---|---|
-| D1-8.F01 | Create a delegation: `POST /v1/delegations` (delegator bound to caller and must hold the action; SoD via `/v1/sod/validate`; self-dealing refused; on-behalf grant PROPOSED until an independent approver activates) | 🟡 | Reconfirm (was ✅): Identity audit 8/9 | VC-1 |
-| D1-8.F02 | Lifecycle: `POST /v1/delegations/{id}/activate`, `…/revoke`, `…/extend`, `…/suspend`, `…/resume`; cross-tenant expiry sweeper | 🟡 | Reconfirm (was ✅): Identity audit 8/9 | VC-1 |
-| D1-8.F03 | Reads: `GET /v1/delegations`, `GET …/{id}`, effective delegations as of a date, `GET /v1/delegations/explain` (ExplainDelegationChain) | 🟡 | Reconfirm (was ✅): Identity audit 8/9 | VC-1 |
-| D1-8.F04 | AuthorityLimit (monetary / quantity ceiling) on a delegation; overlap prevention (EXCLUDE); Idempotency-Key; `409 correlation_reused` | 🟡 | Reconfirm (was ✅): Identity audit 8/9 | VC-1 |
-| D1-8.F05 | Delegator's own quantity limits enforced in authorization-svc (S8-D1) | 🟡 | Reconfirm (was ✅): authorization-svc 000040, 2 Nov (`3fb48d6b`) | VC-1 |
-| D1-8.F06 | Evidence rows for refused escalations; `evidence_ref` on every event; events `authority.delegated/.revoked/.expired` projected into authorization-svc and identity-context-svc | 🟡 | Reconfirm (was ✅): Identity audit 8/9 | VC-1 |
-| D1-8.F07 | If-Match / `expected_version` (428 / 412) | 🟡 | Reconfirm (was ✅): IMPLEMENTATION-PROGRESS API-3 | VC-1 |
-| D1-8.F08 | Envelope verification enforced (compose `DELEGATED_AUTHORITY_IDENTITY_VERIFY` default `warn`) | 🟡 | Compose | X5 |
-| D1-8.F09 | Cursor paging on `GET /v1/delegations` (API-4) | 🔵 | — · 24 Nov (b00e8557): keyset cursor on (created_at, delegation_id) DESC, `X-Next-Cursor` + `Link rel=next`, forged / offset / as_of combinations 400 · `TestDA1_ListPagesByCursorAndRefusesForgedCursors`, `TestDA1_KeysetPagesEveryGrantOnce` (real Postgres) · suite with TEST_DATABASE_URL 116 pass / 0 fail · mutants (keyset predicate dropped, forged cursor accepted) killed | VC-1 |
-| D1-8.F10 | `/v1/iam/delegations` alias (IAM-11 / AU-26) | 🔵 | Not built · 24 Nov (b00e8557): every `/v1/delegations` route also mounted at `/v1/iam/delegations` by the same handlers (`handler.DelegationRoutePrefixes`); documented in openapi (operationIds `…Iam`) · `TestDA1_IAMAliasServesEveryDelegationRoute`, new router-parity test `TestOpenAPIMatchesTheRouter` (both mounts) | VC-1 |
-| D1-8.F11 | Dependency E2E | ❌ | No `e2e-delegated-authority-deps.py` | DA-2 |
-| D1-8.F12 | Console v2.0 (Delegations, Proposed for approval, Expiring, Explain chain) | ❌ | Legacy page | DA-FE-1…3 |
-
-**Tasks**
-
-- [ ] **DA-0 · Baseline (S0):** matrix in `progress.md`; suite with counts.
-- [x] **DA-1 · API-4 + IAM-11:** cursor paging on the list; `/v1/iam/delegations` alias with parity test.
-- [ ] **DA-2 · Live:** rebuild; `scripts/audit.sh`; new `deployments/scripts/e2e-delegated-authority-deps.py` (authorization SoD validate; `authority.delegated` reaches authorization-svc and the identity envelope; revoke removes it within TTL; expiry sweep).
-
-**Console (frontend)** — `app/admin/delegations` (legacy, 18 Aug) · client `lib/api/delegations.ts` calls 4 of 9 routes (Appendix B). Rebuild in v2.0 following "Frontend rules for every console" below.
-
-| Part | Content |
-|---|---|
-| Header | "Access › Delegated Authority"; gold primary "Delegate authority"; secondary "Explain a chain" |
-| KPIs (from new `GET /v1/delegations/summary`) | Active · Proposed awaiting approval · Expiring in 7 days · Suspended · On-behalf grants |
-| Panels | Pipeline: Proposed → Active → Suspended → Expired / Revoked. Ordered list: the explain chain of the selected delegation (delegator → delegate). Bar list: delegations by action with limit utilisation, with an amber callout for expiring or at-limit delegations |
-| Tabs | Active · Proposed · Suspended · Expired & revoked · Explain (F01–F04) |
-| Drawer commands | Activate (independent approver; hidden from the delegator), extend, suspend, resume, revoke. Each takes a reason, If-Match and step-up retry |
-| Footer | Required controls: the delegator must hold the action · no self-dealing · on-behalf grants need an independent approver · limits never exceed the delegator's own |
-
-**Tasks**
-- [ ] **DA-FE-1 · Summary route + API client** for every route in Appendix B D1-8.
-- [ ] **DA-FE-2 · Page v2.0.**
-- [ ] **DA-FE-3 · UI E2E** `tests/e2e/console/delegations.spec.ts`. Cover:
-  - delegate → the delegate's action is permitted;
-  - an on-behalf grant activated by a second user;
-  - revoke ends it;
-  - self-delegation refused;
-  - empty and unavailable states.
+**Live checks:** `deployments/scripts/e2e-delegated-authority-deps.py` (164 checks, one more when cleanup finds an earlier run's grant; needs identity, tenant, access-control, authorization, workflow-svc and delegated-authority up) · `services/delegated-authority-svc/scripts/audit.sh` (99 under `require`; 108 against a warn instance, `DELEGATED_AUTHORITY_IDENTITY_VERIFY=warn`) · console `npx playwright test -c playwright.delegations.config.ts` (9 tests).
 
 ---
 
@@ -1796,7 +1743,7 @@ The implementing model runs one service per session, in this order, and stops at
 | 13 | notification-svc | D1-7 | NT-0…NT-8, EML-1…EML-6, NCD-1, NT-FE-1…3 (split with SCOPE if needed) |
 | 14 | secret-vault-integration-svc | D1-4 | SV-0…SV-FE-3, SEC-4 |
 | 15 | search-indexer-svc | D1-6 | SI-0…SI-FE-3 |
-| 16 | delegated-authority-svc | D1-8 | DA-0…DA-FE-3 |
+| 16 | delegated-authority-svc | D1-8 | Done (🏁; DA-3, DA-4, F05, F08 verified 30 Dec 2026, open rows removed) |
 | 17 | schema-registry-svc | D2-8 | SR-0, SR-1, G-08, SR-2…SR-5, SR-FE-1…3 |
 | 18 | retention-registry-svc | D2-9 | RR-0, G-10, G-09, RR-1…RR-4, RR-FE-1…3 |
 | 19 | libraries-and-gtrm | D2-10 | LIB-1…LIB-4, G-02 (compiler commands) |

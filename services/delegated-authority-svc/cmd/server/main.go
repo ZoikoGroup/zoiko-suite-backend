@@ -382,6 +382,145 @@ func forwardEnvelope(ctx context.Context, req *http.Request, principalID, legalE
 	req.Header.Set("Idempotency-Key", requestID+":"+idemSuffix)
 }
 
+// httpWorkflowClient opens and reads the workflow-svc approvals of
+// approval-bound delegations (handler.WorkflowClient). Every call carries the
+// caller's envelope, so workflow-svc authorizes and isolates as for the
+// caller: the approver must hold WORKFLOW_APPROVE there, and the initiator may
+// not approve their own workflow.
+type httpWorkflowClient struct {
+	baseURL string
+	client  *http.Client
+}
+
+type workflowAnswer struct {
+	WorkflowInstanceID string  `json:"workflow_instance_id"`
+	WorkflowStatus     string  `json:"workflow_status"`
+	SubjectType        *string `json:"subject_type"`
+	SubjectID          *string `json:"subject_id"`
+	InitiatedBy        string  `json:"initiated_by"`
+	Stages             []struct {
+		ActedBy *string `json:"acted_by"`
+	} `json:"stages"`
+}
+
+// stamp forwards the caller's envelope and names the grant's legal entity:
+// workflow-svc refuses a header that disagrees with the body's entity.
+func (c *httpWorkflowClient) stamp(ctx context.Context, req *http.Request, legalEntityID, idemSuffix string) {
+	svcenvelope.ForwardTo(ctx, req)
+	idenv.Forward(ctx, req)
+	if t := svcmiddleware.TenantFromContext(ctx); t != "" && req.Header.Get("X-Tenant-Id") == "" {
+		req.Header.Set("X-Tenant-Id", t)
+	}
+	if legalEntityID != "" {
+		req.Header.Set("X-Legal-Entity-Id", legalEntityID)
+	}
+	req.Header.Set("Accept", "application/json")
+	if req.Header.Get("X-Request-Id") == "" {
+		req.Header.Set("X-Request-Id", uuid.NewString())
+	}
+	if req.Header.Get("X-Correlation-ID") == "" {
+		req.Header.Set("X-Correlation-ID", req.Header.Get("X-Request-Id"))
+	}
+	if req.Header.Get("X-Source-Channel") == "" {
+		req.Header.Set("X-Source-Channel", "system")
+	}
+	if idemSuffix != "" {
+		key := req.Header.Get("Idempotency-Key")
+		if key == "" {
+			key = req.Header.Get("X-Request-Id")
+		}
+		req.Header.Set("Idempotency-Key", key+":"+idemSuffix)
+		req.Header.Set("X-Occurred-At", time.Now().UTC().Format(time.RFC3339Nano))
+	}
+}
+
+func (c *httpWorkflowClient) OpenApproval(ctx context.Context, d *domain.DelegationGrant, approverID, reason string) (string, error) {
+	body, _ := json.Marshal(map[string]any{
+		"tenant_id":       d.TenantID,
+		"legal_entity_id": d.LegalEntityID,
+		"workflow_type":   handler.ApprovalWorkflowType,
+		"subject_type":    handler.ApprovalSubjectType,
+		"subject_id":      d.DelegationID,
+		"stages":          []map[string]any{{"stage_type": "SINGLE", "approver_principal_id": approverID}},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/workflows", bytes.NewReader(body))
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", domain.ErrWorkflowUnavailable, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.stamp(ctx, req, d.LegalEntityID, "delegation-approval")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", domain.ErrWorkflowUnavailable, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	switch {
+	case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated:
+	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+		return "", fmt.Errorf("%w: workflow-svc answered %d: %s", domain.ErrApprovalNotValid, resp.StatusCode, briefBody(raw))
+	default:
+		return "", fmt.Errorf("%w: workflow-svc answered %d: %s", domain.ErrWorkflowUnavailable, resp.StatusCode, briefBody(raw))
+	}
+	var wf workflowAnswer
+	if err := json.Unmarshal(raw, &wf); err != nil || wf.WorkflowInstanceID == "" {
+		return "", fmt.Errorf("%w: workflow-svc answered without a workflow id", domain.ErrWorkflowUnavailable)
+	}
+	_ = reason // workflow-svc has no description field; the reason is kept in this service's history.
+	return wf.WorkflowInstanceID, nil
+}
+
+func (c *httpWorkflowClient) GetApproval(ctx context.Context, workflowID string) (*domain.WorkflowApproval, error) {
+	if _, err := uuid.Parse(workflowID); err != nil {
+		return nil, fmt.Errorf("%w: the reference is not a workflow id", domain.ErrApprovalNotValid)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/workflows/"+workflowID, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrWorkflowUnavailable, err)
+	}
+	c.stamp(ctx, req, "", "")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrWorkflowUnavailable, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound, http.StatusBadRequest:
+		return nil, fmt.Errorf("%w: no such approval in this tenant", domain.ErrApprovalNotValid)
+	case http.StatusForbidden:
+		return nil, fmt.Errorf("%w: the approval is not readable by the caller", domain.ErrApprovalNotValid)
+	default:
+		return nil, fmt.Errorf("%w: workflow-svc answered %d: %s", domain.ErrWorkflowUnavailable, resp.StatusCode, briefBody(raw))
+	}
+	var wf workflowAnswer
+	if err := json.Unmarshal(raw, &wf); err != nil {
+		return nil, fmt.Errorf("%w: malformed workflow: %v", domain.ErrWorkflowUnavailable, err)
+	}
+	out := &domain.WorkflowApproval{WorkflowID: wf.WorkflowInstanceID, Status: wf.WorkflowStatus, InitiatedBy: wf.InitiatedBy}
+	if wf.SubjectType != nil {
+		out.SubjectType = *wf.SubjectType
+	}
+	if wf.SubjectID != nil {
+		out.SubjectID = *wf.SubjectID
+	}
+	for _, st := range wf.Stages {
+		if st.ActedBy != nil && *st.ActedBy != "" {
+			out.Deciders = append(out.Deciders, *st.ActedBy)
+		}
+	}
+	return out, nil
+}
+
+func briefBody(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) > 300 {
+		s = s[:300]
+	}
+	return s
+}
+
 func main() {
 	// ── 1. Config ─────────────────────────────────────────────────────────────
 	cfg, err := config.Load()
@@ -560,6 +699,14 @@ func main() {
 	r.Use(idempotency.Middleware(pgStore, log))
 
 	h := handler.New(pgStore, authzClient, sodClient, log, domainMetrics)
+	// Approval-bound action types (DA-4): their delegations are activated only
+	// through an APPROVED workflow-svc approval.
+	var wfClient handler.WorkflowClient
+	if cfg.WorkflowServiceURL != "" {
+		wfClient = &httpWorkflowClient{baseURL: strings.TrimRight(cfg.WorkflowServiceURL, "/"), client: &http.Client{Timeout: 5 * time.Second}}
+	}
+	h.WithApprovalBinding(cfg.ApprovalBoundActions, wfClient)
+	log.Info("approval-bound action types", zap.Strings("actions", cfg.ApprovalBoundActions), zap.String("workflow_service_url", cfg.WorkflowServiceURL))
 	handler.RegisterRoutes(r, h)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

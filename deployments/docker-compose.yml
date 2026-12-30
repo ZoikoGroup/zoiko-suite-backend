@@ -2991,8 +2991,11 @@ services:
     environment:
       # Identity gate (X-R3): a presented signed envelope is verified and its
       # session checked; its claims replace X-Principal-Id / X-Tenant-Id.
-      # warn here: the console does not forward the envelope on every call yet. The code default outside local is require.
-      IDENTITY_VERIFY: "${DELEGATED_AUTHORITY_IDENTITY_VERIFY:-warn}"
+      # require since 30 Dec 2026 (X5 for this service, D1-8.F08): the console
+      # and the e2e send the signed envelope on every call, and no service
+      # calls this one over HTTP (authorization-svc and identity-context-svc
+      # read its events from Kafka), so a bare-header call is 401.
+      IDENTITY_VERIFY: "${DELEGATED_AUTHORITY_IDENTITY_VERIFY:-require}"
       IDENTITY_JWKS_URL: "http://identity-context-svc:8080/.well-known/jwks.json"
       IDENTITY_INTROSPECT_URL: "http://identity-context-svc:8080/v1/context/session/introspect"
       IDENTITY_ISSUER: "identity-context-svc"
@@ -3006,6 +3009,13 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.delegated-authority.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Approval-bound delegation (Doc 03 §9.3, DA-4, 30 Dec 2026): delegating
+      # one of these action types needs a workflow-svc approval by a person who
+      # is not the maker, delegator or delegate and who holds the action in
+      # their own right. Binding commitments, money movement and account
+      # closure. The governance owners change the list through change control.
+      APPROVAL_BOUND_ACTIONS: "${DELEGATED_AUTHORITY_APPROVAL_BOUND_ACTIONS:-CONTRACT_ACTIVATE,CONTRACT_TERMINATE,PAYMENT_RELEASE,TREASURY_TRANSFER_AUTHORIZE,TREASURY_TRANSFER_EXECUTE,BANK_ACCOUNT_CLOSE}"
+      WORKFLOW_SERVICE_URL: "http://workflow-svc:8090"
     depends_on:
       postgres:
         condition: service_healthy

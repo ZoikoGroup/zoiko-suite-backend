@@ -34,6 +34,13 @@ type stubStore struct {
 
 	events   []string
 	refusals []string
+
+	// Evidence reads (evidence_test.go).
+	refusedRows   []domain.RefusedEscalation
+	history       []domain.HistoryEntry
+	historyAsked  []domain.HistoryFilter
+	refusalsAsked []domain.RefusedEscalationFilter
+	summaryAsked  []domain.SummaryFilter
 }
 
 func newStubStore() *stubStore {
@@ -156,6 +163,8 @@ func (s *stubStore) Transition(_ context.Context, delegationID string, kind stor
 		store.Resume:   {domain.DelegationStatusSuspended},
 		store.Revoke:   {domain.DelegationStatusProposed, domain.DelegationStatusActive, domain.DelegationStatusSuspended},
 		store.Extend:   {domain.DelegationStatusActive},
+		// RequestApproval: an approval-bound PROPOSED grant only (approval_test.go).
+		store.RequestApproval: {domain.DelegationStatusProposed},
 	}[kind]
 	legal := false
 	for _, st := range from {
@@ -170,7 +179,10 @@ func (s *stubStore) Transition(_ context.Context, delegationID string, kind stor
 	if d.Version != in.ExpectedVersion {
 		return nil, domain.ErrVersionMismatch
 	}
-	if (kind == store.Activate || kind == store.Resume || kind == store.Extend) && !d.EffectiveTo.After(now) {
+	if kind == store.RequestApproval && !d.WorkflowBound {
+		return nil, domain.ErrInvalidTransition
+	}
+	if (kind == store.Activate || kind == store.Resume || kind == store.Extend || kind == store.RequestApproval) && !d.EffectiveTo.After(now) {
 		return nil, domain.ErrLapsed
 	}
 	actor := in.ActorPrincipalID
@@ -178,8 +190,15 @@ func (s *stubStore) Transition(_ context.Context, delegationID string, kind stor
 	switch kind {
 	case store.Activate:
 		method := in.ApprovalMethod
-		d.Status, d.ApprovedByPrincipalID, d.ApprovedAt, d.ApprovalMethod = domain.DelegationStatusActive, &actor, &now, &method
+		approver := actor
+		if in.ApprovedByPrincipalID != "" {
+			approver = in.ApprovedByPrincipalID
+		}
+		d.Status, d.ApprovedByPrincipalID, d.ApprovedAt, d.ApprovalMethod = domain.DelegationStatusActive, &approver, &now, &method
 		s.events = append(s.events, events.EventDelegated)
+	case store.RequestApproval:
+		wid, approver := in.WorkflowID, in.WorkflowApproverID
+		d.ApprovalWorkflowID, d.ApprovalWorkflowApproverID = &wid, &approver
 	case store.Suspend:
 		d.Status, d.SuspendedByPrincipalID, d.SuspendedAt, d.SuspensionReason = domain.DelegationStatusSuspended, &actor, &now, &reason
 		s.events = append(s.events, events.EventSuspended)
@@ -211,7 +230,81 @@ func (s *stubStore) ListEffectiveAsOf(_ context.Context, f domain.ListDelegation
 
 func (s *stubStore) RecordRefusedEscalation(_ context.Context, r *domain.RefusedEscalation) error {
 	s.refusals = append(s.refusals, r.RefusalReason)
+	s.refusedRows = append(s.refusedRows, *r)
 	return nil
+}
+
+// ListHistory filters the seeded history rows the way the real store does
+// (scope by grant, entity or party), so a test of the scoping means something.
+func (s *stubStore) ListHistory(_ context.Context, f domain.HistoryFilter) ([]domain.HistoryEntry, error) {
+	s.historyAsked = append(s.historyAsked, f)
+	var out []domain.HistoryEntry
+	for _, e := range s.history {
+		if f.DelegationID != "" && e.DelegationID != f.DelegationID {
+			continue
+		}
+		if f.LegalEntityID != "" && e.LegalEntityID != f.LegalEntityID {
+			continue
+		}
+		if f.SelfPrincipalID != "" && e.DelegatorPrincipalID != f.SelfPrincipalID && e.DelegatePrincipalID != f.SelfPrincipalID {
+			continue
+		}
+		if f.Transition != "" && e.Transition != f.Transition {
+			continue
+		}
+		if f.AfterHistoryID > 0 && e.HistoryID >= f.AfterHistoryID {
+			continue
+		}
+		out = append(out, e)
+	}
+	if f.DelegationID == "" {
+		sort.Slice(out, func(i, j int) bool { return out[i].HistoryID > out[j].HistoryID })
+	}
+	if f.Limit > 0 && len(out) > f.Limit {
+		out = out[:f.Limit]
+	}
+	return out, nil
+}
+
+func (s *stubStore) ListRefusals(_ context.Context, f domain.RefusedEscalationFilter) ([]domain.RefusedEscalation, error) {
+	s.refusalsAsked = append(s.refusalsAsked, f)
+	var out []domain.RefusedEscalation
+	for _, r := range s.refusedRows {
+		if f.LegalEntityID != "" && r.LegalEntityID != f.LegalEntityID {
+			continue
+		}
+		if f.SelfPrincipalID != "" && r.CallerPrincipalID != f.SelfPrincipalID && r.DelegatorPrincipalID != f.SelfPrincipalID {
+			continue
+		}
+		if f.RefusalReason != "" && r.RefusalReason != f.RefusalReason {
+			continue
+		}
+		out = append(out, r)
+	}
+	if f.Limit > 0 && len(out) > f.Limit {
+		out = out[:f.Limit]
+	}
+	return out, nil
+}
+
+func (s *stubStore) Summary(_ context.Context, f domain.SummaryFilter) (*domain.DelegationSummary, error) {
+	s.summaryAsked = append(s.summaryAsked, f)
+	sum := &domain.DelegationSummary{Scope: "self", LegalEntityID: f.LegalEntityID, ByStatus: map[string]int64{},
+		ExpiringWithinDays: int(f.ExpiringWithin / (24 * time.Hour))}
+	if f.LegalEntityID != "" {
+		sum.Scope = "entity"
+	}
+	for _, d := range s.byID {
+		if f.LegalEntityID != "" && d.LegalEntityID != f.LegalEntityID {
+			continue
+		}
+		if f.SelfPrincipalID != "" && d.DelegatorPrincipalID != f.SelfPrincipalID && d.DelegatePrincipalID != f.SelfPrincipalID {
+			continue
+		}
+		sum.Total++
+		sum.ByStatus[string(d.Status)]++
+	}
+	return sum, nil
 }
 
 func (s *stubStore) ExplainDelegationChain(_ context.Context, _, _, _, _, _ string) ([]domain.DelegationChainStep, error) {

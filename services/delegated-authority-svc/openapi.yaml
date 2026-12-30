@@ -37,7 +37,7 @@ openapi: 3.0.3
 
 info:
   title: delegated-authority-svc
-  version: "1.2.0"
+  version: "1.4.0"
   description: |
     Time-bound, scope-bound delegated authority chains.
 
@@ -441,6 +441,7 @@ paths:
             `overlap_conflict` — another ACTIVE delegation for the same delegate
             and action would overlap the new window.
             `cannot_extend` — delegation is not ACTIVE.
+            `workflow_approval_required` — an approval-bound delegation is not extended; create a new one, which goes through approval.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -458,6 +459,14 @@ paths:
         same rule. Re-checks the delegator's authority, the delegated ceiling against
         the delegator's own limit, SoD and overlap. Publishes `authority.delegated`
         (DelegationActivated).
+
+        An approval-bound grant (`workflow_bound`, 30 Dec 2026) is instead activated
+        by its delegator, its maker or a `DELEGATION_ADMINISTER` holder (never the
+        delegate) once its workflow-svc approval is APPROVED, bound to this grant and
+        decided by someone who is not its maker, delegator or delegate and who holds
+        the action in their own right: `approval_method` `WORKFLOW_APPROVAL`,
+        approved by the decider. Without an approval: `workflow_approval_required`;
+        with one that fails those tests: `approval_not_valid`.
       operationId: activateDelegation
       parameters:
         - $ref: '#/components/parameters/TenantId'
@@ -484,7 +493,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
-          description: '`approval_not_segregated`, `delegator_lacks_authority`, `delegator_exceeds_limit`, `sod_conflict` or `forbidden`.'
+          description: '`approval_not_segregated`, `delegator_lacks_authority`, `delegator_exceeds_limit`, `sod_conflict`, `workflow_approval_required`, `approval_not_valid` or `forbidden`.'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -662,6 +671,277 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
         '503':
           $ref: '#/components/responses/Unavailable'
+
+  /v1/delegations/{delegation_id}/history:
+    get:
+      tags: [delegations]
+      summary: One grant's lifecycle history
+      description: |
+        Every transition of the grant, oldest first, from the append-only
+        `delegation_history` (migration 000010): PROPOSED, ACTIVATED,
+        SUSPENDED, RESUMED, EXTENDED, REVOKED, EXPIRED — each with the version
+        it produced, the window it left, who made it and why. Read like the
+        grant itself: a party (delegator, delegate or maker) always may; anyone
+        else needs `DELEGATION_VIEW` on its entity and is otherwise answered
+        404, exactly as for an id that does not exist. Added 29 Dec 2026.
+      operationId: getDelegationHistory
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/DelegationId'
+      responses:
+        '200':
+          description: The transitions, oldest first. `ETag` is the grant's current version.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/HistoryEntry' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          description: '`not_found` — no such grant, or one the caller may not read.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/delegations/history:
+    get:
+      tags: [delegations]
+      summary: The register's lifecycle event log
+      description: |
+        Every transition on the grants in scope, newest first. With
+        `legal_entity_id` the caller needs `DELEGATION_VIEW` on it; without
+        one the log covers the grants the caller is delegator or delegate of.
+        Pages by keyset cursor (`X-Next-Cursor`, `Link rel=next`); `offset` is
+        refused. Added 29 Dec 2026.
+      operationId: listDelegationHistory
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - { name: legal_entity_id, in: query, required: false, schema: { type: string } }
+        - name: transition
+          in: query
+          required: false
+          schema: { type: string, enum: [PROPOSED, ACTIVATED, SUSPENDED, RESUMED, EXTENDED, REVOKED, EXPIRED] }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+        - { name: cursor, in: query, required: false, schema: { type: string } }
+      responses:
+        '200':
+          description: Transitions, newest first.
+          headers:
+            X-Next-Cursor:
+              description: Present when the page is full.
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/HistoryEntry' }
+        '400':
+          description: '`unknown_transition`, `invalid_paging` or `invalid_cursor`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`forbidden` — `DELEGATION_VIEW` required on the entity.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/delegations/refusals:
+    get:
+      tags: [delegations]
+      summary: Refused attempts to grant or widen authority
+      description: |
+        The durable evidence of every refusal this service decided (Doc 04
+        §6.3: "denials are as important as grants"): self-dealing, delegator
+        mismatch, a delegator lacking the authority or its limit, authority
+        held only by delegation, SoD and overlap conflicts, unsegregated
+        approvals, invalid windows and limits. With `legal_entity_id` the
+        caller needs `DELEGATION_VIEW`; without one the answer is the caller's
+        own attempts plus those that named the caller as delegator. Naming
+        another principal without an entity is 403. Newest first, keyset
+        cursor. Added 29 Dec 2026.
+      operationId: listDelegationRefusals
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - { name: legal_entity_id, in: query, required: false, schema: { type: string } }
+        - name: refusal_reason
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [self_dealing, delegator_mismatch, delegator_lacks_authority, sod_conflict, overlap_conflict, invalid_window,
+                   no_create_grant, delegate_is_delegator, delegator_exceeds_limit, invalid_limit, approval_not_segregated,
+                   delegator_authority_delegated]
+        - { name: caller_principal_id, in: query, required: false, schema: { type: string } }
+        - { name: delegator_principal_id, in: query, required: false, schema: { type: string } }
+        - { name: delegate_principal_id, in: query, required: false, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+        - { name: cursor, in: query, required: false, schema: { type: string } }
+      responses:
+        '200':
+          description: Refusals, newest first.
+          headers:
+            X-Next-Cursor:
+              description: Present when the page is full.
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/RefusedEscalation' }
+        '400':
+          description: '`unknown_reason`, `invalid_paging` or `invalid_cursor`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`forbidden` — `DELEGATION_VIEW` required, or another principal named without an entity.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/delegations/summary:
+    get:
+      tags: [delegations]
+      summary: The register in figures
+      description: |
+        Counted by the database from the rows `GET /v1/delegations` lists, so a
+        console need not page the register to count it. Window-aware: a grant
+        still stored ACTIVE whose window ended in the seconds before the sweep
+        is not in force. Scoped like the register. Added 29 Dec 2026.
+      operationId: getDelegationSummary
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - { name: legal_entity_id, in: query, required: false, schema: { type: string } }
+        - { name: expiring_within_days, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 90, default: 7 } }
+      responses:
+        '200':
+          description: The figures.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DelegationSummary' }
+        '400':
+          description: '`invalid_horizon`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`forbidden` — `DELEGATION_VIEW` required on the entity.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/delegations/{delegation_id}/request-approval:
+    post:
+      tags: [delegations]
+      summary: Open the workflow approval of an approval-bound delegation
+      description: |
+        Approval-bound delegation (Doc 03 §9.3; DA-4, 30 Dec 2026). For an action
+        type named in `APPROVAL_BOUND_ACTIONS` the grant is created PROPOSED with
+        `workflow_bound: true`. This opens a single-stage `DELEGATION_APPROVAL`
+        approval in workflow-svc (subject_type `delegation_grant`, subject_id the
+        grant), as the caller, addressed to `approver_principal_id`. The approver
+        must not be the maker, the delegator or the delegate, and must hold the
+        delegated action in their own right on the entity (checked here and again
+        at activation). The caller is the delegator, the maker or a holder of
+        `DELEGATION_ADMINISTER`; never the delegate. Records an
+        `APPROVAL_REQUESTED` history row; publishes nothing. A rejected or
+        withdrawn approval may be replaced; an open or approved one may not.
+      operationId: requestDelegationApproval
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/DelegationId'
+        - $ref: '#/components/parameters/ExpectedVersion'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RequestApprovalRequest' }
+      responses:
+        '200':
+          description: Requested; the grant (still PROPOSED) with `approval_workflow_id`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DelegationGrant' }
+        '400':
+          description: '`missing_fields`, `approver_not_independent`, `invalid_expected_version` or `invalid_json`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`approval_not_segregated` (the delegate) or `forbidden`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: '`not_found`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: '`not_approval_bound`, `invalid_transition`, `approval_already_requested`, `approval_already_given`, `stale_version` or `lapsed`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: '`approver_lacks_authority` or `workflow_refused` (workflow-svc refused the approval, e.g. the approver lacks WORKFLOW_APPROVE).'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '428':
+          description: '`version_required` — no expected_version.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          description: '`approval_service_unavailable` (workflow-svc) or `authz_unavailable`; fails closed.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /v1/delegations/approval-policy:
+    get:
+      tags: [delegations]
+      summary: Which action types need a workflow approval
+      description: |
+        The action types this deployment binds to a workflow approval
+        (`APPROVAL_BOUND_ACTIONS`, the governance owners' list), the rule the
+        approver meets, and whether workflow-svc is configured. Added 30 Dec 2026.
+      operationId: getDelegationApprovalPolicy
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+      responses:
+        '200':
+          description: The policy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApprovalPolicy' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
 
   # ZS-IAM-001 name of the same surface (IAM-11 / AU-26): every route above is
   # also served at /v1/iam/delegations by the same handler.
@@ -1041,6 +1321,7 @@ paths:
             `overlap_conflict` — another ACTIVE delegation for the same delegate
             and action would overlap the new window.
             `cannot_extend` — delegation is not ACTIVE.
+            `workflow_approval_required` — an approval-bound delegation is not extended; create a new one, which goes through approval.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1058,6 +1339,14 @@ paths:
         same rule. Re-checks the delegator's authority, the delegated ceiling against
         the delegator's own limit, SoD and overlap. Publishes `authority.delegated`
         (DelegationActivated).
+
+        An approval-bound grant (`workflow_bound`, 30 Dec 2026) is instead activated
+        by its delegator, its maker or a `DELEGATION_ADMINISTER` holder (never the
+        delegate) once its workflow-svc approval is APPROVED, bound to this grant and
+        decided by someone who is not its maker, delegator or delegate and who holds
+        the action in their own right: `approval_method` `WORKFLOW_APPROVAL`,
+        approved by the decider. Without an approval: `workflow_approval_required`;
+        with one that fails those tests: `approval_not_valid`.
       operationId: activateDelegationIam
       parameters:
         - $ref: '#/components/parameters/TenantId'
@@ -1084,7 +1373,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
-          description: '`approval_not_segregated`, `delegator_lacks_authority`, `delegator_exceeds_limit`, `sod_conflict` or `forbidden`.'
+          description: '`approval_not_segregated`, `delegator_lacks_authority`, `delegator_exceeds_limit`, `sod_conflict`, `workflow_approval_required`, `approval_not_valid` or `forbidden`.'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1262,6 +1551,277 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
         '503':
           $ref: '#/components/responses/Unavailable'
+
+  /v1/iam/delegations/{delegation_id}/history:
+    get:
+      tags: [delegations]
+      summary: One grant's lifecycle history
+      description: |
+        Every transition of the grant, oldest first, from the append-only
+        `delegation_history` (migration 000010): PROPOSED, ACTIVATED,
+        SUSPENDED, RESUMED, EXTENDED, REVOKED, EXPIRED — each with the version
+        it produced, the window it left, who made it and why. Read like the
+        grant itself: a party (delegator, delegate or maker) always may; anyone
+        else needs `DELEGATION_VIEW` on its entity and is otherwise answered
+        404, exactly as for an id that does not exist. Added 29 Dec 2026.
+      operationId: getDelegationHistoryIam
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/DelegationId'
+      responses:
+        '200':
+          description: The transitions, oldest first. `ETag` is the grant's current version.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/HistoryEntry' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          description: '`not_found` — no such grant, or one the caller may not read.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/iam/delegations/history:
+    get:
+      tags: [delegations]
+      summary: The register's lifecycle event log
+      description: |
+        Every transition on the grants in scope, newest first. With
+        `legal_entity_id` the caller needs `DELEGATION_VIEW` on it; without
+        one the log covers the grants the caller is delegator or delegate of.
+        Pages by keyset cursor (`X-Next-Cursor`, `Link rel=next`); `offset` is
+        refused. Added 29 Dec 2026.
+      operationId: listDelegationHistoryIam
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - { name: legal_entity_id, in: query, required: false, schema: { type: string } }
+        - name: transition
+          in: query
+          required: false
+          schema: { type: string, enum: [PROPOSED, ACTIVATED, SUSPENDED, RESUMED, EXTENDED, REVOKED, EXPIRED] }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+        - { name: cursor, in: query, required: false, schema: { type: string } }
+      responses:
+        '200':
+          description: Transitions, newest first.
+          headers:
+            X-Next-Cursor:
+              description: Present when the page is full.
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/HistoryEntry' }
+        '400':
+          description: '`unknown_transition`, `invalid_paging` or `invalid_cursor`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`forbidden` — `DELEGATION_VIEW` required on the entity.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/iam/delegations/refusals:
+    get:
+      tags: [delegations]
+      summary: Refused attempts to grant or widen authority
+      description: |
+        The durable evidence of every refusal this service decided (Doc 04
+        §6.3: "denials are as important as grants"): self-dealing, delegator
+        mismatch, a delegator lacking the authority or its limit, authority
+        held only by delegation, SoD and overlap conflicts, unsegregated
+        approvals, invalid windows and limits. With `legal_entity_id` the
+        caller needs `DELEGATION_VIEW`; without one the answer is the caller's
+        own attempts plus those that named the caller as delegator. Naming
+        another principal without an entity is 403. Newest first, keyset
+        cursor. Added 29 Dec 2026.
+      operationId: listDelegationRefusalsIam
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - { name: legal_entity_id, in: query, required: false, schema: { type: string } }
+        - name: refusal_reason
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [self_dealing, delegator_mismatch, delegator_lacks_authority, sod_conflict, overlap_conflict, invalid_window,
+                   no_create_grant, delegate_is_delegator, delegator_exceeds_limit, invalid_limit, approval_not_segregated,
+                   delegator_authority_delegated]
+        - { name: caller_principal_id, in: query, required: false, schema: { type: string } }
+        - { name: delegator_principal_id, in: query, required: false, schema: { type: string } }
+        - { name: delegate_principal_id, in: query, required: false, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+        - { name: cursor, in: query, required: false, schema: { type: string } }
+      responses:
+        '200':
+          description: Refusals, newest first.
+          headers:
+            X-Next-Cursor:
+              description: Present when the page is full.
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/RefusedEscalation' }
+        '400':
+          description: '`unknown_reason`, `invalid_paging` or `invalid_cursor`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`forbidden` — `DELEGATION_VIEW` required, or another principal named without an entity.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/iam/delegations/summary:
+    get:
+      tags: [delegations]
+      summary: The register in figures
+      description: |
+        Counted by the database from the rows `GET /v1/delegations` lists, so a
+        console need not page the register to count it. Window-aware: a grant
+        still stored ACTIVE whose window ended in the seconds before the sweep
+        is not in force. Scoped like the register. Added 29 Dec 2026.
+      operationId: getDelegationSummaryIam
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - { name: legal_entity_id, in: query, required: false, schema: { type: string } }
+        - { name: expiring_within_days, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 90, default: 7 } }
+      responses:
+        '200':
+          description: The figures.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DelegationSummary' }
+        '400':
+          description: '`invalid_horizon`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`forbidden` — `DELEGATION_VIEW` required on the entity.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/iam/delegations/{delegation_id}/request-approval:
+    post:
+      tags: [delegations]
+      summary: Open the workflow approval of an approval-bound delegation
+      description: |
+        Approval-bound delegation (Doc 03 §9.3; DA-4, 30 Dec 2026). For an action
+        type named in `APPROVAL_BOUND_ACTIONS` the grant is created PROPOSED with
+        `workflow_bound: true`. This opens a single-stage `DELEGATION_APPROVAL`
+        approval in workflow-svc (subject_type `delegation_grant`, subject_id the
+        grant), as the caller, addressed to `approver_principal_id`. The approver
+        must not be the maker, the delegator or the delegate, and must hold the
+        delegated action in their own right on the entity (checked here and again
+        at activation). The caller is the delegator, the maker or a holder of
+        `DELEGATION_ADMINISTER`; never the delegate. Records an
+        `APPROVAL_REQUESTED` history row; publishes nothing. A rejected or
+        withdrawn approval may be replaced; an open or approved one may not.
+      operationId: requestDelegationApprovalIam
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/DelegationId'
+        - $ref: '#/components/parameters/ExpectedVersion'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RequestApprovalRequest' }
+      responses:
+        '200':
+          description: Requested; the grant (still PROPOSED) with `approval_workflow_id`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DelegationGrant' }
+        '400':
+          description: '`missing_fields`, `approver_not_independent`, `invalid_expected_version` or `invalid_json`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`approval_not_segregated` (the delegate) or `forbidden`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: '`not_found`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: '`not_approval_bound`, `invalid_transition`, `approval_already_requested`, `approval_already_given`, `stale_version` or `lapsed`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: '`approver_lacks_authority` or `workflow_refused` (workflow-svc refused the approval, e.g. the approver lacks WORKFLOW_APPROVE).'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '428':
+          description: '`version_required` — no expected_version.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          description: '`approval_service_unavailable` (workflow-svc) or `authz_unavailable`; fails closed.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /v1/iam/delegations/approval-policy:
+    get:
+      tags: [delegations]
+      summary: Which action types need a workflow approval
+      description: |
+        The action types this deployment binds to a workflow approval
+        (`APPROVAL_BOUND_ACTIONS`, the governance owners' list), the rule the
+        approver meets, and whether workflow-svc is configured. Added 30 Dec 2026.
+      operationId: getDelegationApprovalPolicyIam
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+      responses:
+        '200':
+          description: The policy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApprovalPolicy' }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
 
   /healthz:
     get:
@@ -1540,11 +2100,17 @@ components:
         approval_method:
           type: string
           nullable: true
-          enum: [DELEGATOR_SELF, DELEGATOR_APPROVAL, ADMINISTRATOR_APPROVAL, LEGACY_UNRECORDED]
+          enum: [DELEGATOR_SELF, DELEGATOR_APPROVAL, ADMINISTRATOR_APPROVAL, WORKFLOW_APPROVAL, LEGACY_UNRECORDED]
+          description: '`WORKFLOW_APPROVAL`: an approval-bound grant approved in workflow-svc; `approved_by_principal_id` is the workflow''s decider.'
         suspended_by_principal_id: { type: string, nullable: true }
         suspended_at: { type: string, format: date-time, nullable: true }
         suspension_reason: { type: string, nullable: true }
         revocation_reason: { type: string, nullable: true }
+        workflow_bound:
+          type: boolean
+          description: The action type was approval-bound at creation (APPROVAL_BOUND_ACTIONS); the grant becomes ACTIVE only through an APPROVED workflow-svc approval.
+        approval_workflow_id: { type: string, format: uuid, nullable: true, description: The workflow-svc approval opened for it (request-approval). }
+        approval_workflow_approver_id: { type: string, nullable: true, description: Who that approval was sent to. }
 
     TransitionRequest:
       type: object
@@ -1564,6 +2130,91 @@ components:
         effective_from: { type: string, format: date-time }
         effective_to: { type: string, format: date-time }
         status: { $ref: '#/components/schemas/DelegationStatus' }
+
+    HistoryEntry:
+      type: object
+      description: One row of the append-only delegation_history, with the grant's scope.
+      properties:
+        history_id: { type: integer, format: int64 }
+        delegation_id: { type: string, format: uuid }
+        version: { type: integer, format: int64 }
+        transition: { type: string, enum: [PROPOSED, APPROVAL_REQUESTED, ACTIVATED, SUSPENDED, RESUMED, EXTENDED, REVOKED, EXPIRED] }
+        status: { $ref: '#/components/schemas/DelegationStatus' }
+        effective_from: { type: string, format: date-time }
+        effective_to: { type: string, format: date-time }
+        actor_principal_id: { type: string, description: 'The principal who made the change; `system:expiry` for the sweeper.' }
+        reason: { type: string, nullable: true }
+        recorded_at: { type: string, format: date-time }
+        legal_entity_id: { type: string }
+        delegator_principal_id: { type: string }
+        delegate_principal_id: { type: string }
+        action_type: { type: string }
+
+    RefusedEscalation:
+      type: object
+      description: One refused attempt to grant or widen authority (refused_escalations).
+      properties:
+        refused_id: { type: string, format: uuid }
+        tenant_id: { type: string }
+        legal_entity_id: { type: string }
+        caller_principal_id: { type: string }
+        delegator_principal_id: { type: string }
+        delegate_principal_id: { type: string }
+        action_type: { type: string }
+        effective_from: { type: string, format: date-time }
+        effective_to: { type: string, format: date-time }
+        refusal_reason: { type: string }
+        correlation_id: { type: string }
+        idempotency_key: { type: string }
+        request_id: { type: string }
+        source_channel: { type: string }
+        refused_at: { type: string, format: date-time }
+
+    DelegationSummary:
+      type: object
+      properties:
+        scope: { type: string, enum: [entity, self] }
+        legal_entity_id: { type: string }
+        as_at: { type: string, format: date-time }
+        total: { type: integer, format: int64 }
+        by_status:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+        in_force: { type: integer, format: int64, description: ACTIVE and inside its window now. }
+        scheduled: { type: integer, format: int64, description: ACTIVE with a window that has not started. }
+        expiring_soon: { type: integer, format: int64, description: In force and ending within expiring_within_days. }
+        expiring_within_days: { type: integer }
+        awaiting_approval: { type: integer, format: int64, description: PROPOSED and not lapsed. }
+        on_behalf_live: { type: integer, format: int64, description: 'Live grants made by someone other than their delegator.' }
+        capped_live: { type: integer, format: int64, description: Live grants with a monetary or quantity ceiling. }
+        refusals_30d: { type: integer, format: int64 }
+        by_action:
+          type: array
+          items:
+            type: object
+            properties:
+              action_type: { type: string }
+              in_force: { type: integer, format: int64 }
+              live: { type: integer, format: int64 }
+
+    RequestApprovalRequest:
+      type: object
+      required: [approver_principal_id, reason]
+      properties:
+        approver_principal_id:
+          type: string
+          description: Not the maker, delegator or delegate; holds the action in their own right.
+        reason: { type: string, description: Recorded in the APPROVAL_REQUESTED history row. }
+
+    ApprovalPolicy:
+      type: object
+      properties:
+        approval_bound_actions:
+          type: array
+          items: { type: string }
+        approver_rule: { type: string }
+        workflow_type: { type: string, enum: [DELEGATION_APPROVAL] }
+        workflow_available: { type: boolean }
 
     Problem:
       type: object

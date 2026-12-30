@@ -40,6 +40,16 @@ type Config struct {
 	// expired nothing at all.
 	ExpirySweepInterval time.Duration
 
+	// ApprovalBoundActions (APPROVAL_BOUND_ACTIONS, comma separated) are the
+	// action types whose delegation is approval-bound (Doc 03 §9.3, DA-4):
+	// created PROPOSED and activated only through an APPROVED workflow-svc
+	// approval. The list is the governance owners' decision, changed through
+	// the deployment's change control. Empty binds nothing.
+	ApprovalBoundActions []string
+	// WorkflowServiceURL is workflow-svc, where those approvals are opened and
+	// read (as the caller).
+	WorkflowServiceURL string
+
 	OTELExporterEndpoint string
 }
 
@@ -95,8 +105,22 @@ func Load() (*Config, error) {
 
 		ExpirySweepInterval: envDuration("EXPIRY_SWEEP_INTERVAL", 0),
 
+		ApprovalBoundActions: envList("APPROVAL_BOUND_ACTIONS"),
+		WorkflowServiceURL:   env("WORKFLOW_SERVICE_URL", "http://workflow-svc:8090"),
+
 		OTELExporterEndpoint: env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 	}, nil
+}
+
+// envList reads a comma-separated list, dropping blanks.
+func envList(key string) []string {
+	var out []string
+	for _, v := range strings.Split(os.Getenv(key), ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func env(key, def string) string {

@@ -908,6 +908,10 @@ Errors carry the GCP §16 stable class in `code`. A conflict between two equally
 **Critical Constraint**
  Delegated authority must never exceed the delegator’s own authority.
 
+*Evidence reads (added 29 Dec 2026): delegated-authority-svc serves, at `/v1/delegations` and the ZS-IAM-001 alias `/v1/iam/delegations`, `GET /{id}/history` (every transition of one grant from the append-only `delegation_history`, read like the grant: a party or `DELEGATION_VIEW`, else 404), `GET /history` (the register's event log, keyset cursor), `GET /refusals` (refused attempts from `refused_escalations`, the denial evidence Doc 04 §6.3 asks for) and `GET /summary` (counts by status, in force, expiring, awaiting approval, on-behalf, capped, per action, refusals over 30 days). Scope as the register: `legal_entity_id` + `DELEGATION_VIEW`, else the caller's own; naming another principal without an entity is 403. Live proof `deployments/scripts/e2e-delegated-authority-deps.py` (projection into authorization-svc and session ending in identity-context-svc included).*
+
+*Approval-bound (added 30 Dec 2026): the action types the deployment names in `APPROVAL_BOUND_ACTIONS` (compose: `CONTRACT_ACTIVATE`, `CONTRACT_TERMINATE`, `PAYMENT_RELEASE`, `TREASURY_TRANSFER_AUTHORIZE`, `TREASURY_TRANSFER_EXECUTE`, `BANK_ACCOUNT_CLOSE`) are delegated PROPOSED; `POST /{id}/request-approval` opens a single-stage `DELEGATION_APPROVAL` approval in workflow-svc (subject `delegation_grant`), and activation requires it APPROVED and decided by a person who is not the grant's maker, delegator or delegate and who holds the action in their own right (`WORKFLOW_APPROVAL`, migration 000014; workflow-svc down fails closed). `GET /approval-policy` names the list. On-behalf delegation needs `DELEGATION_ADMINISTER` and a second approver. Compose runs `IDENTITY_VERIFY=require` for this service: no service calls it over HTTP (authorization-svc and identity-context-svc consume its events), so a bare-header call is 401.*
+
 ## **9.4 Access Control Service**
 
 **Purpose**
