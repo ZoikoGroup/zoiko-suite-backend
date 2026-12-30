@@ -1121,13 +1121,51 @@ func (s *PgStore) FindStagesByWorkflowID(ctx context.Context, workflowInstanceID
 			}
 			stages = append(stages, st)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		return attachQuorumPools(ctx, tx, stages)
 	})
 	if err != nil {
 		s.log.Error("pg FindStagesByWorkflowID failed", zap.Error(err))
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 	return stages, nil
+}
+
+// attachQuorumPools fills QuorumApprovers on each QUORUM stage from
+// workflow_stage_quorum_approvers, in one query (none when no stage is a
+// quorum). Without it a reader of GET /v1/workflows/{id} sees a quorum stage
+// with nobody eligible and treats it as a single-approver stage (30 Dec 2026).
+func attachQuorumPools(ctx context.Context, tx pgx.Tx, stages []*domain.WorkflowStage) error {
+	byID := map[string]*domain.WorkflowStage{}
+	ids := []string{}
+	for _, st := range stages {
+		if st.StageType == domain.StageTypeQuorum {
+			byID[st.WorkflowStageID] = st
+			ids = append(ids, st.WorkflowStageID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT workflow_stage_id, approver_principal_id FROM workflow_stage_quorum_approvers
+		WHERE workflow_stage_id = ANY($1::uuid[]) ORDER BY workflow_stage_id, approver_principal_id;`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var stageID, approver string
+		if err := rows.Scan(&stageID, &approver); err != nil {
+			return err
+		}
+		if st := byID[stageID]; st != nil {
+			st.QuorumApprovers = append(st.QuorumApprovers, approver)
+		}
+	}
+	return rows.Err()
 }
 
 // FindCurrentStage returns the stage awaiting a decision. An ESCALATED

@@ -301,6 +301,46 @@ Until now an approver without platform-scope `WORKFLOW_READ` could not list the 
 - **Open** (tracker): ROLE-stage and delegate-only items are not listed in decide; due-soon skips weekends only (no
   holiday calendar).
 
+## Gap-closing live test (30 Dec 2026): emergency approval walked, quorum pool on reads
+
+The 28 Dec work left one thing unwalked: an emergency approval under a real
+break-glass session (tracker D2-6.F31). Walked live in the console on 30 Dec;
+it found one service fault and three console faults, all fixed the same day.
+
+- **Fault (service): `GET /v1/workflows/{id}` returned a QUORUM stage with no
+  `quorum_approvers`.** `FindStagesByWorkflowID` read `workflow_stages` only; the
+  pool lives in `workflow_stage_quorum_approvers` and was attached by the My Work
+  list alone. The console reads stages from this route, so it treated every
+  quorum stage as a single-approver stage: the drawer offered a plain Approve
+  (which a quorum stage refuses) and never pre-ticked QUORUM on an emergency
+  approval. Fixed with `attachQuorumPools` (one query, only when a quorum stage
+  exists). Test `TestPgStore_FindStagesByWorkflowID_CarriesTheQuorumPool` (red
+  before, green after). Store suite 103/0; every other package green.
+- **Console:** the emergency form and Withdraw were unmounted when their own
+  success closed the workflow, so their result ("A review task was filed on the
+  Work Queue tab" / "Cancelled") was never shown; both now stay mounted and
+  show only the result once closed. Task commands were keyed by `row_version`,
+  so Claim/Release lost their result on refresh; a completed task's card
+  vanished without a word (now: "Task … is no longer open").
+
+Evidence (30 Dec): console walk 25/0: break-glass requested by admin@ and
+approved by legal.counsel@ in /admin/authorization; a random session id refused
+in words; emergency approval of a 2-of-2 quorum stage from a published
+emergency-allowed definition → APPROVED, `emergency_approvals` row (QUORUM,
+incident), transition basis `break_glass:session=…`, EMERGENCY_REVIEW task;
+admin@ (the approver) refused completing it; legal.counsel@ completed it
+UPHELD; session revoked; Withdraw by the requester → CANCELLED. Quorum voting
+from the drawer 8/0 (two votes → APPROVED). Regression: e2e-my-work 29/0, ops
+probe 24/0, feature probe 236/0. Image from host binaries over
+`deployments-workflow-svc:latest`, rollback `:pre-30dec`.
+
+Withdraw for cfo@ (the demo requester) on entity 2222: cfo@ held WORKFLOW_FULL
+on f001 only, so it was refused. The user approved a narrow grant on 30 Dec:
+`seed-demo-rbac.ps1` role WORKFLOW_REQUESTER (5eed…a060, WORKFLOW_CANCEL only,
+entity 2222) for cfo@. Verified live: cfo@ withdraws their own request (200
+CANCELLED), cancelling admin@'s is 403 (needs WORKFLOW_ADMINISTER); cfo@ still
+holds neither WORKFLOW_ADMINISTER nor WORKFLOW_APPROVE there; console cookie 2314 B.
+
 ## Operator repair and emergency approval routed (28 Dec 2026, tracker D2-6.F30 / F31)
 
 000026 had added the tables and store code for WF-S24 / WF-S25, but no route reached them and the code could
