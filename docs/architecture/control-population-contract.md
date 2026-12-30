@@ -381,6 +381,25 @@ Required param `leg` = `source` | `target`. `legal_entity_id` is the entity the 
 | `date` | `created_at::date` (UTC) |
 | `attributes` | `intercompany_entry_id`, `match_status`, `leg`, `counterparty_entity_id`, `source_journal_id`, `target_journal_id` (empty if none) |
 
+**Correction records (TR-05d2, intercompany SPEC_DEVIATIONS B17).** A paired correction of an entry adds records to
+the same population, so a correction journal reconciles against its GL counterpart like the original did:
+
+| Field | Recorded leg | Pending leg |
+|---|---|---|
+| when | that side's correction journal is recorded | the **other** side's leg is recorded and this one is not (target side: only once the entry has a `target_journal_id`) |
+| `record_id` | `<correction_id>:<leg>` | `<correction_id>:<leg>` (the same id: the record turns from pending to recorded) |
+| `reference` | the correction journal id | `correction:<correction_id>`, which no GL journal carries, so it stays a break (and blocks a close gated on this population, FIN-CTRL-014) until this side books |
+| `amount` | **negative** corrected principal (source: `principal`; target: `counterparty_principal`) | the same negative principal |
+| `currency` | the leg's currency (source: `currency_code`; target: `counterparty_currency_code`) | the same |
+| `date` | `recorded_at::date` (UTC) | the correction's `created_at::date` (UTC) |
+| `attributes` | as above (the entry's), plus `correction_id` and `correction_status` = `RECORDED` | plus `correction_id` and `correction_status` = `PENDING` |
+
+A correction opened with neither leg booked moves nothing in either ledger, so it adds no record; it is in the
+service's recovery queue (`GET /v1/intercompany/corrections?legal_entity_id=&status=INCOMPLETE`). Watermark and
+`declared_totals` include correction records (totals are signed). Known gap, unchanged here: an entry's own
+target-leg record carries the entry `amount`/`currency_code`, not the counterparty side, so a cross-currency
+entry's target leg cannot reconcile against FIN-CTRL-015; correction records already use the counterparty side.
+
 ### general-ledger-svc — `journal-account-totals`, `trial-balance`
 
 `journal-account-totals` — required params `account_codes` (1–20) and `normal_balance` (`DEBIT`|`CREDIT`);
@@ -766,8 +785,9 @@ tested, not its authority.
 `period_id`): one record per bank account of the entity, every status. `record_id` = `reference` = `bank_account_id`,
 `amount` 0, `currency` `XXX`, `date` = creation date. `attributes`: `account_status`, `account_currency`, `account_type`,
 `ownership_verified`, `verified_by`, `created_by` and `ownership_gap`, computed in SQL, first match wins:
-`OWNERSHIP_UNVERIFIED` (ACTIVE or SUSPENDED with no current, non-superseded ownership evidence) or `SELF_VERIFIED` (the
-current evidence was recorded by the principal who created the account); empty otherwise, including DRAFT,
+`OWNERSHIP_UNVERIFIED` (ACTIVE or SUSPENDED with no current, non-superseded ownership evidence), `CREATOR_UNKNOWN`
+(verified, but the account has no recorded creator, so the verifier's independence cannot be shown; treasury TR-12) or
+`SELF_VERIFIED` (the current evidence was recorded by the principal who created the account); empty otherwise, including DRAFT,
 PENDING_VERIFICATION and CLOSED accounts. Strict privacy: no account number, bank identifier, branch or name is exposed.
 Watermark `tr2:n=<count>;md5=<digest>`. **Not covered:** the account-to-ledger-cash-account link, because nothing maps a
 bank account to its GL cash account.

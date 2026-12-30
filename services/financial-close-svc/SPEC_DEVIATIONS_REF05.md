@@ -158,7 +158,9 @@ A close now needs GL's `POST /v1/period-seals` to succeed (`GL_PERIOD_SEAL`
 for the closing principal; `GL_PERIOD_REOPEN` for reopen); if it cannot, the
 close fails closed (503 `close_failed`). A period hard-closed directly in
 accounting-period-svc, bypassing this service, is not sealed in GL; closes go
-through financial-close-svc.
+through financial-close-svc. Once REF-05 has accepted a close, a later local
+failure keeps the seal (B30, tracker PC-01). A replay of an APPROVED workflow ref
+straight to REF-05 is tracker XC-14.
 
 Tests: `internal/config/config_kernel_test.go`
 (`TestKernelCloseFlags`, `TestAuthoritativePeriodsRequireTheKernelSeal`); the

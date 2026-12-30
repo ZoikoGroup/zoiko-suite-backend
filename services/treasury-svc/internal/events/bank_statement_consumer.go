@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,6 +46,10 @@ const (
 	legacyBankStatementAcceptedType = "banking.statement.accepted"
 )
 
+// noBankAccountRef is the result of a statement of a connection with no treasury bank account: processed, nothing
+// recorded, no position to recalculate.
+const noBankAccountRef = "no-bank-account"
+
 // ConsumerName is the stable inbox consumer name — renaming it forgets
 // every receipt, so a redelivery after a rename would be reprocessed.
 const ConsumerName = "treasury-svc.bank-statement-accepted"
@@ -59,6 +64,9 @@ const systemActorID = "system:treasury-svc:bank-statement-accepted-consumer"
 // the real cash_balances row that replaces the dead 0.00 placeholder.
 type CashBalanceWriter interface {
 	CreateCashBalanceInTx(ctx context.Context, tx pgx.Tx, bal *domain.CashBalance) error
+	// BankAccountInTx reads the BNK-01 account the statement names, in the same transaction; nil when the tenant has no
+	// such account.
+	BankAccountInTx(ctx context.Context, tx pgx.Tx, tenantID, bankAccountID string) (*domain.BankAccount, error)
 }
 
 // Recalculator is the best-effort, outside-the-inbox-transaction step:
@@ -115,18 +123,20 @@ type envelopeWire struct {
 
 // bankStatementAcceptedPayload mirrors banking-connector-svc's
 // domain.BankStatementAcceptedEvent exactly (internal/domain/bnk0304.go
-// there) — the event's own data payload.
+// there) — the event's own data payload. The balances are exact decimals
+// there (exact.Decimal, a bare JSON number of the statement's own digits) and
+// are read exactly here, never through float64 (tracker XC-06).
 type bankStatementAcceptedPayload struct {
-	StatementID    string    `json:"statement_id"`
-	ConnectionID   string    `json:"connection_id"`
-	TenantID       string    `json:"tenant_id"`
-	LegalEntityID  string    `json:"legal_entity_id"`
-	BankAccountID  string    `json:"bank_account_id"`
-	ClosingBalance float64   `json:"closing_balance"`
-	OpeningBalance float64   `json:"opening_balance"`
-	Currency       string    `json:"currency"`
-	StatementDate  time.Time `json:"statement_date"`
-	AcceptedAt     time.Time `json:"accepted_at"`
+	StatementID    string         `json:"statement_id"`
+	ConnectionID   string         `json:"connection_id"`
+	TenantID       string         `json:"tenant_id"`
+	LegalEntityID  string         `json:"legal_entity_id"`
+	BankAccountID  string         `json:"bank_account_id"`
+	ClosingBalance domain.Decimal `json:"closing_balance"`
+	OpeningBalance domain.Decimal `json:"opening_balance"`
+	Currency       string         `json:"currency"`
+	StatementDate  time.Time      `json:"statement_date"`
+	AcceptedAt     time.Time      `json:"accepted_at"`
 }
 
 // Run consumes until ctx is cancelled. A broker that is absent or
@@ -230,21 +240,23 @@ func (c *BankStatementConsumer) Handle(ctx context.Context, raw []byte) error {
 		return nil
 	}
 
+	// A payload that cannot be read (an amount that is not a decimal, say) is quarantined through the inbox, not
+	// dropped: the event is recorded and held for repair (tracker XC-06).
 	var payload bankStatementAcceptedPayload
-	if err := json.Unmarshal(env.Data, &payload); err != nil {
-		c.log.Error("bank-statement-accepted consumer: undecodable payload — dropped", zap.Error(err))
-		return nil
-	}
+	decodeErr := json.Unmarshal(env.Data, &payload)
 	correlationID := first(env.CorrelationID, env.LegacyCorr)
 
 	for attempt := 1; attempt <= maxInProcessAttempts; attempt++ {
 		res, err := c.proc.Process(ctx, msg, func(hctx context.Context, tx pgx.Tx, _ inbox.Receipt) (string, error) {
-			return c.apply(hctx, tx, payload)
+			if decodeErr != nil {
+				return "", inbox.Poison(fmt.Errorf("undecodable payload: %w", decodeErr))
+			}
+			return c.apply(hctx, tx, msg.TenantID, payload)
 		})
 		switch {
 		case err == nil:
 			c.logOutcome(msg, res)
-			if res.Outcome == inbox.Processed {
+			if res.Outcome == inbox.Processed && res.ResultRef != noBankAccountRef {
 				// Best-effort recalculation: outside the inbox transaction
 				// (it is not itself an inbox-safe effect — it calls out to
 				// accounts-payable-svc/obligations-svc), and its failure
@@ -290,9 +302,43 @@ func (c *BankStatementConsumer) logOutcome(msg inbox.Message, res inbox.Result) 
 // StatementDate — never time.Now() — because freshness
 // (domain.CashPositionStale) must be judged against when the SOURCE data
 // is from, not when this consumer happened to process it.
-func (c *BankStatementConsumer) apply(ctx context.Context, tx pgx.Tx, p bankStatementAcceptedPayload) (string, error) {
-	if p.BankAccountID == "" || p.TenantID == "" {
-		return "", inbox.Poison(errors.New("event names no bank_account_id/tenant_id"))
+//
+// The statement becomes the account's balance only if it is the account's (tracker TR-01): the account must exist for
+// the tenant, under the statement's legal entity, in the statement's currency. Anything else is quarantined for repair
+// (fail closed, evidence kept): a balance in another currency would be summed into the position as if it were the
+// account's own, and one under another entity would move that entity's cash.
+func (c *BankStatementConsumer) apply(ctx context.Context, tx pgx.Tx, envelopeTenant string, p bankStatementAcceptedPayload) (string, error) {
+	if p.TenantID == "" || p.TenantID != envelopeTenant {
+		return "", inbox.Poison(fmt.Errorf("payload tenant %q is not the event's tenant %q", p.TenantID, envelopeTenant))
+	}
+	if p.BankAccountID == "" {
+		// BNK-02: a connection need not be linked to a BNK-01 account. Its statements are bank evidence, but not a
+		// treasury account's balance: nothing to record, and nothing to repair.
+		c.log.Info("bank-statement-accepted consumer: statement of a connection with no treasury bank account — no balance recorded",
+			zap.String("statement_id", p.StatementID), zap.String("connection_id", p.ConnectionID))
+		return noBankAccountRef, nil
+	}
+	acct, err := c.balances.BankAccountInTx(ctx, tx, p.TenantID, p.BankAccountID)
+	if err != nil {
+		return "", fmt.Errorf("read bank account: %w", err)
+	}
+	switch {
+	case acct == nil:
+		return "", inbox.Poison(fmt.Errorf("bank account %s is not registered in treasury for this tenant", p.BankAccountID))
+	case acct.LegalEntityID != p.LegalEntityID:
+		return "", inbox.Poison(fmt.Errorf("statement %s names legal entity %s, but bank account %s belongs to %s",
+			p.StatementID, p.LegalEntityID, p.BankAccountID, acct.LegalEntityID))
+	case !strings.EqualFold(acct.CurrencyCode, p.Currency):
+		return "", inbox.Poison(fmt.Errorf("statement %s is in %s, but bank account %s is held in %s",
+			p.StatementID, p.Currency, p.BankAccountID, acct.CurrencyCode))
+	}
+	// The closing balance is recorded exactly or not at all: NUMERIC(20,4) would round a fifth decimal on insert, and
+	// a statement with no closing balance is not a zero balance (tracker XC-06).
+	if p.ClosingBalance == "" {
+		return "", inbox.Poison(fmt.Errorf("statement %s carries no closing balance", p.StatementID))
+	}
+	if _, err := domain.ValidateMoney(p.ClosingBalance); err != nil {
+		return "", inbox.Poison(fmt.Errorf("statement %s closing balance %s cannot be held exactly: %w", p.StatementID, p.ClosingBalance, err))
 	}
 	bal := newCashBalance(p)
 	if err := c.balances.CreateCashBalanceInTx(ctx, tx, bal); err != nil {
@@ -329,7 +375,7 @@ func (c *BankStatementConsumer) recalculate(ctx context.Context, p bankStatement
 // separate available-vs-ledger split, so there is no second real number
 // to put in AvailableBalance instead of repeating it.
 func newCashBalance(p bankStatementAcceptedPayload) *domain.CashBalance {
-	closing := domain.Decimal(fmt.Sprintf("%.4f", p.ClosingBalance))
+	closing := p.ClosingBalance
 	return &domain.CashBalance{
 		BalanceID:        uuid.New().String(),
 		TenantID:         p.TenantID,

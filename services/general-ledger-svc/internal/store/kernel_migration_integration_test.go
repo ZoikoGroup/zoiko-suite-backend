@@ -1,6 +1,8 @@
 package store_test
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -379,5 +381,91 @@ func TestSixWorkersPostingTheSameApprovedBatchCreateOneJournal(t *testing.T) {
 	}
 	if n := m.count(t, `SELECT count(*) FROM ledger_entries WHERE tenant_id = $1::uuid AND book_id = 'STAT'`, m.tenant); n != 5 {
 		t.Fatalf("five ledger entries, not a multiple: %d", n)
+	}
+}
+
+// ACC-17 MigrationReconciliationFailed (tracker PC-03i): a reconciliation that finds a break publishes
+// kernel.migration-batch.break-raised under its published contract. The batch stays POSTED with no evidence frozen and
+// reconciles once the break is resolved. Every migration-batch fact is emitted here, so each one's schema is exercised:
+// before PC-03i no test reached a break, so the event had no schema and nothing noticed.
+func TestAMigrationBreakIsPublishedUnderItsContract(t *testing.T) {
+	m := migSetup(t)
+	id := m.mustStage(t, m.openingBody("OB-BREAK"))
+	m.approved(t, id)
+	if st, b := m.step(id, "post", "migration-poster", nil); st != 201 {
+		t.Fatalf("post: %d %v", st, b)
+	}
+	// Fixture: the subledger's AR control total stops agreeing with the 120.00 the ledger holds, then agrees again.
+	setAR := func(total string) {
+		t.Helper()
+		if err := m.exec(`ALTER TABLE migration_batches DISABLE TRIGGER migration_batches_guard_trg`); err != nil {
+			t.Fatal(err)
+		}
+		defer m.exec(`ALTER TABLE migration_batches ENABLE TRIGGER migration_batches_guard_trg`) //nolint:errcheck // fixture
+		if err := m.exec(`UPDATE migration_batches SET control_totals = jsonb_set(control_totals, '{AR,total}', to_jsonb($2::text)) WHERE batch_id = $1::uuid`, id, total); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events := func(fact string) []map[string]any {
+		t.Helper()
+		rows, err := m.admin.Query(context.Background(), `SELECT tenant_id, payload FROM eventing_outbox WHERE event_type = $1 AND aggregate_id = $2`,
+			"com.zoikosuite.accounting.kernel.migration-batch."+fact, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []map[string]any
+		for rows.Next() {
+			var tenant string
+			var payload []byte
+			if err := rows.Scan(&tenant, &payload); err != nil {
+				t.Fatal(err)
+			}
+			var env struct {
+				Data map[string]any `json:"data"`
+			}
+			if err := json.Unmarshal(payload, &env); err != nil || tenant != m.tenant {
+				t.Fatalf("%s event: tenant %s, %v", fact, tenant, err)
+			}
+			out = append(out, env.Data)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	setAR("130.00")
+	st, brk := m.step(id, "reconcile", "migration-poster", nil)
+	rec, _ := brk["reconciliation"].(map[string]any)
+	if st != 200 || brk["status"] != "POSTED" || rec["status"] != "BREAK" || len(rec["differences"].([]any)) != 1 {
+		t.Fatalf("a break: %d %v", st, brk)
+	}
+	raised := events("break-raised")
+	if len(raised) != 1 || raised[0]["status"] != "BREAK" || raised[0]["differences"] != 1.0 || raised[0]["evidence_hash"] != "" ||
+		raised[0]["batch_id"] != id || raised[0]["batch_code"] != "OB-BREAK" || raised[0]["legal_entity_id"] != m.entity {
+		t.Fatalf("break-raised: %v", raised)
+	}
+	if n := len(events("reconciled")); n != 0 {
+		t.Fatalf("a break published %d reconciled", n)
+	}
+
+	setAR("120.00")
+	if st, b := m.step(id, "reconcile", "migration-poster", nil); st != 200 || b["status"] != "RECONCILED" || len(b["evidence_hash"].(string)) != 64 {
+		t.Fatalf("reconcile after the break is resolved: %d %v", st, b)
+	}
+	if done := events("reconciled"); len(done) != 1 || len(events("break-raised")) != 1 || len(done[0]["evidence_hash"].(string)) != 64 {
+		t.Fatalf("reconciled: %v", done)
+	}
+
+	withdrawn := m.mustStage(t, m.openingBody("OB-WITHDRAWN"))
+	if st, b := m.step(withdrawn, "cancel", "preparer", map[string]any{"reason": "extract superseded"}); st != 200 {
+		t.Fatalf("cancel: %d %v", st, b)
+	}
+	seen := assertEventsMatchSchemas(t, m.admin, "com.zoikosuite.accounting.kernel.migration-batch.")
+	for _, fact := range []string{"staged", "validated", "approved", "posted", "reconciled", "break-raised", "cancelled"} {
+		if seen["com.zoikosuite.accounting.kernel.migration-batch."+fact] == 0 {
+			t.Errorf("migration-batch.%s was never emitted, so its schema is untested", fact)
+		}
 	}
 }

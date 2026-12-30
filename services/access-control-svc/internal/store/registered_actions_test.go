@@ -245,6 +245,58 @@ var registeredActionMigrations = []struct {
 	{"000071_register_privacy_propagation_record", "privacy-consent-svc", map[string]string{
 		"PRIVACY_PROPAGATION_RECORD": "STANDARD",
 	}},
+	{"000072_register_treasury_fx_scenario_run", "treasury-svc", map[string]string{
+		"TREASURY_FX_SCENARIO_RUN": "STANDARD",
+	}},
+	{"000073_register_bank_account_sensitive_read", "treasury-svc", map[string]string{
+		"BANK_ACCOUNT_SENSITIVE_READ": "HIGH",
+	}},
+	{"000074_register_treasury_restricted_cash", "treasury-svc", map[string]string{
+		"TREASURY_RESTRICTED_CASH_READ": "HIGH",
+		"TREASURY_RESTRICTION_MANAGE":   "STANDARD",
+		"TREASURY_RESTRICTION_APPROVE":  "HIGH",
+	}},
+	{"000077_register_treasury_fee_policies", "treasury-svc", map[string]string{
+		"TREASURY_FEE_POLICY_MANAGE":  "STANDARD",
+		"TREASURY_FEE_POLICY_APPROVE": "HIGH",
+	}},
+	{"000078_register_close_gate_modes", "financial-close-svc", map[string]string{
+		"CLOSE_GATE_MODE_MANAGE":  "STANDARD",
+		"CLOSE_GATE_MODE_APPROVE": "HIGH",
+		"CLOSE_GATE_MODE_VIEW":    "STANDARD",
+	}},
+	{"000079_register_intercompany_entry_correct", "intercompany-accounting-svc", map[string]string{
+		"INTERCOMPANY_ENTRY_CORRECT": "HIGH",
+	}},
+	{"000080_register_treasury_return_correct", "treasury-svc", map[string]string{
+		"TREASURY_RETURN_CORRECT": "HIGH",
+	}},
+	{"000081_register_gl_treasury_return_correct", "general-ledger-svc", map[string]string{
+		"GL_TREASURY_RETURN_CORRECT": "HIGH",
+	}},
+	{"000082_register_intercompany_treasury_return_correct", "intercompany-accounting-svc", map[string]string{
+		"INTERCOMPANY_TREASURY_RETURN_CORRECT": "HIGH",
+	}},
+	{"000083_register_gl_treasury_transfer_post", "general-ledger-svc", map[string]string{
+		"GL_TREASURY_TRANSFER_POST": "HIGH",
+	}},
+	{"000084_register_intercompany_treasury_transfer_pair", "intercompany-accounting-svc", map[string]string{
+		"INTERCOMPANY_TREASURY_TRANSFER_PAIR": "HIGH",
+	}},
+	{"000085_register_banking_rail_calendar_actions", "banking-connector-svc", map[string]string{
+		"BANKING_RAIL_CALENDAR_MANAGE":  "STANDARD",
+		"BANKING_RAIL_CALENDAR_APPROVE": "HIGH",
+		"BANKING_RAIL_CALENDAR_READ":    "STANDARD",
+	}},
+	{"000076_register_treasury_transfer_types", "treasury-svc", map[string]string{
+		"TREASURY_TRANSFER_TYPE_MANAGE":  "STANDARD",
+		"TREASURY_TRANSFER_TYPE_APPROVE": "HIGH",
+	}},
+	{"000075_register_payment_attempt_actions", "payment-initiation-adapter-svc", map[string]string{
+		"PAYMENT_ATTEMPT_READ":     "STANDARD",
+		"PAYMENT_ATTEMPT_RESOLVE":  "HIGH",
+		"PAYMENT_CANCEL_PRESUBMIT": "STANDARD",
+	}},
 	{"000070_register_legal_hold_approve", "retention-registry-svc", map[string]string{
 		"LEGAL_HOLD_APPROVE": "STANDARD",
 	}},

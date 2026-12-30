@@ -51,6 +51,7 @@ channels:
           - $ref: '#/components/messages/JournalWithdrawn'
           - $ref: '#/components/messages/JournalPosted'
           - $ref: '#/components/messages/JournalReversed'
+          - $ref: '#/components/messages/JournalAdjusted'
           - $ref: '#/components/messages/AccountingEventAccepted'
           - $ref: '#/components/messages/AccountingEventRejected'
           - $ref: '#/components/messages/PostingExceptionRaised'
@@ -101,6 +102,8 @@ channels:
           - $ref: '#/components/messages/MigrationBatchApproved'
           - $ref: '#/components/messages/MigrationBatchCancelled'
           - $ref: '#/components/messages/MigrationBatchPosted'
+          - $ref: '#/components/messages/MigrationBatchReconciled'
+          - $ref: '#/components/messages/MigrationBatchBreakRaised'
 
 components:
   messages:
@@ -239,6 +242,45 @@ components:
                 properties:
                   journal_id: {type: string}
                   reversing_journal_id: {type: string}
+    JournalAdjusted:
+      name: JournalAdjusted
+      title: com.zoikosuite.accounting.journal.adjusted
+      summary: 'A linked correction of a posted journal was posted (tracker TR-05d1, SPEC_DEVIATIONS B34). The aggregate is the
+        ORIGINAL journal, which stays posted; the correcting journal raises its own journal.posted in the same transaction.
+        allocations say how much of each original line each correcting line reverses.'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              type: {const: com.zoikosuite.accounting.journal.adjusted}
+              data:
+                type: object
+                required: [journal_id, correction_journal_id, correction_type, correction_reason, evidence_ref, source_event_id, currency_code, allocations]
+                properties:
+                  journal_id: {type: string}
+                  correction_journal_id: {type: string}
+                  correction_type: {type: string, enum: [EXACT_REVERSAL, ADJUSTMENT]}
+                  correction_reason: {type: string}
+                  evidence_ref: {type: string}
+                  source_event_id: {type: string}
+                  currency_code: {type: string}
+                  allocations:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        original_line_id: {type: string}
+                        correction_line_id: {type: string}
+                        amount: {type: string}
+                  accountable_actor_id:
+                    type: string
+                    description: 'The person accountable for the correction (TR-05d4b, ZS-FIN-CTO-003 Q12): the poster, or the
+                      person a workload named. Absent on events emitted before TR-05d4b.'
+                  created_by_workload:
+                    type: string
+                    description: 'The workload that posted the correction under its own identity (e.g. treasury-svc); absent
+                      when a person posted it.'
     AccountingEventAccepted:
       name: AccountingEventAccepted
       title: com.zoikosuite.accounting.kernel.event.registered
@@ -608,6 +650,7 @@ components:
       name: TrialBalanceGenerated
       title: com.zoikosuite.accounting.kernel.trial-balance.generated
       summary: 'A trial balance dataset was generated at an explicit ledger watermark.'
+      description: 'Raised once per Idempotency-Key of POST /v1/trial-balance/compile: a replayed compile returns the stored dataset and raises nothing (tracker ID-13).'
       payload:
         allOf:
           - $ref: '#/components/schemas/Envelope'
@@ -713,6 +756,9 @@ components:
       name: PeriodReopened
       title: com.zoikosuite.accounting.kernel.period.reopened
       summary: 'A sealed period was reopened under named authority.'
+      description: |
+        Raised once per reopen. The reopen is bound to its Idempotency-Key (tracker ID-14): a retried request, even one delivered
+        after the period was sealed again, replays and raises nothing.
       payload:
         allOf:
           - $ref: '#/components/schemas/Envelope'
@@ -731,6 +777,9 @@ components:
       name: PeriodResealed
       title: com.zoikosuite.accounting.kernel.period.resealed
       summary: 'A reopened period was sealed again.'
+      description: |
+        Raised once per re-seal. The re-seal is bound to its Idempotency-Key (tracker ID-14): a retried request, even one delivered
+        after a new reopen, replays and raises nothing.
       payload:
         allOf:
           - $ref: '#/components/schemas/Envelope'
@@ -1185,6 +1234,50 @@ components:
                   journal_number: {type: string}
                   line_count: {type: integer}
                   lines_hash: {type: string}
+    MigrationBatchReconciled:
+      name: MigrationBatchReconciled
+      title: com.zoikosuite.accounting.kernel.migration-batch.reconciled
+      summary: 'A posted batch reconciled to its source trial balance and subledger control totals; its evidence is frozen under evidence_hash.'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              type: {const: com.zoikosuite.accounting.kernel.migration-batch.reconciled}
+              data:
+                type: object
+                properties:
+                  batch_id: {type: string}
+                  batch_code: {type: string}
+                  legal_entity_id: {type: string}
+                  book_id: {type: string}
+                  batch_kind: {type: string}
+                  cutover_date: {type: string, format: date}
+                  status: {type: string, const: MATCHED}
+                  differences: {type: integer}
+                  evidence_hash: {type: string}
+    MigrationBatchBreakRaised:
+      name: MigrationBatchBreakRaised
+      title: com.zoikosuite.accounting.kernel.migration-batch.break-raised
+      summary: 'Reconciling a posted batch found differences (ACC-17 MigrationReconciliationFailed); the batch stays POSTED until it is reconciled again and no evidence is frozen.'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              type: {const: com.zoikosuite.accounting.kernel.migration-batch.break-raised}
+              data:
+                type: object
+                properties:
+                  batch_id: {type: string}
+                  batch_code: {type: string}
+                  legal_entity_id: {type: string}
+                  book_id: {type: string}
+                  batch_kind: {type: string}
+                  cutover_date: {type: string, format: date}
+                  status: {type: string, const: BREAK}
+                  differences: {type: integer, minimum: 1}
+                  evidence_hash: {type: string, description: Always empty on a break.}
   schemas:
     Envelope:
       type: object

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"zoiko.io/banking-connector-svc/internal/middleware"
 )
 
 // ErrAuthzServiceUnavailable is returned when authorization-svc cannot be
@@ -91,15 +93,22 @@ type authorizeResponse struct {
 // CheckAllowed asks authorization-svc whether principalID may perform
 // actionType within legalEntityID. It fails closed: any transport error,
 // non-200 status, or undecodable body is treated as
-// ErrAuthzServiceUnavailable, never as an implicit grant.
+// ErrAuthzServiceUnavailable, never as an implicit grant. A 403 is
+// authorization-svc refusing the question itself (the legal entity is outside
+// the caller's tenant): a denial.
+//
+// The question names the caller's verified tenant. At PLATFORM scope
+// authorization-svc has no entity to resolve one from, and without it cannot
+// evaluate the tenant's authority limits for an approval, so it answers 503.
 func (c *Client) CheckAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error {
-	key := principalID + "|" + legalEntityID + "|" + actionType
+	tenantID := middleware.GetTenantID(ctx)
+	key := tenantID + "|" + principalID + "|" + legalEntityID + "|" + actionType
 
 	if decision, hit := c.lookupCache(key); hit {
 		return decision
 	}
 
-	err := c.checkAllowedLive(ctx, principalID, legalEntityID, actionType)
+	err := c.checkAllowedLive(ctx, tenantID, principalID, legalEntityID, actionType)
 
 	// Cache the decision itself (GRANTED or DENIED), never an unavailable
 	// outcome — see the doc comment on decisionCacheTTL.
@@ -149,7 +158,7 @@ func (c *Client) storeCache(key string, decision error) {
 }
 
 // checkAllowedLive is the real, uncached call to authorization-svc.
-func (c *Client) checkAllowedLive(ctx context.Context, principalID, legalEntityID, actionType string) error {
+func (c *Client) checkAllowedLive(ctx context.Context, tenantID, principalID, legalEntityID, actionType string) error {
 	body, err := json.Marshal(authorizeRequest{
 		PrincipalID:   principalID,
 		LegalEntityID: legalEntityID,
@@ -164,6 +173,9 @@ func (c *Client) checkAllowedLive(ctx context.Context, principalID, legalEntityI
 		return ErrAuthzServiceUnavailable
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tenantID != "" {
+		req.Header.Set("X-Tenant-Id", tenantID)
+	}
 
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -171,6 +183,9 @@ func (c *Client) checkAllowedLive(ctx context.Context, principalID, legalEntityI
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusForbidden {
+		return ErrAuthorizationDenied
+	}
 	if resp.StatusCode != http.StatusOK {
 		return ErrAuthzServiceUnavailable
 	}

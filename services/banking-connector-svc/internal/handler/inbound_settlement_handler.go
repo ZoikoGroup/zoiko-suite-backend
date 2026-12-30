@@ -44,15 +44,23 @@ func RegisterInboundSettlementRoutes(r chi.Router, h *Handler, st store.InboundS
 func (h *InboundSettlementHandler) writeSettlementErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrTransactionNotFound):
-		writeError(w, http.StatusNotFound, "canonical transaction not found")
+		writeErrorCode(w, http.StatusNotFound, "transaction_not_found", "canonical transaction not found")
 	case errors.Is(err, domain.ErrSettlementNotFound):
-		writeError(w, http.StatusNotFound, "inbound settlement not found")
-	case errors.Is(err, domain.ErrSettlementNotFinal), errors.Is(err, domain.ErrSettlementConflict), errors.Is(err, domain.ErrSettlementNotReversible):
-		writeError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, domain.ErrSettlementNotACredit), errors.Is(err, domain.ErrSettlementClassification), errors.Is(err, domain.ErrSettlementInvalid):
-		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		writeErrorCode(w, http.StatusNotFound, "settlement_not_found", "inbound settlement not found")
+	case errors.Is(err, domain.ErrSettlementNotFinal):
+		writeErrorCode(w, http.StatusConflict, "transaction_not_final", err.Error())
+	case errors.Is(err, domain.ErrSettlementConflict):
+		writeErrorCode(w, http.StatusConflict, "settlement_conflict", err.Error())
+	case errors.Is(err, domain.ErrSettlementNotReversible):
+		writeErrorCode(w, http.StatusConflict, "settlement_not_reversible", err.Error())
+	case errors.Is(err, domain.ErrSettlementNotACredit):
+		writeErrorCode(w, http.StatusUnprocessableEntity, "settlement_not_a_credit", err.Error())
+	case errors.Is(err, domain.ErrSettlementClassification):
+		writeErrorCode(w, http.StatusUnprocessableEntity, "settlement_classification_invalid", err.Error())
+	case errors.Is(err, domain.ErrSettlementInvalid):
+		writeErrorCode(w, http.StatusUnprocessableEntity, "settlement_invalid", err.Error())
 	case errors.Is(err, domain.ErrSettlementSelfReversal):
-		writeError(w, http.StatusForbidden, err.Error())
+		writeErrorCode(w, http.StatusForbidden, "self_reversal_forbidden", err.Error())
 	default:
 		h.logger.Error("inbound settlement operation failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "inbound settlement operation failed")
@@ -73,7 +81,7 @@ func (h *InboundSettlementHandler) Confirm(w http.ResponseWriter, r *http.Reques
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -144,7 +152,7 @@ func (h *InboundSettlementHandler) Reverse(w http.ResponseWriter, r *http.Reques
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)

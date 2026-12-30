@@ -119,6 +119,63 @@ func TestClaimPostingExecutionForReprocess_CommittedIsNeverClaimed(t *testing.T)
 	assert.False(t, ok)
 }
 
+// ID-12. COMMITTED is terminal: a late failure (a losing or stale reprocess) must not
+// overwrite it, while every other status still records a failure.
+func TestMarkPostingExecutionFailed_NeverOverwritesCommitted(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.New(pool, zap.NewNop(), store.WithEventRegion("uk"))
+	tenantID := uuid.New().String()
+	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
+	e := newFailedExecution(t, ctx, s, tenantID, nil) // SUBMITTED -> FAILED still records
+
+	journalID := uuid.NewString()
+	committedAt := time.Now().UTC().Truncate(time.Microsecond)
+	require.NoError(t, s.MarkPostingExecutionCommitted(ctx, tenantID, e.ExecutionID, journalID, committedAt))
+	require.NoError(t, s.MarkPostingExecutionFailed(ctx, tenantID, e.ExecutionID, domain.PostingExecutionStatusFailed, "late loser"))
+	require.NoError(t, s.MarkPostingExecutionFailed(ctx, tenantID, e.ExecutionID, domain.PostingExecutionStatusQuarantined, "late loser"))
+
+	got, err := s.GetPostingExecution(ctx, tenantID, e.ExecutionID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.PostingExecutionStatusCommitted, got.Status)
+	assert.Nil(t, got.FailureReason)
+	require.NotNil(t, got.JournalID)
+	assert.Equal(t, journalID, *got.JournalID)
+	require.NotNil(t, got.CommittedAt)
+	assert.True(t, committedAt.Equal(*got.CommittedAt), "the commit time must stand")
+
+	// A claimed (VALIDATING) execution still fails normally.
+	other := newFailedExecution(t, ctx, s, tenantID, []byte(`{}`))
+	claimed, err := s.ClaimPostingExecutionForReprocess(ctx, tenantID, other.ExecutionID, time.Now().UTC())
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NoError(t, s.MarkPostingExecutionFailed(ctx, tenantID, other.ExecutionID, domain.PostingExecutionStatusQuarantined, "still broken"))
+	got, err = s.GetPostingExecution(ctx, tenantID, other.ExecutionID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.PostingExecutionStatusQuarantined, got.Status)
+	require.NotNil(t, got.FailureReason)
+	assert.Equal(t, "still broken", *got.FailureReason)
+}
+
+// Another tenant naming this execution's id must not fail it. The explicit tenant filter
+// is what stops it when the connection bypasses RLS (the app connects as superuser).
+func TestMarkPostingExecutionFailed_IsScopedToTheTenant(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.New(pool, zap.NewNop(), store.WithEventRegion("uk"))
+	tenantA, tenantB := uuid.New().String(), uuid.New().String()
+	ctxA := svcmiddleware.WithTenant(context.Background(), tenantA)
+	ctxB := svcmiddleware.WithTenant(context.Background(), tenantB)
+	e := newFailedExecution(t, ctxA, s, tenantA, []byte(`{}`))
+	claimed, err := s.ClaimPostingExecutionForReprocess(ctxA, tenantA, e.ExecutionID, time.Now().UTC())
+	require.NoError(t, err)
+	require.True(t, claimed)
+
+	require.NoError(t, s.MarkPostingExecutionFailed(ctxB, tenantB, e.ExecutionID, domain.PostingExecutionStatusFailed, "other tenant"))
+
+	got, err := s.GetPostingExecution(ctxA, tenantA, e.ExecutionID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.PostingExecutionStatusValidating, got.Status, "another tenant's write must not land")
+}
+
 func TestFindJournalIDsBySourceEvent(t *testing.T) {
 	pool := openTestPool(t)
 	s := store.New(pool, zap.NewNop(), store.WithEventRegion("uk"))

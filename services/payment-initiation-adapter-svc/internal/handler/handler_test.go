@@ -1,12 +1,13 @@
 package handler_test
 
 import (
-	"strings"
 	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,9 +24,21 @@ import (
 
 // ── stub authz ───────────────────────────────────────────────────────────────
 
-type stubAuthz struct{ deny bool }
+type stubAuthz struct {
+	deny bool
+	err  error // an outage of authorization-svc (tracker PY-03 failure tests)
 
-func (a *stubAuthz) CheckAllowed(_ context.Context, _, _, _ string) error {
+	mu      sync.Mutex
+	checked []string // the actions checked, in order (tracker PY-03: which permission each route requires)
+}
+
+func (a *stubAuthz) CheckAllowed(_ context.Context, _, _, action string) error {
+	a.mu.Lock()
+	a.checked = append(a.checked, action)
+	a.mu.Unlock()
+	if a.err != nil {
+		return a.err
+	}
 	if a.deny {
 		return authzpkg.ErrAuthorizationDenied
 	}
@@ -141,7 +154,7 @@ func newTestRouterWithTreasury(st *stubStore, az *stubAuthz, provider *providera
 
 func newTestRouterFull(st *stubStore, az *stubAuthz, provider *provideradapter.StubProviderAdapter, treasury *stubTreasury, authorization *stubAuthorization) chi.Router {
 	logger := zap.NewNop()
-	h := handler.New(st, az, provider, treasury, authorization, logger).WithCurrency(&stubCurrency{})
+	h := handler.New(st, az, provider, treasury, authorization, logger).WithStubProviderAllowed(true).WithCurrency(&stubCurrency{})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContext())
 	handler.RegisterRoutes(r, h)
@@ -492,14 +505,17 @@ func TestRetrySameAttempt_ReusesSameAttemptID(t *testing.T) {
 	a := prepareAttempt(t, r, newPrepareReq("idem-7", "SIMULATE_TIMEOUT-invoice-payment"))
 	doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/submit", nil, testTenant)
 
+	// ZS-FIN-CTO-003 P0 containment: the legacy path cannot ask the provider, so an unknown outcome is never resent;
+	// it is resolved from provider evidence by two people (PY-03). The attempt is left as it was.
 	w := doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/retry", nil, testTenant)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 retrying, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"unknown_outcome_requires_resolution"`) {
+		t.Fatalf("expected 409 unknown_outcome_requires_resolution, got %d: %s", w.Code, w.Body.String())
 	}
-	var retried domain.PaymentInitiationAttempt
-	_ = json.Unmarshal(w.Body.Bytes(), &retried)
-	if retried.AttemptID != a.AttemptID {
-		t.Fatalf("expected retry to reuse the SAME attempt ID, got a different one")
+	g := doRequest(r, http.MethodGet, "/bnk06/attempts/"+a.AttemptID, nil, testTenant)
+	var still domain.PaymentInitiationAttempt
+	_ = json.Unmarshal(g.Body.Bytes(), &still)
+	if still.AttemptID != a.AttemptID || still.Status != domain.StatusPendingUnknown {
+		t.Fatalf("attempt after a refused retry: %+v", still)
 	}
 }
 
@@ -529,10 +545,20 @@ func TestResolveAmbiguousSubmission(t *testing.T) {
 	a := prepareAttempt(t, r, newPrepareReq("idem-10", "SIMULATE_TIMEOUT-invoice-payment"))
 	doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/submit", nil, testTenant)
 
-	w := doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/resolve-ambiguous",
-		domain.ResolveAmbiguousRequest{ResolvedStatus: domain.StatusSubmitted, Note: "confirmed via bank statement"}, testTenant)
+	// PY-03: with its evidence and provider reference, proposed by someone other than the payment's creator and
+	// confirmed by a second person (P1).
+	w := doRequestAs(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/resolve-ambiguous",
+		domain.ResolveAmbiguousRequest{ResolvedStatus: domain.StatusSubmitted, Note: "confirmed via bank statement",
+			EvidenceRef: "statement-line:2026-12-18:17", ProviderRef: "PRV-1"}, testTenant, "principal-ops-resolver")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 proposing, got %d: %s", w.Code, w.Body.String())
+	}
+	var proposal domain.ResolutionProposal
+	_ = json.Unmarshal(w.Body.Bytes(), &proposal)
+	w = doRequestAs(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/resolution-proposals/"+proposal.ProposalID+"/confirm",
+		nil, testTenant, "principal-ops-reviewer")
 	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 resolving, got %d: %s", w.Code, w.Body.String())
+		t.Fatalf("expected 200 confirming, got %d: %s", w.Code, w.Body.String())
 	}
 	var resolved domain.PaymentInitiationAttempt
 	_ = json.Unmarshal(w.Body.Bytes(), &resolved)

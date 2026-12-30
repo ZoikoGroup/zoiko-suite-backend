@@ -30,7 +30,7 @@ func TestPgStore_SealFinancialSnapshot_RecordsTheSigningKey_RealDB(t *testing.T)
 		if err := s.CreateFinancialSnapshot(ctx, snap); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.SealFinancialSnapshot(ctx, snap.SnapshotID, "hash", "sig", kid, time.Now().UTC()); err != nil {
+		if err := s.SealFinancialSnapshot(ctx, snap.SnapshotID, "hash", "sig", kid, "sealer-1", time.Now().UTC()); err != nil {
 			t.Fatal(err)
 		}
 		got, err := s.GetFinancialSnapshot(ctx, snap.SnapshotID)

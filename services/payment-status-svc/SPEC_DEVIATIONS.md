@@ -600,3 +600,146 @@ closed in this pass. Roughly 70% of BNK-07.
   payment arrives later; an operator works them from the table. (d) A11's
   remaining half: a terminal payment's statement conflict can only be closed
   keeping its status.
+- **B15. A statement-proven settlement keeps the line's booking date, the
+  bank's value date and the line (tracker TR-05c2; CTO directives
+  ZS-FIN-CTO-002 T8, ZS-FIN-CTO-003 Q18; migration `000011`).** T8:
+  "authenticate actual debit/credit settlement evidence and value/effective
+  dates" per leg; Q18: the BNK-07 status receipt date "is not the accounting
+  or bank value date ... do not fabricate date". `UpdatedAt` is when this
+  service learned of the status, so a consumer posting on a settlement had no
+  bank date at all. Banking's `canonical-transaction.confirmed` now carries
+  the bank's value date (banking-connector B17, schema 1.1.0) when the bank
+  gave one.
+  1. *Stored once.* `payment_execution_states` gains
+     `settlement_booking_date` (the line's posted date, as a UTC calendar
+     date), `settlement_value_date` (the bank's, NULL when the bank gave
+     none; never filled from the booking date) and
+     `settlement_evidence_reference` (`bank-statement-line:<id>`, the same
+     text as the finality evidence). They are set by the line that SETTLES a
+     payment (B14) or CONFIRMS one already settled by a provider or by hand,
+     and never change: a trigger refuses any rewrite (`ZK002`) and a CHECK
+     keeps them together (the value date may stay unknown), non-blank, and
+     only on a SETTLED or RETURNED payment. A later return keeps them. The
+     finality source is not rewritten by a confirmation (B14).
+     `statement_payment_matches.value_date` keeps every decided line's value
+     date beside its `transaction_date`.
+  2. *Events.* The payment state JSON carries `SettlementBookingDate`,
+     `SettlementValueDate` and `SettlementEvidenceReference` (each **absent**,
+     never null, when unknown), so `settled`, `returned` and
+     `conflict-resolved` carry them (schemas 1.1.0, additive). A settlement a
+     line merely confirms was announced before it had dates, so the
+     confirmation emits a new event,
+     `com.zoikosuite.banking.payment-execution-state.settlement-evidenced`
+     (legacy `PAYMENT_SETTLEMENT_EVIDENCED`), once per payment, with the whole
+     state (status SETTLED). A statement settlement says it once, on
+     `settled`. Treasury's payment-status consumer reads every
+     `payment-execution-state.*` event by its state: until TR-05c3 it treats
+     this one as a repeated SETTLED (`already-completed` on a completed
+     transfer), so it is safe to deploy first.
+  3. *Malformed input.* A `value_date` that is not a calendar date written
+     `YYYY-MM-DD` breaks Banking's contract: the line is logged and skipped as
+     malformed (never guessed at, never stored), like any other invalid line.
+  4. *Evidence hash.* A dated line's facts include `value_date=<date>`; an
+     undated line hashes exactly as before, so every earlier finality-evidence
+     hash still verifies.
+  *Not here, recorded:* a provider-reported settlement has no bank dates
+  until a statement line confirms it (an authenticated provider value date is
+  PY-05's); a payment settled before `000011` has none and is not backfilled
+  (one settled by a provider or by hand gets them if a confirming line arrives
+  later). **Rollback:**
+  `000011` down is refused while any payment carries settlement evidence or
+  any match a value date (bank evidence treasury posts on); with none it drops
+  the trigger, CHECK and columns. **Deploy:** run `000011`; no configuration.
+  **Frontend:** show the settlement's booking and value dates and the
+  statement line on the payment, "not given by the bank" for an absent value
+  date. Tests: `internal/store/tr05c2_settlement_dates_test.go` (dated and
+  undated settlement: state, `settled` payload, match value date, evidence
+  hash, redelivery; manual settlement then a confirming line: dates once, the
+  new event once, a second line a conflict with nothing changed; return keeps
+  them; the trigger and CHECK with a control; `000011` down refused twice,
+  then down/up/up inside a rolled-back transaction), the consumer and domain
+  tests; every emitted event validated against its schema (contract test).
+  The store suite now also removes its embedded-Postgres runtime directory.
+  Mutation checks: 27 mutants over the date parser, the consumer, the
+  state read, the settle and confirm writes, the match row, the evidence hash,
+  the CHECK, the trigger and `000011` down; all caught (the last, dropping
+  `row_security = off` from the down, only after a test ran it as a migrator
+  that cannot bypass row security).
+
+- **B16. Every refusal is an RFC 9457 problem document; CALLBACK_REPLAYED and
+  FINAL_STATE_CONFLICT are returned (tracker TR-18b2d; Banking spec
+  ZS-SVC-E-001 §4; ZS-API-001 §12).** §4: "Stable problem types include ...
+  CALLBACK_REPLAYED, FINAL_STATE_CONFLICT ..."; BNK-07: "Authenticate,
+  replay-protect, deduplicate and correlate", "duplicate callback is
+  idempotent; conflicting provider/statement evidence raises exception rather
+  than silent overwrite". Every refusal was `{"error": <message>}` as
+  `application/json`, with no machine code.
+  1. *The document.* Every refusal (the handlers, the provider-callback
+     endpoints, unknown routes and wrong methods) is
+     `application/problem+json` with §12's members (`type`, `title`,
+     `status`, `detail`, `instance`, `code`, `request_id`, `correlation_id`,
+     `retryable`), written by `internal/problem` on the shared
+     `identity-envelope/apicontract`, as treasury (B52), bank-reconciliation
+     (B68), banking-connector (B18) and the payment adapter (B19) do.
+     `apicontract.RequestID` runs before chi's, so the response's
+     `X-Request-Id` and `request_id` are one id; `CaptureRequest` is at the
+     top of the router (not inside the tenant group), because the provider
+     webhooks sit outside it. `code` is a stable lower_snake code and the
+     legacy `error` member carries it; the sentence is `detail`. About 60
+     call sites name their code (`payment_not_found`, `store_unavailable`,
+     `segregation_of_duties`, `idempotency_key_required`/`_conflict`,
+     `invalid_finality_request`, `signature_invalid`, `invalid_resolution`,
+     `no_open_conflict`, ...); the rest are validation sentences under
+     `invalid_request`. 503s are `retryable: true`.
+  2. *The §4 types (interim, reversible: a later mapping changes only
+     `type`).* CALLBACK_REPLAYED: `outside_replay_window`, a provider callback
+     correctly signed but outside its replay window (401, never applied). A
+     duplicate inside the window is not a refusal: it stays 200
+     `"outcome":"duplicate"`, because BNK-07 makes a duplicate idempotent.
+     FINAL_STATE_CONFLICT: `final_state_conflict`, a command that contradicts
+     a governed final state (return or cancel of a SETTLED / REJECTED /
+     CANCELLED / RETURNED payment, the detail naming the state; a finality
+     decision on a final payment), and `open_status_conflict`, any command
+     refused while a provider/statement conflict is open (the "raises
+     exception rather than silent overwrite" case). A step the lifecycle does
+     not allow from a status that is not final (return of an ACCEPTED
+     payment, cancel of a PENDING one), and a write the store's
+     compare-and-set refuses after the handler's check passed (a lost race),
+     are `invalid_transition`, with no §4 type.
+  3. *Provider callbacks (INT-07).* The profile-driven endpoint's refusals
+     keep the processor's reason as the code (`signature_invalid`,
+     `outside_replay_window`, `unknown_provider`, `malformed_callback`,
+     `status_not_mapped`, `body_too_large`, `secret_unavailable` and
+     `store_unavailable` with `Retry-After: 30`); its decided and
+     not-decided outcomes (200 / 202) are unchanged JSON. The processor's own
+     result is unchanged.
+  4. *Callers.* No caller parses these bodies: accounts-receivable,
+     payment-run, payroll, payable-open-item and bank-reconciliation read the
+     status code only, and the console only reads. Nothing changes for them.
+  **Found, not fixed (needs the service owner):** `middleware.TenantContext`
+  does not refuse a request without `X-Tenant-Id`, so `RecordPaymentStatus`
+  stores a payment with a NULL tenant (`nullableTenant`) and the
+  transaction's `app.tenant_id` is empty, as in the payment adapter (B19).
+  Behind the gateway the header is always set; a direct call is not.
+  Refusing it (401 `missing_tenant_scope`) needs the callers checked first.
+  **Deploy:** nothing to migrate. **Rollback:** revert. **Docker:** the
+  Dockerfile copies `identity-envelope/` and `_contract/` and the
+  dockerignore admits them; pgx 5.9.2 to 5.10.0 through identity-envelope.
+  Tests: `internal/problem/problem_test.go` (every member, §4 type and title,
+  retryable outages, no request, unknown routes and methods, `CodeAndDetail`
+  edge cases, the exact mapping, every coded call site lower_snake, the
+  callback processor's reasons included),
+  `internal/handler/tr18b2d_problem_test.go` (return/cancel on a final state
+  with nothing changed, four non-final refusals, two lost races, finality on
+  a final payment, an open conflict on confirm / reject / poll / the legacy
+  webhook, `no_open_conflict`, the other codes, a sentence as detail, a
+  replayed callback (stale and future) never reaching the store, a duplicate
+  answered 200, the other callback refusals, a retryable secret outage with
+  `Retry-After`, request and correlation ids end to end),
+  `internal/handler/tr18b2d_internal_test.go` (writeError's code-versus-
+  sentence split; every status through the final-state choice). Mutation
+  checks: 29 mutants over the §4 mapping, the problem writer, the code
+  split, the final-state choice and each call site using it, the finality
+  and open-conflict sites, the legacy webhook and the callback endpoint; 29
+  caught (one first-run survivor closed: a 400 callback refusal untested;
+  one anchor rewritten).

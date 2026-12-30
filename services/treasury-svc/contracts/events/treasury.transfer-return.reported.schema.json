@@ -1,0 +1,82 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.transfer-return.reported (treasury-svc, schema 1.0.0). Declared contract (TR-05e, ZS-FIN-CTO-002 T10): BNK-07 (payment-status-svc) reported RETURNED the payment that settled a COMPLETED treasury transfer. The return is recorded REPORTED with no amount (BNK-07 carries none); the transfer stays COMPLETED.",
+  "properties": {
+    "currency_code": {
+      "type": "string"
+    },
+    "finality_source": {
+      "type": "string",
+      "description": "BNK-07's finality source for the report."
+    },
+    "payment_generation": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "payment_id": {
+      "type": "string",
+      "description": "The BNK-07 payment that settled the transfer."
+    },
+    "reported_at": {
+      "type": "string",
+      "description": "When BNK-07 recorded the return.",
+      "format": "date-time"
+    },
+    "reported_payment_status": {
+      "type": "string",
+      "enum": [
+        "RETURNED"
+      ]
+    },
+    "return_id": {
+      "type": "string",
+      "description": "The return aggregate's id."
+    },
+    "source_event_id": {
+      "type": "string",
+      "description": "The BNK-07 event that reported the return."
+    },
+    "status": {
+      "type": "string",
+      "description": "The return's state.",
+      "enum": [
+        "REPORTED",
+        "VERIFIED",
+        "CORRECTION_PENDING",
+        "RECONCILED",
+        "DISPUTED"
+      ]
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "transfer_amount": {
+      "type": "string",
+      "description": "The transfer's amount. An exact decimal string."
+    },
+    "transfer_id": {
+      "type": "string",
+      "description": "The COMPLETED transfer it returns; the transfer itself never changes."
+    },
+    "transfer_status": {
+      "type": "string",
+      "enum": [
+        "COMPLETED"
+      ]
+    }
+  },
+  "required": [
+    "currency_code",
+    "payment_generation",
+    "payment_id",
+    "reported_at",
+    "reported_payment_status",
+    "return_id",
+    "source_event_id",
+    "status",
+    "tenant_id",
+    "transfer_amount",
+    "transfer_id",
+    "transfer_status"
+  ],
+  "type": "object"
+}

@@ -128,7 +128,8 @@ func TestJournalSchemaFilesAreTheEmittedFacts(t *testing.T) {
 	for _, f := range files {
 		got = append(got, strings.TrimSuffix(strings.TrimPrefix(filepath.Base(f), "accounting.journal."), ".schema.json"))
 	}
-	assert.ElementsMatch(t, []string{"created", "proposed", "approved", "rejected", "withdrawn", "validated", "posted", "reversed"}, got)
+	assert.ElementsMatch(t, []string{"created", "proposed", "approved", "rejected", "withdrawn", "validated", "posted", "reversed",
+		"adjusted"}, got) // adjusted: a linked correction (TR-05d1), proven in tr05d_correction_integration_test.go
 }
 
 // Event facts are dotted (aggregate.fact); rule-condition facts such as "allocation_ref" are not.

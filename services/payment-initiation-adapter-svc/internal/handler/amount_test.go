@@ -29,7 +29,7 @@ func (p *recordingProvider) Submit(ctx context.Context, req provideradapter.Subm
 }
 
 func newRouterWithProvider(st *stubStore, provider provideradapter.Client, authorization *stubAuthorization) chi.Router {
-	h := handler.New(st, &stubAuthz{}, provider, &stubTreasury{}, authorization, zap.NewNop()).WithCurrency(&stubCurrency{})
+	h := handler.New(st, &stubAuthz{}, provider, &stubTreasury{}, authorization, zap.NewNop()).WithStubProviderAllowed(true).WithCurrency(&stubCurrency{})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContext())
 	handler.RegisterRoutes(r, h)
@@ -48,7 +48,7 @@ func (c *stubCurrencyByCode) MinorUnits(_ context.Context, code string, _ time.T
 }
 
 func realCurrencyRouter(st *stubStore, authorization *stubAuthorization) chi.Router {
-	h := handler.New(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, authorization, zap.NewNop()).
+	h := handler.New(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, authorization, zap.NewNop()).WithStubProviderAllowed(true).
 		WithCurrency(&stubCurrencyByCode{units: map[string]int{"JPY": 0, "USD": 2, "GBP": 2, "BHD": 3}})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContext())

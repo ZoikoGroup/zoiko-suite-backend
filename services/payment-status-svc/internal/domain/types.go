@@ -155,6 +155,15 @@ type PaymentExecutionState struct {
 	CreatedByPrincipalID string
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
+
+	// Settlement evidence from a bank statement line (TR-05c2): set once, by the statement line that settles the
+	// payment or confirms it settled, and never changed. SettlementBookingDate is the line's booking date,
+	// SettlementValueDate the bank's value date (absent when the bank gave none: never the booking date),
+	// SettlementEvidenceReference the line ("bank-statement-line:<id>"). All absent until a statement line evidences
+	// the settlement; a provider-reported or manual settlement has none.
+	SettlementBookingDate       *string `json:"SettlementBookingDate,omitempty"`
+	SettlementValueDate         *string `json:"SettlementValueDate,omitempty"`
+	SettlementEvidenceReference *string `json:"SettlementEvidenceReference,omitempty"`
 }
 
 // StatusEvent is an append-only status-history entry — every real change,

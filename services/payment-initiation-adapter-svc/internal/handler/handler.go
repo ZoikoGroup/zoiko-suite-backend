@@ -16,6 +16,7 @@ import (
 	"zoiko.io/payment-initiation-adapter-svc/internal/clients"
 	"zoiko.io/payment-initiation-adapter-svc/internal/domain"
 	svcmiddleware "zoiko.io/payment-initiation-adapter-svc/internal/middleware"
+	"zoiko.io/payment-initiation-adapter-svc/internal/problem"
 	"zoiko.io/payment-initiation-adapter-svc/internal/provideradapter"
 	"zoiko.io/payment-initiation-adapter-svc/internal/providers"
 	"zoiko.io/payment-initiation-adapter-svc/internal/store"
@@ -66,6 +67,9 @@ type Handler struct {
 	// PrepareAttempt's decimal-places check — see CurrencyClient. Nil means
 	// that check fails closed rather than silently skips.
 	currency CurrencyClient
+	// stubAllowed (ZS-FIN-CTO-003 P0 containment) lets the legacy stub adapter send, for development and tests only
+	// (PAYMENT_STUB_PROVIDER_ALLOWED). Off, an attempt with no live provider is refused before anything changes.
+	stubAllowed bool
 }
 
 // WithPayroll enables the PAYROLL_RUN_SVC authorization source.
@@ -106,7 +110,10 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{attemptID}/submit", h.SubmitAttempt)
 		r.Post("/{attemptID}/retry", h.RetrySameAttempt)
 		r.Post("/{attemptID}/cancel", h.CancelBeforeSubmission)
-		r.Post("/{attemptID}/resolve-ambiguous", h.ResolveAmbiguousSubmission)
+		r.Post("/{attemptID}/resolve-ambiguous", h.ProposeResolution)
+		r.Get("/{attemptID}/resolution-proposals", h.ListResolutionProposals)
+		r.Post("/{attemptID}/resolution-proposals/{proposalID}/confirm", h.ConfirmResolution)
+		r.Post("/{attemptID}/resolution-proposals/{proposalID}/decline", h.DeclineResolution)
 		r.Post("/{attemptID}/quarantine", h.QuarantineAttempt)
 	})
 }
@@ -117,14 +124,37 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeError writes a refusal as an RFC 9457 problem document (TR-18b2c,
+// B19). msg was the whole body once ({"error": msg}); a msg that is already a
+// lower_snake code stays the code, and a sentence becomes the detail under the
+// status's own code. A refusal callers need to tell apart uses writeErrorCode.
 func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+	code, detail := problem.CodeAndDetail(status, msg)
+	problem.WriteFor(w, status, code, detail)
+}
+
+// writeAttemptStateConflict refuses a command the attempt's current status
+// does not permit (B19). An attempt whose outcome is unknown is the Banking §4
+// PAYMENT_OUTCOME_UNKNOWN condition: nothing else is done with it until it is
+// resolved from provider evidence (BNK-06: "The original attempt is resolved
+// before any new irreversible submission can occur"). One still leaving is in
+// flight; anything else is a step the lifecycle does not allow.
+func writeAttemptStateConflict(w http.ResponseWriter, s domain.AttemptStatus, detail string) {
+	switch s {
+	case domain.StatusPendingUnknown:
+		writeErrorCode(w, http.StatusConflict, "payment_outcome_unknown",
+			"the attempt's outcome is unknown (PENDING_UNKNOWN); it is resolved from provider evidence (resolve-ambiguous) first")
+	case domain.StatusSubmitting:
+		writeErrorCode(w, http.StatusConflict, "attempt_in_flight", "the attempt is being sent; its outcome is not known yet")
+	default:
+		writeErrorCode(w, http.StatusConflict, "invalid_transition", detail)
+	}
 }
 
 func (h *Handler) requirePrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
 	principalID := r.Header.Get("X-Principal-Id")
 	if principalID == "" {
-		writeError(w, http.StatusUnauthorized, "X-Principal-Id header is required")
+		writeErrorCode(w, http.StatusUnauthorized, "identity_missing", "X-Principal-Id header is required")
 		return "", false
 	}
 	return principalID, true
@@ -133,11 +163,11 @@ func (h *Handler) requirePrincipal(w http.ResponseWriter, r *http.Request) (stri
 func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, principalID, legalEntityID, actionType string) bool {
 	if err := h.authz.CheckAllowed(r.Context(), principalID, legalEntityID, actionType); err != nil {
 		if errors.Is(err, authzpkg.ErrAuthorizationDenied) {
-			writeError(w, http.StatusForbidden, "not authorized to perform this action")
+			writeErrorCode(w, http.StatusForbidden, "authorization_denied", "not authorized to perform this action")
 			return false
 		}
 		h.log.Error("authorization check failed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "authorization service unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "authorization_unavailable", "authorization service unavailable")
 		return false
 	}
 	return true
@@ -147,11 +177,11 @@ func (h *Handler) fetchAttemptForAuth(w http.ResponseWriter, r *http.Request, at
 	a, err := h.store.FindAttempt(r.Context(), attemptID)
 	if err != nil {
 		if errors.Is(err, domain.ErrAttemptNotFound) {
-			writeError(w, http.StatusNotFound, "payment initiation attempt not found")
+			writeErrorCode(w, http.StatusNotFound, "attempt_not_found", "payment initiation attempt not found")
 			return nil, false
 		}
 		h.log.Error("fetchAttemptForAuth: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return nil, false
 	}
 	return a, true
@@ -166,7 +196,7 @@ func (h *Handler) fetchAttemptForAuth(w http.ResponseWriter, r *http.Request, at
 func (h *Handler) PrepareAttempt(w http.ResponseWriter, r *http.Request) {
 	var req domain.PrepareAttemptRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.LegalEntityID == "" || req.PayerAccountRef == "" || req.PayeeRef == "" || req.Amount == "" || req.Currency == "" {
@@ -180,7 +210,7 @@ func (h *Handler) PrepareAttempt(w http.ResponseWriter, r *http.Request) {
 	// read the same digits.
 	amount, err := domain.ValidatePositiveAmount(req.Amount)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeErrorCode(w, http.StatusBadRequest, "invalid_amount", err.Error())
 		return
 	}
 	// Currency-specific precision, separate from the column-capacity check
@@ -192,26 +222,26 @@ func (h *Handler) PrepareAttempt(w http.ResponseWriter, r *http.Request) {
 	// must not be accepted as correct.
 	if h.currency == nil {
 		h.log.Error("PrepareAttempt: no currency client configured (CURRENCY_REGISTRY_URL) — failing closed")
-		writeError(w, http.StatusServiceUnavailable, "currency_registry_unavailable: cannot verify currency decimal precision")
+		writeErrorCode(w, http.StatusServiceUnavailable, "currency_registry_unavailable", "currency_registry_unavailable: cannot verify currency decimal precision")
 		return
 	}
 	minorUnit, err := h.currency.MinorUnits(r.Context(), req.Currency, time.Now())
 	if err != nil {
 		h.log.Error("PrepareAttempt: currency-registry-svc unavailable — failing closed", zap.String("currency", req.Currency), zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "currency_registry_unavailable: cannot verify currency decimal precision")
+		writeErrorCode(w, http.StatusServiceUnavailable, "currency_registry_unavailable", "currency_registry_unavailable: cannot verify currency decimal precision")
 		return
 	}
 	if err := domain.ValidateCurrencyPrecision(amount, minorUnit); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeErrorCode(w, http.StatusBadRequest, "invalid_amount", err.Error())
 		return
 	}
 	req.Amount = domain.Decimal(domain.ColumnText(amount))
 	if req.IdempotencyKey == "" {
-		writeError(w, http.StatusBadRequest, domain.ErrIdempotencyKeyRequired.Error())
+		writeErrorCode(w, http.StatusBadRequest, "idempotency_key_required", domain.ErrIdempotencyKeyRequired.Error())
 		return
 	}
 	if !req.PayerAccountVerified {
-		writeError(w, http.StatusBadRequest, domain.ErrPayerAccountNotVerified.Error())
+		writeErrorCode(w, http.StatusBadRequest, "payer_account_unattested", domain.ErrPayerAccountNotVerified.Error())
 		return
 	}
 
@@ -239,11 +269,11 @@ func (h *Handler) PrepareAttempt(w http.ResponseWriter, r *http.Request) {
 	// unverified account" is what this closes.
 	if err := h.treasury.VerifyPayerAccount(r.Context(), verifiedTenant, req.LegalEntityID, req.PayerAccountRef, principalID, r.Header.Get("X-Correlation-ID")); err != nil {
 		if errors.Is(err, clients.ErrPayerAccountNotEligible) {
-			writeError(w, http.StatusUnprocessableEntity, "payer account is not ACTIVE, ownership-verified and owned by this legal entity")
+			writeErrorCode(w, http.StatusUnprocessableEntity, "payer_account_unverified", "payer account is not ACTIVE, ownership-verified and owned by this legal entity")
 			return
 		}
 		h.log.Error("PrepareAttempt: treasury-svc payer account verification failed — failing closed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "treasury service unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "treasury_unavailable", "treasury service unavailable")
 		return
 	}
 
@@ -263,11 +293,11 @@ func (h *Handler) PrepareAttempt(w http.ResponseWriter, r *http.Request) {
 					// A duplicate the caller's own tenant cannot see is another
 					// tenant's attempt: refuse rather than leak it or return a
 					// misleading 503.
-					writeError(w, http.StatusConflict, "idempotency_key is already in use in another tenant")
+					writeErrorCode(w, http.StatusConflict, "idempotency_key_conflict", "idempotency_key is already in use in another tenant")
 					return
 				}
 				h.log.Error("PrepareAttempt: failed to fetch existing attempt for duplicate key", zap.Error(findErr))
-				writeError(w, http.StatusServiceUnavailable, "store unavailable")
+				writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 				return
 			}
 			writeJSON(w, http.StatusOK, existing)
@@ -285,11 +315,11 @@ func (h *Handler) PrepareAttempt(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, domain.ErrAuthorizedSubjectInFlight) {
 			// Tracker PY-01: a different instruction (new key, new source_reference) for a payment
 			// another live attempt already pays. Refused, never returned as that other attempt.
-			writeError(w, http.StatusConflict, domain.ErrAuthorizedSubjectInFlight.Error())
+			writeErrorCode(w, http.StatusConflict, "authorized_payment_in_flight", domain.ErrAuthorizedSubjectInFlight.Error())
 			return
 		}
 		h.log.Error("PrepareAttempt: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 
@@ -348,7 +378,7 @@ func (h *Handler) ListPaymentAttempts(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		h.log.Error("ListPaymentAttempts: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	if items == nil {
@@ -397,7 +427,7 @@ func (h *Handler) GetAttemptEvidence(w http.ResponseWriter, r *http.Request) {
 	events, err := h.store.ListEvents(r.Context(), attemptID)
 	if err != nil {
 		h.log.Error("GetAttemptEvidence: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	if events == nil {
@@ -425,7 +455,7 @@ func (h *Handler) SubmitAttempt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !domain.CanSubmit(a.Status) {
-		writeError(w, http.StatusConflict, "attempt is not in a submittable state")
+		writeAttemptStateConflict(w, a.Status, "attempt is not in a submittable state")
 		return
 	}
 	if !h.authorize(w, r, principalID, a.LegalEntityID, PaymentInitiate) {
@@ -434,15 +464,22 @@ func (h *Handler) SubmitAttempt(w http.ResponseWriter, r *http.Request) {
 	if h.sendViaEngine(w, r, a, principalID) {
 		return
 	}
+	// ZS-FIN-CTO-003 P0 containment: without a live provider the stub would record a payment as SUBMITTED that no bank
+	// ever received. Refused unless the stub is allowed (development and tests only); nothing changes.
+	if !h.stubAllowed {
+		writeErrorCode(w, http.StatusServiceUnavailable, "no_payment_provider",
+			"no certified payment provider is configured for this attempt; nothing was sent")
+		return
+	}
 
 	updated, err := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
 	if errors.Is(err, domain.ErrInvalidTransition) {
 		// Tracker PY-02: another caller put this attempt in flight (or finished it) between our read and our claim. Nothing was sent.
-		writeError(w, http.StatusConflict, "a submission of this attempt is already in flight or has finished")
+		writeErrorCode(w, http.StatusConflict, "submission_conflict", "a submission of this attempt is already in flight or has finished")
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "the attempt could not be put in flight; nothing was sent")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "the attempt could not be put in flight; nothing was sent")
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -504,7 +541,7 @@ func (h *Handler) RetrySameAttempt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !domain.CanRetry(a.Status) {
-		writeError(w, http.StatusConflict, "attempt is not in a retryable (PENDING_UNKNOWN) state")
+		writeAttemptStateConflict(w, a.Status, "attempt is not in a retryable (PENDING_UNKNOWN) state")
 		return
 	}
 	if !h.authorize(w, r, principalID, a.LegalEntityID, PaymentInitiate) {
@@ -513,18 +550,10 @@ func (h *Handler) RetrySameAttempt(w http.ResponseWriter, r *http.Request) {
 	if h.sendViaEngine(w, r, a, principalID) {
 		return
 	}
-
-	updated, err := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
-	if errors.Is(err, domain.ErrInvalidTransition) {
-		// Tracker PY-02: another caller put this attempt in flight (or finished it) between our read and our claim. Nothing was sent.
-		writeError(w, http.StatusConflict, "a submission of this attempt is already in flight or has finished")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "the attempt could not be put in flight; nothing was sent")
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
+	// ZS-FIN-CTO-003 P0 containment: the legacy path cannot ask the provider what it already has, so an unknown outcome
+	// is never resent from it; it is resolved by two people from provider evidence (resolve-ambiguous, PY-03).
+	writeErrorCode(w, http.StatusConflict, "unknown_outcome_requires_resolution",
+		"no live provider can be asked about this attempt; resolve it with provider evidence (resolve-ambiguous), never by resending")
 }
 
 func (h *Handler) CancelBeforeSubmission(w http.ResponseWriter, r *http.Request) {
@@ -538,7 +567,7 @@ func (h *Handler) CancelBeforeSubmission(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !domain.CanCancelBeforeSubmission(a.Status) {
-		writeError(w, http.StatusConflict, "attempt has already been submitted and can no longer be cancelled")
+		writeAttemptStateConflict(w, a.Status, "attempt has already been submitted and can no longer be cancelled")
 		return
 	}
 	if !h.authorize(w, r, principalID, a.LegalEntityID, PaymentCancelPresubmit) {
@@ -548,52 +577,11 @@ func (h *Handler) CancelBeforeSubmission(w http.ResponseWriter, r *http.Request)
 	updated, err := h.store.CancelAttempt(r.Context(), attemptID, principalID)
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidTransition) {
-			writeError(w, http.StatusConflict, "attempt has already been submitted and can no longer be cancelled")
+			writeErrorCode(w, http.StatusConflict, "invalid_transition", "attempt has already been submitted and can no longer be cancelled")
 			return
 		}
 		h.log.Error("CancelBeforeSubmission: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
-}
-
-func (h *Handler) ResolveAmbiguousSubmission(w http.ResponseWriter, r *http.Request) {
-	attemptID := chi.URLParam(r, "attemptID")
-	var req domain.ResolveAmbiguousRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if req.ResolvedStatus != domain.StatusSubmitted && req.ResolvedStatus != domain.StatusRejectedBeforeSubmission {
-		writeError(w, http.StatusBadRequest, domain.ErrInvalidResolution.Error())
-		return
-	}
-
-	principalID, ok := h.requirePrincipal(w, r)
-	if !ok {
-		return
-	}
-	a, ok := h.fetchAttemptForAuth(w, r, attemptID)
-	if !ok {
-		return
-	}
-	if !domain.CanResolveAmbiguous(a.Status) {
-		writeError(w, http.StatusConflict, "attempt is not PENDING_UNKNOWN")
-		return
-	}
-	if !h.authorize(w, r, principalID, a.LegalEntityID, PaymentAttemptResolve) {
-		return
-	}
-
-	updated, err := h.store.ResolveAmbiguous(r.Context(), attemptID, req, principalID)
-	if err != nil {
-		if errors.Is(err, domain.ErrInvalidTransition) {
-			writeError(w, http.StatusConflict, "attempt is not PENDING_UNKNOWN")
-			return
-		}
-		h.log.Error("ResolveAmbiguousSubmission: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -603,7 +591,7 @@ func (h *Handler) QuarantineAttempt(w http.ResponseWriter, r *http.Request) {
 	attemptID := chi.URLParam(r, "attemptID")
 	var req domain.QuarantineRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.Reason == "" {
@@ -620,7 +608,7 @@ func (h *Handler) QuarantineAttempt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !domain.CanQuarantine(a.Status) {
-		writeError(w, http.StatusConflict, "attempt is not in a quarantinable state")
+		writeAttemptStateConflict(w, a.Status, "attempt is not in a quarantinable state")
 		return
 	}
 	if !h.authorize(w, r, principalID, a.LegalEntityID, PaymentAttemptResolve) {
@@ -630,11 +618,11 @@ func (h *Handler) QuarantineAttempt(w http.ResponseWriter, r *http.Request) {
 	updated, err := h.store.QuarantineAttempt(r.Context(), attemptID, req, principalID, r.Header.Get("X-Correlation-ID"))
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidTransition) {
-			writeError(w, http.StatusConflict, "attempt is not in a quarantinable state")
+			writeErrorCode(w, http.StatusConflict, "invalid_transition", "attempt is not in a quarantinable state")
 			return
 		}
 		h.log.Error("QuarantineAttempt: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)

@@ -1,0 +1,36 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.bank-account.sensitive-read (treasury-svc, schema 1.0.0). Declared contract (TR-14): one event per real account number revealed by GET /v1/treasury/accounts/{id}/account-number, written before the number is returned. It never carries the number. privileged_session_id is empty when the reader held a standing grant.",
+  "properties": {
+    "access_decision_id": {
+      "type": "string"
+    },
+    "bank_account_id": {
+      "type": "string"
+    },
+    "legal_entity_id": {
+      "type": "string"
+    },
+    "privileged_session_id": {
+      "type": "string"
+    },
+    "purpose": {
+      "type": "string"
+    },
+    "read_by_principal_id": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "access_decision_id",
+    "bank_account_id",
+    "legal_entity_id",
+    "privileged_session_id",
+    "purpose",
+    "read_by_principal_id",
+    "tenant_id"
+  ],
+  "type": "object"
+}

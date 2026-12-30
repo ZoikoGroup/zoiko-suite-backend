@@ -31,9 +31,14 @@ func TestMain(m *testing.M) {
 	ctx := context.Background()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	var pg *embeddedpostgres.EmbeddedPostgres
+	var runtimePath string
 
 	if dsn == "" {
 		dbPort := uint32(15701 + uint32(os.Getpid()%499))
+		// The runtime (binaries and data, ~145 MB) is removed when the suite ends and before it starts: a run killed
+		// before its teardown (a timeout, a mutation run) otherwise leaves it behind, one per port, until the disk fills.
+		runtimePath = filepath.Join(os.TempDir(), fmt.Sprintf("epg-treasury-%d", dbPort))
+		_ = os.RemoveAll(runtimePath)
 		pg = embeddedpostgres.NewDatabase(
 			embeddedpostgres.DefaultConfig().
 				// Version pinned explicitly — see the doc comment on
@@ -47,7 +52,7 @@ func TestMain(m *testing.M) {
 				Database("treasury_isolation_test").
 				Username("postgres").
 				Password("postgres").
-				RuntimePath(filepath.Join(os.TempDir(), fmt.Sprintf("epg-treasury-%d", dbPort))),
+				RuntimePath(runtimePath),
 		)
 		if err := pg.Start(); err != nil {
 			fmt.Printf("failed to start embedded postgres: %v\n", err)
@@ -64,7 +69,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		fmt.Printf("failed to connect to postgres: %v\n", err)
 		if pg != nil {
-			_ = pg.Stop()
+			stopEmbedded(pg, runtimePath)
 		}
 		os.Exit(1)
 	}
@@ -79,14 +84,14 @@ func TestMain(m *testing.M) {
 		fmt.Printf("postgres did not become ready: %v\n", err)
 		testPool.Close()
 		if pg != nil {
-			_ = pg.Stop()
+			stopEmbedded(pg, runtimePath)
 		}
 		os.Exit(1)
 	}
 
 	_, _ = testPool.Exec(ctx, `DROP TABLE IF EXISTS
 		treasury_transfers,
-		cash_balances, cash_position_snapshots,
+		cash_balances, cash_position_stale_timers, cash_position_snapshots,
 		fx_exposure_snapshots, fx_rates,
 		bank_account_identifier_tokens,
 		bank_account_ownership_evidence, bank_account_history, bank_accounts,
@@ -110,13 +115,38 @@ func TestMain(m *testing.M) {
 		"000013_bnk01_history_reason_columns.up.sql",
 		"000014_eventing_inbox.up.sql",
 		"000015_add_bnk01_identifier_tokens.up.sql",
+		"000016_transfer_liquidity_indexes.up.sql",
+		"000017_transfer_settlement_evidence.up.sql",
+		"000018_transfer_payment_generation.up.sql",
+		"000019_bank_account_activation_requires_ownership.up.sql",
+		"000020_bank_account_verifier_independence.up.sql",
+		"000021_bank_account_masked_number_format.up.sql",
+		"000022_transfer_value_date_and_purpose.up.sql",
+		"000023_fx_exposure_source_population.up.sql",
+		"000024_fx_exposure_single_entity_scope.up.sql",
+		"000025_bank_account_row_version.up.sql",
+		"000026_transfer_accounting_on_settlement.up.sql",
+		"000027_bank_account_restrictions.up.sql",
+		"000028_transfer_three_distinct_people.up.sql",
+		"000029_cash_position_stale_timers.up.sql",
+		"000030_cash_position_translation.up.sql",
+		"000031_transfer_returns.up.sql",
+		"000032_transfer_types.up.sql",
+		"000033_transfer_executor.up.sql",
+		"000034_transfer_fees.up.sql",
+		"000035_transfer_return_corrections.up.sql",
+		"000036_return_correction_workload_reasons.up.sql",
+		"000037_transfer_leg_evidence.up.sql",
+		"000038_posting_resumer.up.sql",
+		"000039_transfer_rail_calendar_evidence.up.sql",
+		"000040_fx_exposure_basis.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
 			fmt.Printf("failed to read migration %s: %v\n", migration, err)
 			testPool.Close()
 			if pg != nil {
-				_ = pg.Stop()
+				stopEmbedded(pg, runtimePath)
 			}
 			os.Exit(1)
 		}
@@ -124,7 +154,7 @@ func TestMain(m *testing.M) {
 			fmt.Printf("failed to apply migration %s: %v\n", migration, err)
 			testPool.Close()
 			if pg != nil {
-				_ = pg.Stop()
+				stopEmbedded(pg, runtimePath)
 			}
 			os.Exit(1)
 		}
@@ -136,7 +166,7 @@ func TestMain(m *testing.M) {
 
 	testPool.Close()
 	if pg != nil {
-		_ = pg.Stop()
+		stopEmbedded(pg, runtimePath)
 	}
 	os.Exit(code)
 }
@@ -158,7 +188,36 @@ func cleanTables(t *testing.T) {
 		"ALTER TABLE treasury_transfers DISABLE TRIGGER trg_reject_terminal_transfer_mutation",
 		"ALTER TABLE cash_position_snapshots DISABLE TRIGGER trg_reject_cash_position_mutation",
 		"ALTER TABLE fx_exposure_snapshots DISABLE TRIGGER trg_reject_fx_exposure_snapshot_mutation",
+		"ALTER TABLE bank_account_restriction_requests DISABLE TRIGGER trg_guard_bank_account_restriction_request",
+		"DELETE FROM bank_account_restriction_requests",
+		"ALTER TABLE cash_position_stale_timers DISABLE TRIGGER trg_guard_cash_position_stale_timer",
+		"DELETE FROM cash_position_stale_timers",
+		"ALTER TABLE transfer_type_enablements DISABLE TRIGGER trg_guard_transfer_type_enablement",
+		// TR-05b3: the posting resumer's queue references transfers and is never deleted.
+		"ALTER TABLE treasury_posting_work DISABLE TRIGGER trg_guard_treasury_posting_work",
+		"DELETE FROM treasury_posting_work",
+		"ALTER TABLE treasury_posting_work ENABLE TRIGGER trg_guard_treasury_posting_work",
+		"ALTER TABLE treasury_transfer_returns DISABLE TRIGGER trg_guard_treasury_transfer_return",
+		"DELETE FROM treasury_transfer_returns",
+		"ALTER TABLE treasury_transfer_returns ENABLE TRIGGER trg_guard_treasury_transfer_return",
+		// TR-05c3: leg evidence and inbound credits are append-only and reference transfers and accounts.
+		"ALTER TABLE treasury_transfer_leg_evidence DISABLE TRIGGER trg_transfer_leg_evidence_immutable",
+		"DELETE FROM treasury_transfer_leg_evidence",
+		"ALTER TABLE treasury_transfer_leg_evidence ENABLE TRIGGER trg_transfer_leg_evidence_immutable",
+		"ALTER TABLE treasury_inbound_transfer_credits DISABLE TRIGGER trg_inbound_transfer_credits_immutable",
+		"DELETE FROM treasury_inbound_transfer_credits",
+		"ALTER TABLE treasury_inbound_transfer_credits ENABLE TRIGGER trg_inbound_transfer_credits_immutable",
+		"ALTER TABLE treasury_inbound_transfer_credit_reversals DISABLE TRIGGER trg_inbound_transfer_credit_reversals_immutable",
+		"DELETE FROM treasury_inbound_transfer_credit_reversals",
+		"ALTER TABLE treasury_inbound_transfer_credit_reversals ENABLE TRIGGER trg_inbound_transfer_credit_reversals_immutable",
+		"ALTER TABLE cash_position_stale_timers ENABLE TRIGGER trg_guard_cash_position_stale_timer",
+		"ALTER TABLE bank_account_restriction_requests ENABLE TRIGGER trg_guard_bank_account_restriction_request",
 		"DELETE FROM treasury_transfers; DELETE FROM cash_balances; DELETE FROM bank_account_identifier_tokens; DELETE FROM bank_account_ownership_evidence; DELETE FROM bank_account_history; DELETE FROM cash_position_snapshots; DELETE FROM fx_exposure_snapshots; DELETE FROM bank_accounts; DELETE FROM liquidity_thresholds;",
+		"DELETE FROM transfer_type_enablements",
+		"ALTER TABLE transfer_fee_policies DISABLE TRIGGER trg_guard_transfer_fee_policy",
+		"DELETE FROM transfer_fee_policies",
+		"ALTER TABLE transfer_fee_policies ENABLE TRIGGER trg_guard_transfer_fee_policy",
+		"ALTER TABLE transfer_type_enablements ENABLE TRIGGER trg_guard_transfer_type_enablement",
 		"ALTER TABLE bank_accounts ENABLE TRIGGER trg_reject_bank_account_mutation",
 		"ALTER TABLE bank_account_ownership_evidence ENABLE TRIGGER trg_reject_ownership_evidence_mutation",
 		"ALTER TABLE bank_account_history ENABLE TRIGGER trg_reject_account_history_mutation",
@@ -183,6 +242,8 @@ func newTestAccount(tenantID, legalEntityID string) *domain.BankAccount {
 		BankIdentifier:      "SWIFT-TEST",
 		CurrencyCode:        "USD",
 		AccountStatus:       "ACTIVE",
+
+		CreatedByPrincipalID: "fixture-creator", // TR-12: verification needs a known creator
 	}
 }
 
@@ -200,14 +261,16 @@ func TestPgStore_CreateTreasuryTransfer_RetriedCorrelationID_DoesNotCreateASecon
 
 	src := newTestAccount(tenantID, uuid.New().String())
 	tgt := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, src); err != nil {
+	if _, err := createBankAccount(t, s, ctx, src); err != nil {
 		t.Fatalf("failed to create source account: %v", err)
 	}
-	if _, err := s.CreateBankAccount(ctx, tgt); err != nil {
+	if _, err := createBankAccount(t, s, ctx, tgt); err != nil {
 		t.Fatalf("failed to create target account: %v", err)
 	}
+	fundAccount(t, ctx, src.TenantID, src.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
 
-	params := domain.CreateTreasuryTransferParams{
+	params := domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep,
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src.BankAccountID, TargetBankAccountID: tgt.BankAccountID,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "corr-retry-1", MakerPrincipalID: "maker-1",
 	}
@@ -249,7 +312,7 @@ func TestPgStore_CreateAndGetBankAccount(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("CreateBankAccount failed: %v", err)
 	}
 
@@ -275,7 +338,7 @@ func TestPgStore_RLS_TenantIsolation(t *testing.T) {
 	ctxB := svcmiddleware.WithTenant(context.Background(), tenantB)
 
 	acctA := newTestAccount(tenantA, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctxA, acctA); err != nil {
+	if _, err := createBankAccount(t, s, ctxA, acctA); err != nil {
 		t.Fatalf("CreateBankAccount (tenant A) failed: %v", err)
 	}
 
@@ -288,8 +351,8 @@ func TestPgStore_RLS_TenantIsolation(t *testing.T) {
 		t.Fatal("tenant isolation failure: tenant B was able to read tenant A's bank account")
 	}
 
-	// Verify Tenant B cannot update Tenant A's account status
-	err = s.UpdateBankAccountStatus(ctxB, acctA.BankAccountID, "CLOSED")
+	// Verify Tenant B cannot change Tenant A's account
+	_, err = s.SuspendBankAccount(ctxB, domain.SuspendAccountParams{BankAccountID: acctA.BankAccountID, TenantID: tenantB, Reason: "x", ActorPrincipalID: "ops-b"})
 	if err == nil {
 		t.Fatal("tenant isolation failure: tenant B was able to update tenant A's status")
 	}
@@ -309,14 +372,16 @@ func TestPgStore_CreateTreasuryTransfer_Isolation(t *testing.T) {
 
 	acctA1 := newTestAccount(tenantA, uuid.New().String())
 	acctA2 := newTestAccount(tenantA, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctxA, acctA1); err != nil {
+	if _, err := createBankAccount(t, s, ctxA, acctA1); err != nil {
 		t.Fatalf("failed to create source account A1: %v", err)
 	}
-	if _, err := s.CreateBankAccount(ctxA, acctA2); err != nil {
+	if _, err := createBankAccount(t, s, ctxA, acctA2); err != nil {
 		t.Fatalf("failed to create target account A2: %v", err)
 	}
+	fundAccount(t, ctxA, acctA1.TenantID, acctA1.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
 
-	created, _, err := s.CreateTreasuryTransfer(ctxA, domain.CreateTreasuryTransferParams{
+	created, _, err := s.CreateTreasuryTransfer(ctxA, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep,
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantA, SourceBankAccountID: acctA1.BankAccountID, TargetBankAccountID: acctA2.BankAccountID,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "valid-transfer", MakerPrincipalID: "maker-1",
 	})
@@ -336,5 +401,13 @@ func TestPgStore_CreateTreasuryTransfer_Isolation(t *testing.T) {
 	}
 	if own.Status != domain.TransferPendingApproval {
 		t.Fatalf("expected a freshly created transfer to be PENDING_APPROVAL, got %q", own.Status)
+	}
+}
+
+// stopEmbedded stops the embedded server and removes its runtime directory.
+func stopEmbedded(pg *embeddedpostgres.EmbeddedPostgres, runtimePath string) {
+	_ = pg.Stop()
+	if runtimePath != "" {
+		_ = os.RemoveAll(runtimePath)
 	}
 }

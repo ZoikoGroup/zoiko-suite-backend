@@ -3,7 +3,7 @@
 # go.mod replaces zoiko.io/eventing with ../eventing (the shared event envelope
 # and transactional outbox module), and Docker can only COPY from inside the
 # build context. Dockerfile.dockerignore next to this file trims the context to
-# the two directories the build reads.
+# the directories the build reads.
 #
 # Found running this service for real under docker-compose.phase7.yml
 # (tokenization enforcement live test): the previous version of this file
@@ -21,6 +21,10 @@ WORKDIR /build/banking-connector-svc
 
 # The replaced module must be present before go mod download can resolve it.
 COPY eventing/ /build/eventing/
+# TR-18b2b (B18): the problem-document writer and the Banking problem
+# catalogue, replaced to ../identity-envelope and ../_contract in go.mod.
+COPY identity-envelope/ /build/identity-envelope/
+COPY _contract/ /build/_contract/
 COPY banking-connector-svc/go.mod banking-connector-svc/go.sum ./
 RUN go mod download
 

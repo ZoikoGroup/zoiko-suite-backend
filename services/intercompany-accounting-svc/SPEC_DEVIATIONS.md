@@ -680,3 +680,189 @@ reconciliation-engine-svc holds for DATA-07.
     is unchanged after a later version is published; that republishing the
     same version number is refused (`ErrTolerancePolicyVersionExists`); and
     tenant isolation on the new table.
+
+- **B17. Paired intercompany correction (TR-05d2, CTO directive
+  ZS-FIN-CTO-003 Q10).** ACC-11 had no way to correct a posted pair (e.g. a
+  treasury transfer the bank returned in whole or in part). Q10: "Create
+  immutable correction linked by corrects_entry_id, original pair ID,
+  original/correction source journal IDs, entity/book/leg, principal and
+  currency ... Correction <= uncorrected principal ... serialize by original
+  pair; allow formerly matched/closed entries to be superseded via governed
+  correction without changing history. Partial success stays incomplete,
+  queues recovery, blocks affected close and never blindly compensates."
+  Migration 000012, `internal/{domain,store,handler}/tr05d2_*`.
+  - *Shape.* `intercompany_corrections` (one per correction: pair,
+    `correction_ref`, principal in each side's currency, reason,
+    evidence_ref, who, when) and `intercompany_correction_legs` (one per
+    side: entity, original journal, the general-ledger correction journal,
+    amount, currency, that side's own evidence_ref). Both append-only
+    (`reject_immutable_row`), ENABLE + FORCE RLS, tenant_id on every row. The
+    pair itself is never updated: its history and match status stay as they
+    were.
+  - *Status is derived, never stored.* COMPLETE when both legs are recorded,
+    otherwise INCOMPLETE (`missing_legs` says which). Nothing can mark a
+    half-booked correction complete.
+  - *Principal.* The sum of a pair's corrections never exceeds its `amount`,
+    nor the counterparty principal its `counterparty_amount`, whatever the
+    match status (MATCHED and CLOSED pairs can be corrected). Checked in the
+    store under the pair's row lock and again by a BEFORE INSERT trigger that
+    locks the pair first, so concurrent corrections queue (tested with 10 at
+    once, and as a non-superuser role under FORCE RLS). A same-currency pair
+    corrects the same principal on both sides; a cross-currency pair must
+    state both (no FX rate is assumed).
+  - *Legs are verified in general-ledger-svc, not trusted.* Recording a leg
+    fetches the journal and requires: it exists, belongs to the leg's entity,
+    is FINALIZED, is in the leg's currency, is a TR-05d1 linked correction of
+    the leg's original journal (`correction_of_journal_id`), and its net
+    movement on intercompany-designated lines reverses the original's by
+    exactly the leg's principal (the directive's example: Dr cash 390, Dr fee
+    10, Cr intercompany receivable 400 is a 400 source leg). Anything else is
+    422 and records nothing. The database repeats the entity, original
+    journal, amount and currency checks; one GL journal can be one leg only.
+  - *The receiver books its own.* The target leg is that entity's own
+    correction journal with its own evidence; payer evidence never stands in
+    for it. A pair with no target journal yet has nothing booked on the
+    receiver's side: its target leg is refused (409 `target_not_booked`) and
+    the correction stays INCOMPLETE until the receiver books, the pair is
+    matched, and the receiver corrects. Once a target leg is recorded the
+    pair's target journal is fixed (trigger), so a re-match cannot move the
+    pair away from the journal the leg corrects; once any correction exists
+    the pair's amounts, currencies, entities and source journal are fixed.
+  - *Idempotency.* Opening is idempotent by `correction_ref` (unique per
+    tenant, e.g. `treasury-return:<return_id>`): same content returns the
+    recorded correction (200), different content or another pair is 409.
+    Recording a leg is idempotent by (correction, leg): the same journal and
+    evidence return 200 without calling general-ledger-svc (so a retry
+    survives a GL outage), anything else is 409. No Idempotency-Key header:
+    the natural keys are the identity, as for create.
+  - *Close blocking and recovery.* Each recorded leg is a record of the
+    `entry-legs` control population (negative principal, referencing the
+    correction journal). When one side is booked and the other is not, the
+    missing side gets a PENDING record referencing `correction:<id>`, which no
+    GL journal carries: a break that fails FIN-CTRL-014 (source, close
+    gating) until booked. FIN-CTRL-015 (target) is not close-gating today;
+    whether it should be is the Intercompany owner's / Controller's decision.
+    `GET /v1/intercompany/corrections?legal_entity_id=&status=INCOMPLETE` is
+    the recovery queue. Nothing is ever compensated automatically.
+  - *Reciprocal balances.* Each correction's principal is subtracted from
+    its pair's group; the principal of an INCOMPLETE correction is also shown
+    in a `CORRECTION_INCOMPLETE` group, so a MATCHED total never includes
+    principal a correction has taken out and a half-booked correction stays
+    visible.
+  - *Authorization (interim, reversible).* New action
+    `INTERCOMPANY_ENTRY_CORRECT` (access-control-svc migration 000079, HIGH),
+    checked on the source entity to open and on the leg's entity to record a
+    leg. Reads need `INTERCOMPANY_ENTRY_VIEW` on either side. Not enforced:
+    the same principal may record both legs (treasury automation, TR-05d3,
+    will do both); treasury's own workload identity is TR-05d4.
+  - *Events.* `intercompany-correction.opened`, `.leg-recorded`,
+    `.completed`, in the same transaction (schemas in `contracts/events`).
+  - *Not covered.* "book": this service has no book dimension, only legal
+    entity. Which period a correction belongs to is general-ledger-svc's
+    (TR-05d1 refuses closed periods); here a correction is attributed to its
+    pair's period. Treasury does not call these endpoints yet (TR-05d3).
+    Known gap, not changed: an entry's own target-leg population record
+    carries the source amount and currency.
+
+- **B18. treasury-svc corrects intercompany pairs under its own identity, on a
+  workload port (TR-05d4b; CTO directive ZS-FIN-CTO-003 Q12; migration
+  000013; access-control-svc 000082).** Q12: "Use short-lived treasury
+  workload credentials, audience/scope limited to treasury posting commands
+  ... GL/IC must verify independently ... persist verifier/accountable actor
+  separately from service principal."
+  - *The workload port.* `WORKLOAD_MTLS_ENABLED=true` serves the same router
+    a second time over mutual TLS on `WORKLOAD_MTLS_PORT` (default 8449;
+    certificate from mtls-management-svc with `MTLS_BOOTSTRAP_TOKEN_PATH`,
+    renewed in place) to the certificate names in `WORKLOAD_CLIENTS`
+    (default `treasury-svc`; any other: 403 `workload_not_registered`).
+    Every request carries the workload's own identity envelope
+    (identity-context, TR-05d4a), verified for audience
+    `intercompany-accounting-svc` only, bound to the presented certificate,
+    its session checked at identity-context and refused when that cannot be
+    done (503 `identity_status_unavailable`), a service account's, issued
+    to the certificate's workload, for one tenant, and on one of the
+    workload's routes: treasury-svc gets `POST
+    /v1/intercompany/entries/{id}/corrections` and `POST
+    /v1/intercompany/corrections/{id}/legs`, nothing else (`workload_scope`).
+    `internal/workload` is the same file as general-ledger-svc's (B35 there).
+    The plaintext listener is unchanged.
+  - *What treasury may do there.* Open a correction only under its own refs
+    (`treasury-return:<return_id>`, else 403 `workload_source`) and record
+    legs only of such a correction, authorized as
+    `INTERCOMPANY_TREASURY_RETURN_CORRECT` on the same entities as a person
+    (source entity to open, the leg's entity to record a leg); a person
+    keeps `INTERCOMPANY_ENTRY_CORRECT`. Reason, evidence and the
+    general-ledger verification of each leg's journal are unchanged (B17);
+    general-ledger-svc lets treasury correct only journals an accounting
+    event posted, so a leg can only record such a correction. Not checked
+    here: where the pair itself came from (this service records no source
+    for a pair); a correction opened on another pair stays INCOMPLETE and
+    blocks the close until its legs are booked or a person resolves it.
+  - *The accountable actor.* A workload names `accountable_actor_id` on the
+    open and on each leg (required, trimmed, at most 255, not the workload
+    principal: 400 `invalid_accountable_actor`); it is recorded apart from
+    `created_by_principal_id` / `recorded_by_principal_id`, with
+    `created_by_workload` / `recorded_by_workload`. A person is their own
+    accountable actor (naming someone else: 400). Replays are not
+    conflicts when someone else retries the same correction or leg. The
+    reads and the three correction events carry both (optional properties,
+    schemas 1.0.0 unchanged). The database enforces it: an accountable actor
+    on every new row (a row with neither actor nor workload is a person's
+    and names its writer, so code deployed before the migration keeps
+    working during the rollout; NOT VALID, so earlier rows are read as their
+    writer), never blank or padded, a workload's row naming someone else;
+    append-only as before. The down migration refuses while a row records an
+    accountable person apart from its writer, also as the tables' owner
+    (row security lifted around the check).
+  - *Interim and reversible.* The route list and ref namespace are code
+    (one workload). Operator steps are general-ledger-svc B35's (one
+    authorization-svc workload binding per tenant for both services, with
+    audience `*`).
+  - *Tests.* `internal/workload` (real mutual TLS), `internal/handler/
+    tr05d4_workload_test.go` (open and leg as itself, 13 refusals reaching
+    neither the store nor general-ledger-svc, a person's actor, the
+    routes), `internal/store/tr05d4_workload_pg_test.go` (real Postgres:
+    columns, events against their schemas, every guard, the down
+    migration's refusal as owner and a down/up over a row recorded in
+    between). Mutation checks with general-ledger-svc B35: 57 of 58 caught
+    (the one equivalent is GL's).
+- **B19. treasury-svc pairs a settled cross-entity transfer's journal under
+  its own identity (TR-05b1, CTO directive ZS-FIN-CTO-003 Q12; migration
+  000014; access-control 000084).** Until now the workload port (B18)
+  admitted treasury only for return corrections, so a settled transfer's
+  pair still needed a person (treasury forwarding their principal).
+  - *Route.* The workload port also admits `POST /v1/intercompany/entries`
+    for treasury-svc (exactly that path).
+  - *Entities.* The workload needs `INTERCOMPANY_TREASURY_TRANSFER_PAIR` on
+    both the source and the target entity (a person keeps
+    `INTERCOMPANY_ENTRY_CREATE` on the source entity).
+  - *Journal.* Before a new pair, general-ledger-svc is asked for the source
+    journal: it must say an accounting event posted it
+    (`source_execution_kind` EVENT, GL B36) under a transfer's id (a
+    canonical lower-case UUID), not be a correction, and be the source
+    entity's. Otherwise 403 `workload_scope` and nothing is created; a
+    missing journal is 403, general-ledger-svc down is 503
+    `gl_query_failed`. A person may still pair a manual journal (A6's checks
+    apply as before).
+  - *Replay.* A pair already recorded for the journal is the workload's
+    answer only when it pairs the same entities, amount (5000 = 5000.00) and
+    currency; otherwise 409 `source_journal_conflict`, so the workload
+    cannot read another pair by naming its journal. A person's replay is
+    unchanged.
+  - *Writer.* The pair records `created_by_workload` (trimmed, non-blank,
+    written once: a trigger refuses any change while the status still
+    moves); its first transition and `intercompany.entry.created` name the
+    workload's principal as actor, as before. The read carries it. The
+    down migration refuses once a workload created a pair (also as the
+    table's owner under FORCE row security).
+  - *Interim and reversible.* The route and the journal rule are code (one
+    workload). Operator steps are general-ledger-svc B36's (add the action
+    to the tenant's workload binding; grant it on both entities).
+  - *Tests.* `internal/handler/tr05b1_workload_pairing_test.go` (the pair as
+    itself and its replay, a person unchanged, 7 journals that are not a
+    transfer's plus a missing journal and GL down, each entity's grant and
+    an outage, 4 conflicting pairs and the same pair returned),
+    `internal/store/tr05b1_workload_pairing_pg_test.go` (real Postgres: the
+    column, replay, written once, blank or padded refused, the down
+    migration's refusal as owner and a down/up over a pair created in
+    between). Mutation checks: with general-ledger-svc B36.

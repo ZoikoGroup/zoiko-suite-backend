@@ -176,6 +176,9 @@
         "settled": {
           "$ref": "#/components/messages/payment-execution-state.settled"
         },
+        "settlement-evidenced": {
+          "$ref": "#/components/messages/payment-execution-state.settlement-evidenced"
+        },
         "statement-conflict-raised": {
           "$ref": "#/components/messages/payment-execution-state.statement-conflict-raised"
         },
@@ -490,7 +493,7 @@
       },
       "inbound-settlement.confirmed": {
         "contentType": "application/json",
-        "description": "Producer: Banking Connector Service. Primary consumers / intent: Accounts Receivable cash application (AR-08 receipt create or link); Treasury (D5, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "description": "Producer: Banking Connector Service. Primary consumers / intent: Accounts Receivable cash application (AR-08 receipt create or link); Treasury (D5, CTO directive ZS-BNK05-CTO-001); treasury-svc (TR-05c3: a TRANSFER credit into a treasury account, kept for a person to link as a transfer's credit leg). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
         "name": "com.zoikosuite.banking.inbound-settlement.confirmed",
         "payload": {
           "$ref": "#/components/schemas/CloudEventEnvelope"
@@ -502,7 +505,7 @@
       },
       "inbound-settlement.reversed": {
         "contentType": "application/json",
-        "description": "Producer: Banking Connector Service. Primary consumers / intent: Accounts Receivable cash application (blocks the receipt); Treasury (D5, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "description": "Producer: Banking Connector Service. Primary consumers / intent: Accounts Receivable cash application (blocks the receipt); Treasury (D5, CTO directive ZS-BNK05-CTO-001); treasury-svc (TR-05c3: a reversed TRANSFER credit evidences no transfer leg). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
         "name": "com.zoikosuite.banking.inbound-settlement.reversed",
         "payload": {
           "$ref": "#/components/schemas/CloudEventEnvelope"
@@ -714,6 +717,18 @@
         "summary": "Payment Execution State: settled.",
         "title": "payment-execution-state settled",
         "x-zoiko-event-type": "com.zoikosuite.banking.payment-execution-state.settled",
+        "x-zoiko-origin": "extension"
+      },
+      "payment-execution-state.settlement-evidenced": {
+        "contentType": "application/json",
+        "description": "Producer: Payment Status Service. Primary consumers / intent: treasury-svc (TR-05c3: the paying leg's bank booking and value dates for a held cross-entity journal; tracker TR-05c2). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.payment-execution-state.settlement-evidenced",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Payment Execution State: settlement-evidenced.",
+        "title": "payment-execution-state settlement-evidenced",
+        "x-zoiko-event-type": "com.zoikosuite.banking.payment-execution-state.settlement-evidenced",
         "x-zoiko-origin": "extension"
       },
       "payment-execution-state.statement-conflict-raised": {
@@ -1598,6 +1613,9 @@
         },
         {
           "$ref": "#/channels/payment-execution-state/messages/settled"
+        },
+        {
+          "$ref": "#/channels/payment-execution-state/messages/settlement-evidenced"
         },
         {
           "$ref": "#/channels/payment-execution-state/messages/statement-conflict-raised"

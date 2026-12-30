@@ -25,6 +25,17 @@ type JournalDetail struct {
 	FiscalPeriod string `json:"fiscal_period"`
 
 	Lines []JournalLine `json:"lines"`
+
+	// CorrectionOfJournalID is the journal this one corrects, when it is a
+	// general-ledger-svc linked correction (TR-05d1). TR-05d2 requires a
+	// correction leg's journal to name the leg's original journal here.
+	CorrectionOfJournalID *string `json:"correction_of_journal_id"`
+
+	// SourceEventID and SourceExecutionKind are the journal's source event and the kind of the posting execution that
+	// wrote it under that event (EVENT for an accounting event; empty when none did, such as a manual journal carrying
+	// a source id). TR-05b1 lets a workload pair only a journal an accounting event posted.
+	SourceEventID       *string `json:"source_event_id"`
+	SourceExecutionKind string  `json:"source_execution_kind"`
 }
 
 // JournalLine amounts are decoded as exact decimals, never float64:

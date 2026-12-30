@@ -30,12 +30,24 @@ func scanStatement(row pgx.Row, s *domain.BankStatement) error {
 		&s.RawFileDocumentID, &s.RawFileChecksumSHA256)
 }
 
+// statementLineColumns is every stored line column, value_date as YYYY-MM-DD text (NULL when the bank gave none).
+const statementLineColumns = `line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code, created_at, to_char(value_date, 'YYYY-MM-DD')`
+
+func scanStatementLine(row pgx.Row, l *domain.StatementLine) error {
+	return row.Scan(&l.LineID, &l.StatementID, &l.TenantID, &l.LineSeq, &l.PostedDate, &l.Amount, &l.Currency, &l.Description, &l.RawReference, &l.BankCode, &l.CreatedAt, &l.ValueDate)
+}
+
 // IngestStatement is BNK-03's real entry point: a RECEIVED-status header
 // plus its immutable evidence lines, written in one transaction.
 // Idempotent on (connection_id, content_hash) — a re-uploaded statement
 // returns the original import rather than double-ingesting it.
 func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req domain.IngestStatementLinesRequest, actorPrincipalID, correlationID string) (*domain.IngestStatementResult, error) {
 	result := &domain.IngestStatementResult{}
+	// The handler checks value dates first; this is the store's own guard, since ::date would accept and
+	// reinterpret forms the contract refuses (TR-05c1).
+	if err := domain.ValidateLineValueDates(req.Lines); err != nil {
+		return nil, err
+	}
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
 		statementID := uuid.New().String()
 		var s domain.BankStatement
@@ -70,6 +82,7 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 			descriptions := make([]string, len(req.Lines))
 			rawReferences := make([]string, len(req.Lines))
 			bankCodes := make([]string, len(req.Lines))
+			valueDates := make([]*string, len(req.Lines)) // nil = the bank gave none (TR-05c1)
 			for i, line := range req.Lines {
 				lineIDs[i] = uuid.New().String()
 				statementIDs[i] = s.StatementID
@@ -81,30 +94,31 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 				descriptions[i] = line.Description
 				rawReferences[i] = line.RawReference
 				bankCodes[i] = line.BankCode
+				valueDates[i] = line.ValueDate
 			}
 			rows, err := tx.Query(ctx, `
 				WITH input AS (
 					SELECT *
 					FROM unnest(
 						$1::text[], $2::text[], $3::text[], $4::int4[], $5::timestamptz[],
-						$6::text[], $7::text[], $8::text[], $9::text[], $10::text[]
-					) AS t(line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code)
+						$6::text[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[]
+					) AS t(line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code, value_date)
 				), inserted AS (
-					INSERT INTO bank_statement_lines (line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code)
-					SELECT line_id, statement_id, tenant_id, line_seq, posted_date, amount::numeric, currency, description, raw_reference, bank_code
+					INSERT INTO bank_statement_lines (line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code, value_date)
+					SELECT line_id, statement_id, tenant_id, line_seq, posted_date, amount::numeric, currency, description, raw_reference, bank_code, value_date::date
 					FROM input
-					RETURNING line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code, created_at
+					RETURNING line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code, created_at, value_date
 				)
-				SELECT line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code, created_at
+				SELECT `+statementLineColumns+`
 				FROM inserted ORDER BY line_seq ASC`,
-				lineIDs, statementIDs, tenantIDs, seqs, postedDates, amounts, currencies, descriptions, rawReferences, bankCodes)
+				lineIDs, statementIDs, tenantIDs, seqs, postedDates, amounts, currencies, descriptions, rawReferences, bankCodes, valueDates)
 			if err != nil {
 				return err
 			}
 			defer rows.Close()
 			for rows.Next() {
 				var l domain.StatementLine
-				if err := rows.Scan(&l.LineID, &l.StatementID, &l.TenantID, &l.LineSeq, &l.PostedDate, &l.Amount, &l.Currency, &l.Description, &l.RawReference, &l.BankCode, &l.CreatedAt); err != nil {
+				if err := scanStatementLine(rows, &l); err != nil {
 					return err
 				}
 				result.Lines = append(result.Lines, l)
@@ -131,15 +145,15 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 		if err := scanStatement(row, &s); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code, created_at
-			FROM bank_statement_lines WHERE statement_id=$1 ORDER BY line_seq ASC`, s.StatementID)
+		rows, err := tx.Query(ctx, `SELECT `+statementLineColumns+`
+			FROM bank_statement_lines WHERE statement_id=$1 AND tenant_id=$2 ORDER BY line_seq ASC`, s.StatementID, tenantID)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var l domain.StatementLine
-			if err := rows.Scan(&l.LineID, &l.StatementID, &l.TenantID, &l.LineSeq, &l.PostedDate, &l.Amount, &l.Currency, &l.Description, &l.RawReference, &l.BankCode, &l.CreatedAt); err != nil {
+			if err := scanStatementLine(rows, &l); err != nil {
 				return err
 			}
 			result.Lines = append(result.Lines, l)
@@ -160,10 +174,9 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 // canonical write is derived from this row, not from the request body.
 func loadStatementLine(ctx context.Context, tx pgx.Tx, tenantID, lineID string) (*domain.StatementLine, error) {
 	var l domain.StatementLine
-	err := tx.QueryRow(ctx, `
-		SELECT line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code, created_at
-		FROM bank_statement_lines WHERE line_id=$1 AND tenant_id=$2`, lineID, tenantID).
-		Scan(&l.LineID, &l.StatementID, &l.TenantID, &l.LineSeq, &l.PostedDate, &l.Amount, &l.Currency, &l.Description, &l.RawReference, &l.BankCode, &l.CreatedAt)
+	err := scanStatementLine(tx.QueryRow(ctx, `
+		SELECT `+statementLineColumns+`
+		FROM bank_statement_lines WHERE line_id=$1 AND tenant_id=$2`, lineID, tenantID), &l)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrStatementLineNotFound
@@ -412,14 +425,14 @@ func (p *PgStore) enqueueTransactionConfirmed(ctx context.Context, tx pgx.Tx, te
 	var amount exact.Decimal
 	err := tx.QueryRow(ctx, `
 		SELECT t.transaction_id, t.tenant_id, c.legal_entity_id, s.statement_id, t.statement_line_id, s.connection_id,
-		       c.bank_account_id, t.transaction_date, t.amount, t.currency, l.raw_reference, t.mapping_version
+		       c.bank_account_id, t.transaction_date, t.amount, t.currency, l.raw_reference, t.mapping_version, to_char(t.value_date, 'YYYY-MM-DD')
 		FROM bank_transactions_canonical t
 		JOIN bank_statement_lines l ON l.line_id = t.statement_line_id AND l.tenant_id = t.tenant_id
 		JOIN bank_statements s ON s.statement_id = l.statement_id AND s.tenant_id = t.tenant_id
 		JOIN bank_connections c ON c.connection_id = s.connection_id AND c.tenant_id = t.tenant_id
 		WHERE t.tenant_id = $1 AND t.transaction_id = $2 AND t.status = 'NORMALIZED' AND s.status = 'ACCEPTED'`,
 		tenantID, transactionID).Scan(&ev.TransactionID, &ev.TenantID, &ev.LegalEntityID, &ev.StatementID, &ev.StatementLineID,
-		&ev.ConnectionID, &ev.BankAccountID, &ev.TransactionDate, &amount, &ev.Currency, &ev.RawReference, &ev.MappingVersion)
+		&ev.ConnectionID, &ev.BankAccountID, &ev.TransactionDate, &amount, &ev.Currency, &ev.RawReference, &ev.MappingVersion, &ev.ValueDate)
 	if err != nil {
 		return fmt.Errorf("load confirmed transaction %s: %w", transactionID, err)
 	}
@@ -576,11 +589,13 @@ func (p *PgStore) execWithTenant(ctx context.Context, sql string, args ...interf
 }
 
 const canonicalTxnColumns = `
-	transaction_id, tenant_id, statement_line_id, mapping_version, transaction_date, amount, currency, category, counterparty, status, superseded_by, created_by_principal_id, created_at`
+	transaction_id, tenant_id, statement_line_id, mapping_version, transaction_date, amount, currency, category, counterparty, status, superseded_by, created_by_principal_id, created_at,
+	to_char(value_date, 'YYYY-MM-DD')`
 
 func scanCanonicalTxn(row pgx.Row, t *domain.CanonicalTransaction) error {
 	var supersededBy *string
-	err := row.Scan(&t.TransactionID, &t.TenantID, &t.StatementLineID, &t.MappingVersion, &t.TransactionDate, &t.Amount, &t.Currency, &t.Category, &t.Counterparty, &t.Status, &supersededBy, &t.CreatedByPrincipalID, &t.CreatedAt)
+	err := row.Scan(&t.TransactionID, &t.TenantID, &t.StatementLineID, &t.MappingVersion, &t.TransactionDate, &t.Amount, &t.Currency, &t.Category, &t.Counterparty, &t.Status, &supersededBy, &t.CreatedByPrincipalID, &t.CreatedAt,
+		&t.ValueDate)
 	if err != nil {
 		return err
 	}
@@ -665,10 +680,10 @@ func (p *PgStore) NormalizeTransaction(ctx context.Context, params domain.Normal
 
 		var t domain.CanonicalTransaction
 		row := tx.QueryRow(ctx, `
-			INSERT INTO bank_transactions_canonical (transaction_id, tenant_id, statement_line_id, transaction_date, amount, currency, category, counterparty, created_by_principal_id)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+			INSERT INTO bank_transactions_canonical (transaction_id, tenant_id, statement_line_id, transaction_date, amount, currency, category, counterparty, created_by_principal_id, value_date)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::date)
 			RETURNING `+canonicalTxnColumns,
-			uuid.New().String(), params.TenantID, params.StatementLineID, line.PostedDate, line.Amount, line.Currency, category, params.Counterparty, params.ActorPrincipalID)
+			uuid.New().String(), params.TenantID, params.StatementLineID, line.PostedDate, line.Amount, line.Currency, category, params.Counterparty, params.ActorPrincipalID, line.ValueDate)
 		if err := scanCanonicalTxn(row, &t); err != nil {
 			return err
 		}
@@ -745,10 +760,10 @@ func (p *PgStore) ReNormalizeTransaction(ctx context.Context, params domain.ReNo
 			return err
 		}
 		row := tx.QueryRow(ctx, `
-			INSERT INTO bank_transactions_canonical (transaction_id, tenant_id, statement_line_id, mapping_version, transaction_date, amount, currency, category, counterparty, created_by_principal_id)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			INSERT INTO bank_transactions_canonical (transaction_id, tenant_id, statement_line_id, mapping_version, transaction_date, amount, currency, category, counterparty, created_by_principal_id, value_date)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::date)
 			RETURNING `+canonicalTxnColumns,
-			newID, params.TenantID, prior.StatementLineID, prior.MappingVersion+1, line.PostedDate, line.Amount, line.Currency, params.Category, params.Counterparty, params.ActorPrincipalID)
+			newID, params.TenantID, prior.StatementLineID, prior.MappingVersion+1, line.PostedDate, line.Amount, line.Currency, params.Category, params.Counterparty, params.ActorPrincipalID, line.ValueDate)
 		if err := scanCanonicalTxn(row, &newTxn); err != nil {
 			return err
 		}
@@ -832,10 +847,10 @@ func (p *PgStore) ApproveMappingException(ctx context.Context, params domain.App
 		}
 
 		txnRow := tx.QueryRow(ctx, `
-			INSERT INTO bank_transactions_canonical (transaction_id, tenant_id, statement_line_id, transaction_date, amount, currency, category, counterparty, created_by_principal_id)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+			INSERT INTO bank_transactions_canonical (transaction_id, tenant_id, statement_line_id, transaction_date, amount, currency, category, counterparty, created_by_principal_id, value_date)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::date)
 			RETURNING `+canonicalTxnColumns,
-			uuid.New().String(), params.TenantID, e.StatementLineID, line.PostedDate, line.Amount, line.Currency, params.Category, params.Counterparty, params.ApproverPrincipalID)
+			uuid.New().String(), params.TenantID, e.StatementLineID, line.PostedDate, line.Amount, line.Currency, params.Category, params.Counterparty, params.ApproverPrincipalID, line.ValueDate)
 		if err := scanCanonicalTxn(txnRow, &t); err != nil {
 			return err
 		}
@@ -928,7 +943,7 @@ func (p *PgStore) MappingExceptionLegalEntity(ctx context.Context, tenantID, exc
 const listCanonicalTransactionsSQL = `
 	SELECT t.transaction_id, t.tenant_id, c.legal_entity_id, c.connection_id, c.bank_account_id,
 	       t.statement_line_id, t.mapping_version, t.transaction_date, t.amount::text,
-	       t.currency, t.category, t.counterparty, t.status
+	       t.currency, t.category, t.counterparty, t.status, to_char(t.value_date, 'YYYY-MM-DD')
 	FROM bank_transactions_canonical t
 	JOIN bank_statement_lines l ON l.line_id = t.statement_line_id
 	JOIN bank_statements s ON s.statement_id = l.statement_id
@@ -967,7 +982,7 @@ func (p *PgStore) ListCanonicalTransactions(ctx context.Context, q domain.ListTr
 			var bankAccountID string
 			if err := rows.Scan(&it.TransactionID, &it.TenantID, &it.LegalEntityID, &it.ConnectionID, &bankAccountID,
 				&it.StatementLineID, &it.MappingVersion, &it.TransactionDate, &it.Amount,
-				&it.Currency, &it.Category, &it.Counterparty, &it.Status); err != nil {
+				&it.Currency, &it.Category, &it.Counterparty, &it.Status, &it.ValueDate); err != nil {
 				return err
 			}
 			if bankAccountID != "" {
@@ -997,7 +1012,7 @@ const rawLineageSQL = `
 	SELECT t.transaction_id, t.tenant_id, t.status, t.mapping_version, t.superseded_by,
 	       l.line_id, l.line_seq, l.raw_reference, l.bank_code, l.posted_date,
 	       s.statement_id, s.content_hash, s.source_id,
-	       c.connection_id, c.legal_entity_id, c.bank_account_id
+	       c.connection_id, c.legal_entity_id, c.bank_account_id, to_char(l.value_date, 'YYYY-MM-DD')
 	FROM bank_transactions_canonical t
 	JOIN bank_statement_lines l ON l.line_id = t.statement_line_id
 	JOIN bank_statements s ON s.statement_id = l.statement_id
@@ -1020,7 +1035,7 @@ func (p *PgStore) GetRawLineage(ctx context.Context, tenantID, transactionID str
 		return row.Scan(&l.TransactionID, &l.TenantID, &l.Status, &l.MappingVersion, &supersededBy,
 			&l.StatementLineID, &l.LineSeq, &l.RawReference, &l.BankCode, &l.PostedDate,
 			&l.StatementID, &l.StatementContentHash, &l.StatementSourceID,
-			&l.ConnectionID, &l.LegalEntityID, &bankAccountID)
+			&l.ConnectionID, &l.LegalEntityID, &bankAccountID, &l.ValueDate)
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

@@ -202,7 +202,7 @@ func paymentForSubject(ctx context.Context, tx pgx.Tx, tenantID string, sub doma
 func (s *PgStore) applyStatementOutcome(ctx context.Context, tx pgx.Tx, t domain.StatementTransaction, sub domain.AttemptSubject,
 	p *domain.PaymentExecutionState, outcome, reason, correlationID string) error {
 	actor := domain.StatementActor
-	evidenceRef := "bank-statement-line:" + t.StatementLineID
+	evidenceRef := domain.StatementEvidenceReference(t.StatementLineID)
 	detail := fmt.Sprintf("%s (statement %s, line %s, transaction %s, reference %q, amount %s %s)",
 		reason, t.StatementID, t.StatementLineID, t.TransactionID, t.RawReference, t.Amount, t.Currency)
 
@@ -210,10 +210,12 @@ func (s *PgStore) applyStatementOutcome(ctx context.Context, tx pgx.Tx, t domain
 	case domain.MatchSettled:
 		updated, err := scanState(tx.QueryRow(ctx, `
 			UPDATE payment_execution_states
-			SET status = 'SETTLED', finality_source = $3, mapping_version = $4, updated_at = NOW()
+			SET status = 'SETTLED', finality_source = $3, mapping_version = $4, updated_at = NOW(),
+			    settlement_booking_date = $5::date, settlement_value_date = $6::date, settlement_evidence_reference = $7
 			WHERE tenant_id = $2::uuid AND payment_id = $1
 			RETURNING `+stateColumns,
-			p.PaymentID, t.TenantID, domain.FinalitySourceStatement, domain.StatementMappingVersion))
+			p.PaymentID, t.TenantID, domain.FinalitySourceStatement, domain.StatementMappingVersion,
+			t.BookingDate(), t.ValueDate, evidenceRef))
 		if err != nil {
 			return err
 		}
@@ -265,7 +267,25 @@ func (s *PgStore) applyStatementOutcome(ctx context.Context, tx pgx.Tx, t domain
 			})
 
 	case domain.MatchConfirmed:
-		return s.recordEvent(ctx, tx, p.TenantID, p.PaymentID, domain.EventStatementConfirmationLinked, string(p.Status), string(p.Status), "", detail, actor)
+		if err := s.recordEvent(ctx, tx, p.TenantID, p.PaymentID, domain.EventStatementConfirmationLinked, string(p.Status), string(p.Status), "", detail, actor); err != nil {
+			return err
+		}
+		if p.SettlementEvidenceReference != nil {
+			return nil // already evidenced by a statement line; its dates stand (TR-05c2)
+		}
+		// A payment settled by a provider or by hand gets its bank dates from the line that confirms it, and says
+		// so: whoever posts on the settlement (treasury-svc's held journal) waits for exactly this.
+		updated, err := scanState(tx.QueryRow(ctx, `
+			UPDATE payment_execution_states
+			SET settlement_booking_date = $3::date, settlement_value_date = $4::date, settlement_evidence_reference = $5, updated_at = NOW()
+			WHERE tenant_id = $2::uuid AND payment_id = $1 AND settlement_evidence_reference IS NULL
+			RETURNING `+stateColumns,
+			p.PaymentID, t.TenantID, t.BookingDate(), t.ValueDate, evidenceRef))
+		if err != nil {
+			return err
+		}
+		return s.enqueueEvent(ctx, tx, canonicalForLegacy(domain.EventStatementSettlementEvidenced), domain.EventStatementSettlementEvidenced,
+			"payment-execution-state", p.PaymentID, strOrEmpty(updated.TenantID), updated.LegalEntityID, actor, correlationID, updated)
 
 	case domain.MatchHeld:
 		return s.recordEvent(ctx, tx, p.TenantID, p.PaymentID, domain.EventStatementEvidenceHeld, string(p.Status), string(p.Status), "", detail, actor)
@@ -276,20 +296,26 @@ func (s *PgStore) applyStatementOutcome(ctx context.Context, tx pgx.Tx, t domain
 func insertMatch(ctx context.Context, tx pgx.Tx, t domain.StatementTransaction, paymentID *string, attemptID, outcome, detail string) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO statement_payment_matches (tenant_id, legal_entity_id, statement_line_id, transaction_id, statement_id,
-			bank_account_id, transaction_date, amount, currency, raw_reference, payment_id, attempt_id, outcome, detail, actor_principal_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::numeric, $9, $10, $11, $12, $13, $14, $15)`,
+			bank_account_id, transaction_date, amount, currency, raw_reference, payment_id, attempt_id, outcome, detail, actor_principal_id,
+			value_date)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::numeric, $9, $10, $11, $12, $13, $14, $15, $16::date)`,
 		t.TenantID, t.LegalEntityID, t.StatementLineID, t.TransactionID, t.StatementID, t.BankAccountID, t.TransactionDate,
-		t.Amount, t.Currency, t.RawReference, paymentID, attemptID, outcome, detail, domain.StatementActor)
+		t.Amount, t.Currency, t.RawReference, paymentID, attemptID, outcome, detail, domain.StatementActor, t.ValueDate)
 	return err
 }
 
 // statementEvidenceHash fingerprints the bank facts a statement settlement rests on, in a fixed order,
-// so the finality evidence can be checked against the line later.
+// so the finality evidence can be checked against the line later. The bank's value date is one of them when
+// the line has one (TR-05c2); a line without one hashes exactly as before, so earlier hashes still verify.
 func statementEvidenceHash(t domain.StatementTransaction) string {
-	canonical := strings.Join([]string{
+	facts := []string{
 		t.TenantID, t.LegalEntityID, t.StatementID, t.StatementLineID, t.TransactionID, t.BankAccountID,
 		t.TransactionDate.UTC().Format(time.RFC3339Nano), t.Amount, strings.ToUpper(t.Currency), t.RawReference,
-	}, "\x1f")
+	}
+	if t.ValueDate != nil {
+		facts = append(facts, "value_date="+*t.ValueDate)
+	}
+	canonical := strings.Join(facts, "\x1f")
 	sum := sha256.Sum256([]byte(canonical))
 	return hex.EncodeToString(sum[:])
 }

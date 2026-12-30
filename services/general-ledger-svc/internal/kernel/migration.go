@@ -868,12 +868,16 @@ func (s *MigrationService) Reconcile(ctx context.Context, tenant string, a Actor
 	if len(rec.Differences) > 0 {
 		rec.Status = "BREAK"
 	}
+	// A break is ACC-17's MigrationReconciliationFailed (tracker PC-03i). Both names are written out so the asyncapi parity
+	// check sees them raised.
+	fact := "migration-batch.break-raised"
 	hash := ""
 	if rec.Status == "MATCHED" {
+		fact = "migration-batch.reconciled"
 		hash = evidenceHash(b, rec)
 	}
 	return s.Repo.RecordMigrationReconciliation(ctx, tenant, id, a.PrincipalID, rec, hash, s.now(),
-		s.event("migration-batch."+strings.ToLower(map[string]string{"MATCHED": "reconciled", "BREAK": "break-raised"}[rec.Status]), b, a, map[string]any{"status": rec.Status, "differences": len(rec.Differences), "evidence_hash": hash}))
+		s.event(fact, b, a, map[string]any{"status": rec.Status, "differences": len(rec.Differences), "evidence_hash": hash}))
 }
 
 // evidenceHash binds everything the batch rests on: the extract, the lines, the mapping, the approval and the reconciliation.

@@ -2,6 +2,7 @@ package handler_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -192,5 +193,47 @@ func TestAuthority_ReopenApproval_RefusedByREF05_StaysClosed(t *testing.T) {
 	}
 	if got := e.store.periods["fp"].CloseStatus; got != domain.PeriodHardClosed {
 		t.Fatalf("a refused reopen must leave the period hard-closed, got %s", got)
+	}
+}
+
+// PC-01: once REF-05 has accepted the hard close, the authority says the period is closed. A local failure after that must
+// not lift the kernel seal, or GL would take postings into a period its authority has closed; a retry finishes the close.
+func TestAuthority_HardClose_LocalFailureAfterREF05Accepted_KeepsTheKernelSeal(t *testing.T) {
+	k := &stubKernel{}
+	e := newMirrorEnv(t, mirrorOpts{authoritative: true, ref05State: "SOFT_CLOSED", kernel: k})
+	e.reviewPeriod("fp")
+	e.store.lockErr = errors.New("database unavailable")
+	rr := doReqAs(e.router, http.MethodPost, "/v1/close/periods/fp/hard-close", nil, "certifier-1", testTenantID)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("the local close fails: %d %s", rr.Code, rr.Body.String())
+	}
+	if e.stub.state != "HARD_CLOSED" || e.store.periods["fp"].CloseStatus != domain.PeriodCloseReview {
+		t.Fatalf("REF-05 %s, local %s", e.stub.state, e.store.periods["fp"].CloseStatus)
+	}
+	if k.actions() != "SEAL" {
+		t.Fatalf("the seal stays while the authority says closed: %s", k.actions())
+	}
+
+	e.store.lockErr = nil
+	rr = doReqAs(e.router, http.MethodPost, "/v1/close/periods/fp/hard-close", nil, "certifier-1", testTenantID)
+	if rr.Code != http.StatusOK || e.store.periods["fp"].CloseStatus != domain.PeriodHardClosed {
+		t.Fatalf("the retry completes the close: %d %s", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(k.actions(), "REOPEN") {
+		t.Fatalf("nothing lifted the seal: %s", k.actions())
+	}
+}
+
+// The contrast: when REF-05 refuses, the period is not closed anywhere, so the seal this request took is lifted again.
+func TestAuthority_HardClose_RefusedByREF05_LiftsTheKernelSeal(t *testing.T) {
+	k := &stubKernel{}
+	e := newMirrorEnv(t, mirrorOpts{authoritative: true, ref05State: "SOFT_CLOSED", kernel: k})
+	e.stub.cmdStatus, e.stub.cmdCode, e.stub.cmdOnly = http.StatusConflict, "SOD_DENIED", "hard-close"
+	e.reviewPeriod("fp")
+	if rr := doReqAs(e.router, http.MethodPost, "/v1/close/periods/fp/hard-close", nil, "certifier-1", testTenantID); rr.Code != http.StatusConflict {
+		t.Fatalf("%d %s", rr.Code, rr.Body.String())
+	}
+	if k.actions() != "SEAL,REOPEN" {
+		t.Fatalf("a close the authority refused lifts its seal: %s", k.actions())
 	}
 }

@@ -1,5 +1,5 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.payment-execution-state.returned (payment-status-svc, schema 1.0.0). OBSERVED contract inferred from 1 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.payment-execution-state.returned (payment-status-svc, schema 1.1.0; 1.1.0 adds the optional statement settlement evidence, TR-05c2). OBSERVED contract inferred from 1 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
   "properties": {
     "ConflictReason": {
       "type": "string"
@@ -30,6 +30,20 @@
       "type": "string"
     },
     "ProviderRequestID": {
+      "type": "string"
+    },
+    "SettlementBookingDate": {
+      "description": "The booking date of the bank statement line that settled or confirmed the payment, YYYY-MM-DD (TR-05c2). Absent until a statement line evidences the settlement (a provider-reported or manual settlement has none).",
+      "format": "date",
+      "type": "string"
+    },
+    "SettlementEvidenceReference": {
+      "description": "The statement line the settlement rests on, \"bank-statement-line:<banking-connector line id>\" (TR-05c2). Set once, never changed.",
+      "type": "string"
+    },
+    "SettlementValueDate": {
+      "description": "The bank's value date of that statement line, YYYY-MM-DD (TR-05c2). Absent when the bank gave none or no statement line has evidenced the settlement; never the booking date.",
+      "format": "date",
       "type": "string"
     },
     "SourceReference": {

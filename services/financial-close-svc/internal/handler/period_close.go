@@ -273,7 +273,7 @@ func (h *Handler) decideReopen(w http.ResponseWriter, r *http.Request, approve b
 		if why == "" {
 			why = rr.Reason
 		}
-		if _, err := h.kernel.ApplyKernelPeriodSeal(r.Context(), tenantID, principalID, fp.LegalEntityID, fp.PeriodName, "REOPEN", "reopen-request:"+requestID, why); err != nil {
+		if _, err := h.kernel.ApplyKernelPeriodSeal(r.Context(), tenantID, principalID, fp.LegalEntityID, fp.PeriodName, "REOPEN", "reopen-request:"+requestID, why, "reopen-request:"+requestID); err != nil {
 			h.log.Error("failed to lift the period seal in the accounting kernel", zap.String("request_id", requestID), zap.Error(err))
 			writeError(w, http.StatusServiceUnavailable, "kernel_unavailable", "the period seal in the accounting kernel could not be lifted: "+err.Error())
 			return

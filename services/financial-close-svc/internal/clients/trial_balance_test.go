@@ -248,3 +248,34 @@ func TestGetUnpostedJournalsCount_SendsThePeriod(t *testing.T) {
 		t.Fatalf("legal_entity_id = %q, want le-1", got.Get("legal_entity_id"))
 	}
 }
+
+// ID-13: general-ledger-svc answers a retried compile (same Idempotency-Key) with 200 and the dataset it compiled the
+// first time. That is a success, not an unavailable ledger.
+func TestCompileTrialBalance_AReplayedCompileIsAccepted(t *testing.T) {
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("Idempotency-Key")
+		w.Header().Set("Idempotent-Replay", "true")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"trial_balance_snapshot_id": "tb-1",
+			"ledger_watermark":          42,
+			"lines": []map[string]any{
+				{"account_code": "1000-Cash", "net_balance": "250.00"},
+				{"account_code": "4000-Rev", "net_balance": "-250.00"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	balances, err := newClients(t, srv.URL).CompileTrialBalance(t.Context(), "tenant-1", "le-1", "2026-01", "principal-1")
+	if err != nil {
+		t.Fatalf("a replay is a success: %v", err)
+	}
+	if balances["1000-Cash"] != 250 {
+		t.Fatalf("1000-Cash = %v, want 250", balances["1000-Cash"])
+	}
+	if gotKey == "" {
+		t.Fatal("the compile must carry an Idempotency-Key")
+	}
+}

@@ -14,6 +14,7 @@ type AllStores interface {
 	store.BNK0304Store
 	store.ControlPopulationStore
 	store.InboundSettlementStore
+	store.RailCalendarStore
 }
 
 // RegisterAll registers every business route of the service on r, in the
@@ -25,4 +26,5 @@ func RegisterAll(r chi.Router, h *Handler, st AllStores, bankAccts clients.BankA
 	RegisterBNK0304Routes(r, h, st)
 	RegisterControlPopulationRoutes(r, h, st)
 	RegisterInboundSettlementRoutes(r, h, st, st)
+	RegisterRailCalendarRoutes(r, h, st)
 }

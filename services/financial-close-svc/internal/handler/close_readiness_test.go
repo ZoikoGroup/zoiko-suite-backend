@@ -41,6 +41,9 @@ func octoberStore() *stubStore {
 	return s
 }
 
+// controlRun is a run on an asserted population, as one projected from the ZS-CONTROL engine would be (tracker PC-05
+// D1/D2): these close tests are about everything else the close checks. A run ACC-06 measures itself is
+// POPULATION_NOT_ASSERTED and never satisfies the close (pc05_population_assertion_test.go).
 func controlRun(ledger, status string, at time.Time, subledgerTotal, glBalance float64) domain.SubledgerControlRun {
 	account := map[string]string{"AR": "1100", "AP": "2100"}[ledger]
 	return domain.SubledgerControlRun{
@@ -48,6 +51,7 @@ func controlRun(ledger, status string, at time.Time, subledgerTotal, glBalance f
 		LegalEntityID: "le-1", FiscalPeriod: "2026-10", Subledger: ledger, ControlAccountCode: account,
 		SubledgerTotalAmount: subledgerTotal, GLControlBalanceAmount: glBalance,
 		DifferenceAmount: subledgerTotal - glBalance, Status: status, RunAt: at,
+		PopulationAssertion: domain.PopulationAsserted,
 	}
 }
 
@@ -238,7 +242,8 @@ func TestClose_SubledgerGateOffSkipsOnlyTheRuns(t *testing.T) {
 
 func requireControl(s *stubStore, subledger, book string) *domain.CloseRequirement {
 	cr := &domain.CloseRequirement{RequirementID: subledger + "-" + book, TenantID: testTenantID,
-		LegalEntityID: "le-1", Kind: domain.CloseRequirementSubledgerControl, Subledger: subledger, BookID: book}
+		LegalEntityID: "le-1", Kind: domain.CloseRequirementSubledgerControl, Subledger: subledger, BookID: book,
+		CreatedByPrincipalID: "controller-config"}
 	s.closeRequirements = append(s.closeRequirements, cr)
 	return cr
 }
@@ -317,7 +322,8 @@ func TestClose_BankExclusionIsNotASubledgerRequirement(t *testing.T) {
 	s := octoberStore()
 	bothMatched(s)
 	s.closeRequirements = append(s.closeRequirements, &domain.CloseRequirement{RequirementID: "x", TenantID: testTenantID,
-		LegalEntityID: "le-1", Kind: domain.CloseRequirementBankAccountExclusion, BankAccountID: "acct-petty", Reason: "petty cash"})
+		LegalEntityID: "le-1", Kind: domain.CloseRequirementBankAccountExclusion, BankAccountID: "acct-petty", Reason: "petty cash",
+		CreatedByPrincipalID: "treasurer-1"})
 	if code, _, body := lock(t, s, &stubClients{}); code != http.StatusOK {
 		t.Fatalf("an exclusion must not add a subledger requirement: %d %s", code, body)
 	}
@@ -464,7 +470,8 @@ func TestClose_BankAccountScope(t *testing.T) {
 	petty := barclays
 	petty.BankAccountID, petty.AccountName = "acct-petty", "Petty cash"
 	s.closeRequirements = append(s.closeRequirements, &domain.CloseRequirement{RequirementID: "ex-1", TenantID: testTenantID,
-		LegalEntityID: "le-1", Kind: domain.CloseRequirementBankAccountExclusion, BankAccountID: "acct-petty", Reason: "float under £200"})
+		LegalEntityID: "le-1", Kind: domain.CloseRequirementBankAccountExclusion, BankAccountID: "acct-petty", Reason: "float under £200",
+		CreatedByPrincipalID: "treasurer-1"})
 
 	cl := &stubClients{bankAccounts: []domain.BankAccountRef{closed, draft, suspended, opened, petty}}
 	code, resp, _ := lock(t, s, cl)
@@ -523,7 +530,8 @@ func TestClose_EvidencePinsWhatTheCloseReliedOn(t *testing.T) {
 	petty := barclays
 	petty.BankAccountID, petty.AccountName = "acct-petty", "Petty cash"
 	s.closeRequirements = append(s.closeRequirements, &domain.CloseRequirement{RequirementID: "ex-petty", TenantID: testTenantID,
-		LegalEntityID: "le-1", Kind: domain.CloseRequirementBankAccountExclusion, BankAccountID: "acct-petty", Reason: "float under £200"})
+		LegalEntityID: "le-1", Kind: domain.CloseRequirementBankAccountExclusion, BankAccountID: "acct-petty", Reason: "float under £200",
+		CreatedByPrincipalID: "treasurer-1"})
 	cl := &stubClients{bankAccounts: []domain.BankAccountRef{barclays, petty},
 		bankRecon: []domain.BankAccountReconStatus{certified("acct-barclays", "2026-10-30")}}
 
@@ -564,7 +572,7 @@ func TestClose_EvidencePinsWhatTheCloseReliedOn(t *testing.T) {
 		t.Fatalf("bank reconciliations pinned %+v", rel.BankReconciliations)
 	}
 	if len(rel.ExcludedBankAccounts) != 1 || rel.ExcludedBankAccounts[0].RequirementID != "ex-petty" ||
-		rel.ExcludedBankAccounts[0].Reason != "float under £200" {
+		rel.ExcludedBankAccounts[0].Reason != "float under £200" || rel.ExcludedBankAccounts[0].ApprovedByPrincipalID != "treasurer-1" {
 		t.Fatalf("waived accounts pinned %+v", rel.ExcludedBankAccounts)
 	}
 	if len(rel.ChecklistRequirementIDs) != 2 {

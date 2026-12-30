@@ -49,7 +49,9 @@ type Config struct {
 
 // ProviderConfig configures the live bank/PSP adapter.
 type ProviderConfig struct {
-	Enabled         bool
+	Enabled bool
+	// StubAllowed (PAYMENT_STUB_PROVIDER_ALLOWED) lets the legacy stub adapter send; development and tests only.
+	StubAllowed     bool
 	ConnectivityURL string // connectivity-api-bridge-svc
 	VaultURL        string // secret-vault-integration-svc
 	WorkloadID      string // this service's identity at the vault; the secret policy must allow it
@@ -93,7 +95,9 @@ func Load() (*Config, error) {
 
 func loadProviders() ProviderConfig {
 	c := ProviderConfig{
-		Enabled:         os.Getenv("PROVIDER_ADAPTERS_ENABLED") == "true",
+		Enabled: os.Getenv("PROVIDER_ADAPTERS_ENABLED") == "true",
+		// ZS-FIN-CTO-003 P0 containment: the stub adapter sends only where this is set (development and tests).
+		StubAllowed:     os.Getenv("PAYMENT_STUB_PROVIDER_ALLOWED") == "true",
 		ConnectivityURL: getEnvOrDefault("CONNECTIVITY_SERVICE_URL", "http://connectivity-api-bridge-svc:8118"),
 		VaultURL:        getEnvOrDefault("VAULT_SERVICE_URL", "http://secret-vault-integration-svc:8087"),
 		WorkloadID:      getEnvOrDefault("VAULT_WORKLOAD_ID", "payment-initiation-adapter-svc"),

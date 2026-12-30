@@ -12,6 +12,9 @@ WORKDIR /build/bank-reconciliation-svc
 # Copy dependency manifests first to leverage Docker layer caching:
 # if go.mod / go.sum are unchanged the module download layer is reused.
 COPY eventing /build/eventing
+# TR-18b2a: problem documents (identity-envelope/apicontract) and the Banking domain's stable problem types (_contract).
+COPY identity-envelope /build/identity-envelope
+COPY _contract /build/_contract
 COPY bank-reconciliation-svc/go.mod bank-reconciliation-svc/go.sum ./
 RUN go mod download
 

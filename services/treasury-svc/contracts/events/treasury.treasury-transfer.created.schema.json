@@ -10,6 +10,10 @@
     "is_cross_entity": {
       "type": "boolean"
     },
+    "purpose": {
+      "description": "TR-15: the transfer's purpose, bound into its approval (ZS-SVC-E-001 BNK-09, invariant 21). Absent on events emitted before TR-15.",
+      "type": "string"
+    },
     "source_account_id": {
       "type": "string"
     },
@@ -23,6 +27,10 @@
       "type": "string"
     },
     "transfer_id": {
+      "type": "string"
+    },
+    "value_date": {
+      "description": "TR-15: the approved value date, YYYY-MM-DD, that BNK-06 executes on. Absent on events emitted before TR-15.",
       "type": "string"
     }
   },

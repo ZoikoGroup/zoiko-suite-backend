@@ -2,6 +2,8 @@
 *
 !payment-initiation-adapter-svc
 !eventing
+!identity-envelope
+!_contract
 payment-initiation-adapter-svc/deployments
 **/*_test.go
 **/.git

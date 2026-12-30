@@ -123,8 +123,8 @@ func TestXC13_AllocationRuleAndRun_OtherTenantCannotReadOrChange(t *testing.T) {
 	}
 	probe := *rule
 	_, _ = s.ApproveAllocationRule(ctxB, &probe, "intruder", uuid.NewString(), testRequestHash, time.Now().UTC())
-	_ = s.ActivateAllocationRule(ctxB, ruleID)
-	_ = s.MarkAllocationRunFailed(ctxB, run.RunID, "intruder")
+	_ = s.ActivateAllocationRule(ctxB, ruleID, "c", "intruder")
+	_ = s.MarkAllocationRunFailed(ctxB, run.RunID, "intruder", "c", "intruder")
 
 	gotRule, err := s.GetAllocationRuleVersion(ctxA, ruleID)
 	if err != nil || gotRule.Status != domain.AllocationRuleStatusDraft || len(gotRule.Drivers) != 2 {
@@ -173,7 +173,7 @@ func TestXC13_FinancialSnapshot_OtherTenantCannotSealOrCertify(t *testing.T) {
 		t.Fatalf("create as A: %v", err)
 	}
 
-	_ = s.SealFinancialSnapshot(ctxB, snap.SnapshotID, "forged-hash", "forged-signature", "", time.Now().UTC())
+	_ = s.SealFinancialSnapshot(ctxB, snap.SnapshotID, "forged-hash", "forged-signature", "", "intruder", time.Now().UTC())
 	_ = s.CertifyFinancialSnapshot(ctxB, snap.SnapshotID, "intruder", "forged", time.Now().UTC())
 
 	after, err := s.GetFinancialSnapshot(ctxA, snap.SnapshotID)

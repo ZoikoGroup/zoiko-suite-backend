@@ -20,7 +20,8 @@ type AuthorizedSubject struct {
 	Amount          Decimal // exact
 	Currency        string
 	// ExecutionDate is the approved value date as YYYY-MM-DD, or empty when the upstream does not
-	// approve one (a treasury transfer and an AR refund execute on submission).
+	// approve one (an AR refund, and a treasury transfer created before treasury TR-15, execute on
+	// submission).
 	ExecutionDate string
 }
 

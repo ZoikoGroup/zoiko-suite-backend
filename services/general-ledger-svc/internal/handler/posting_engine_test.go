@@ -504,6 +504,126 @@ func TestReprocessFailedPosting_FailedWithJournal_RetriesTheCommit(t *testing.T)
 	}
 }
 
+// stageFailedWithJournal is an execution whose journal was created but whose commit failed.
+func stageFailedWithJournal(s *stubStore, journalStatus domain.JournalStatus) (journalID, reason string) {
+	journalID, reason = "j-1", "period was locked at commit time"
+	s.journals[journalID] = &domain.JournalHeader{
+		JournalID: journalID, TenantID: testTenantID, LegalEntityID: "e1",
+		FiscalPeriod: "2026-07", Status: journalStatus,
+	}
+	s.postingExecutions["x-1"] = &domain.PostingExecution{
+		ExecutionID: "x-1", TenantID: testTenantID, LegalEntityID: "e1",
+		Status: domain.PostingExecutionStatusFailed, JournalID: &journalID, FailureReason: &reason,
+	}
+	return journalID, reason
+}
+
+// The stub's getters hand out the stored pointer; a database gives each request its own
+// copy. A concurrent request is therefore staged by REPLACING the stored rows, so the
+// handler keeps the stale copy it read, exactly as it would against Postgres.
+func setJournalStatus(s *stubStore, journalID string, st domain.JournalStatus) {
+	j := *s.journals[journalID]
+	j.Status = st
+	s.journals[journalID] = &j
+}
+
+// ID-12. Two reprocesses read the same FAILED execution and the other one finalizes the
+// journal and records COMMITTED first. This one must answer with that stored result, not
+// 503, and must neither write FAILED over COMMITTED nor replace the winner's commit time.
+func TestReprocessFailedPosting_TheLoserOfARaceAnswersWithTheCommittedResult(t *testing.T) {
+	for _, start := range []domain.JournalStatus{domain.JournalStatusValidated, domain.JournalStatusPending} {
+		t.Run(string(start), func(t *testing.T) {
+			s := newStubStore()
+			journalID, _ := stageFailedWithJournal(s, start)
+			won := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
+			s.beforeTransition = func() {
+				s.beforeTransition = nil
+				setJournalStatus(s, journalID, domain.JournalStatusFinalized)
+				x := *s.postingExecutions["x-1"]
+				x.Status, x.CommittedAt, x.FailureReason = domain.PostingExecutionStatusCommitted, &won, nil
+				s.postingExecutions["x-1"] = &x
+			}
+			r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
+
+			rec := doRequest(r, http.MethodPost, "/v1/postings/x-1/reprocess", nil, "principal-1")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 with the committed result, got %d: %s", rec.Code, rec.Body.String())
+			}
+			got := s.postingExecutions["x-1"]
+			if got.Status != domain.PostingExecutionStatusCommitted || got.FailureReason != nil {
+				t.Fatalf("the loser overwrote the winner: status %q, reason %v", got.Status, got.FailureReason)
+			}
+			if got.CommittedAt == nil || !got.CommittedAt.Equal(won) {
+				t.Errorf("the winner's commit time must stand, got %v", got.CommittedAt)
+			}
+			var body domain.PostingExecution
+			_ = json.Unmarshal(rec.Body.Bytes(), &body)
+			if body.Status != domain.PostingExecutionStatusCommitted || body.CommittedAt == nil || !body.CommittedAt.Equal(won) {
+				t.Errorf("the response must be the stored committed execution, got %+v", body)
+			}
+		})
+	}
+}
+
+// ID-12. The winner finalized the journal but did not record COMMITTED (it crashed, or is
+// about to): the loser completes the record instead of failing it.
+func TestReprocessFailedPosting_TheLoserCompletesAWinnerThatDidNotRecordItsCommit(t *testing.T) {
+	s := newStubStore()
+	journalID, _ := stageFailedWithJournal(s, domain.JournalStatusValidated)
+	s.beforeTransition = func() {
+		s.beforeTransition = nil
+		setJournalStatus(s, journalID, domain.JournalStatusFinalized)
+	}
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
+
+	rec := doRequest(r, http.MethodPost, "/v1/postings/x-1/reprocess", nil, "principal-1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	got := s.postingExecutions["x-1"]
+	if got.Status != domain.PostingExecutionStatusCommitted || got.JournalID == nil || *got.JournalID != journalID || got.FailureReason != nil {
+		t.Errorf("expected COMMITTED against %s with no failure reason, got %+v", journalID, got)
+	}
+}
+
+// ID-12. The other reprocess has moved the journal but not finished: this one steps back
+// with 409 and leaves the execution exactly as it was.
+func TestReprocessFailedPosting_ARaceStillInProgressIsAConflictAndChangesNothing(t *testing.T) {
+	s := newStubStore()
+	journalID, reason := stageFailedWithJournal(s, domain.JournalStatusPending)
+	s.beforeTransition = func() {
+		s.beforeTransition = nil
+		setJournalStatus(s, journalID, domain.JournalStatusValidated)
+	}
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
+
+	rec := doRequest(r, http.MethodPost, "/v1/postings/x-1/reprocess", nil, "principal-1")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "reprocess_in_progress") {
+		t.Fatalf("expected 409 reprocess_in_progress, got %d: %s", rec.Code, rec.Body.String())
+	}
+	got := s.postingExecutions["x-1"]
+	if got.Status != domain.PostingExecutionStatusFailed || got.FailureReason == nil || *got.FailureReason != reason {
+		t.Errorf("the execution must be untouched, got status %q reason %v", got.Status, got.FailureReason)
+	}
+}
+
+// A refused transition that is not a race (the journal is still where we read it, so the
+// store itself refused) keeps failing the execution, as before ID-12.
+func TestReprocessFailedPosting_AStoreFailureStillFailsTheExecution(t *testing.T) {
+	s := newStubStore()
+	stageFailedWithJournal(s, domain.JournalStatusValidated)
+	s.transitionErr = domain.ErrStoreUnavailable
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
+
+	rec := doRequest(r, http.MethodPost, "/v1/postings/x-1/reprocess", nil, "principal-1")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := s.postingExecutions["x-1"]; got.Status != domain.PostingExecutionStatusFailed || got.FailureReason == nil {
+		t.Errorf("expected FAILED with the new reason, got %+v", got)
+	}
+}
+
 func TestReprocessFailedPosting_NoJournalEverCreated_RefusesRatherThanGuessing(t *testing.T) {
 	s := newStubStore()
 	reason := "store was down"

@@ -66,6 +66,25 @@ type FXExposureResponse struct {
 	TotalExposureAmount   Decimal            `json:"total_exposure_currency_amount"`
 	TotalFunctionalAmount Decimal            `json:"total_functional_currency_amount"`
 	AsOfTimestamp         time.Time          `json:"as_of_timestamp"`
+
+	// TR-17: the bank balances counted, whether a balance is missing or
+	// stale, and the source population's hash and item count.
+	BankBalances          []FXBankBalanceRef `json:"bank_balances"`
+	SourceIsStale         bool               `json:"source_is_stale"`
+	SourcePopulationHash  string             `json:"source_population_hash"`
+	SourcePopulationCount int                `json:"source_population_count"`
+
+	// TR-17b1 (B56). ReportingCurrency is the currency the figures are translated into, the one the caller asked for:
+	// FunctionalCurrency, functional_currency_amount and total_functional_currency_amount keep their names from before
+	// TR-17b1 and mean the same currency. EntityFunctionalCurrency is the legal entity's functional currency as REF-01
+	// states it: it decides what is foreign, and an exposure in it is refused.
+	ReportingCurrency               string            `json:"reporting_currency"`
+	EntityFunctionalCurrency        string            `json:"entity_functional_currency"`
+	EntityFunctionalCurrencySource  string            `json:"entity_functional_currency_source"`
+	EntityFunctionalCurrencyVersion int64             `json:"entity_functional_currency_version"`
+	Coverage                        []FXCoverageEntry `json:"coverage"`
+	RateBasis                       string            `json:"rate_basis"`
+	RateBasisNote                   string            `json:"rate_basis_note"`
 }
 
 // FXRateStalenessThreshold: a rate not refreshed within this window is
@@ -74,8 +93,11 @@ type FXExposureResponse struct {
 const FXRateStalenessThreshold = 24 * time.Hour
 
 type RunFXScenarioRequest struct {
-	LegalEntityID      string  `json:"legal_entity_id"`
-	ExposureCurrency   string  `json:"exposure_currency"`
+	LegalEntityID    string `json:"legal_entity_id"`
+	ExposureCurrency string `json:"exposure_currency"`
+	// ReportingCurrency (TR-17b1) is the currency to translate into; FunctionalCurrency is its name from before and
+	// means the same. Either may be sent; both, only with the same value.
+	ReportingCurrency  string  `json:"reporting_currency"`
 	FunctionalCurrency string  `json:"functional_currency"`
 	HypotheticalRate   Decimal `json:"hypothetical_rate"`
 }
@@ -163,6 +185,23 @@ type FXExposureSnapshot struct {
 	CalculatedByPrincipalID string    `json:"calculated_by_principal_id"`
 	CorrelationID           string    `json:"correlation_id,omitempty"`
 	CreatedAt               time.Time `json:"created_at"`
+
+	// TR-17: the source population this snapshot was calculated from.
+	// Empty on a snapshot calculated before TR-17.
+	SourcePopulationHash  string             `json:"source_population_hash,omitempty"`
+	SourcePopulationCount int                `json:"source_population_count"`
+	BankBalances          []FXBankBalanceRef `json:"bank_balances,omitempty"`
+
+	// TR-17b1 (B56), as on FXExposureResponse. ReportingCurrency is always FunctionalCurrency, the column's name from
+	// before. The rest is empty on a snapshot calculated before TR-17b1: its functional_currency was whatever the
+	// caller sent, and nothing recorded what it covered or what kind of rate it used.
+	ReportingCurrency               string            `json:"reporting_currency"`
+	EntityFunctionalCurrency        string            `json:"entity_functional_currency,omitempty"`
+	EntityFunctionalCurrencySource  string            `json:"entity_functional_currency_source,omitempty"`
+	EntityFunctionalCurrencyVersion *int64            `json:"entity_functional_currency_version,omitempty"`
+	Coverage                        []FXCoverageEntry `json:"coverage,omitempty"`
+	RateBasis                       string            `json:"rate_basis,omitempty"`
+	RateBasisNote                   string            `json:"rate_basis_note,omitempty"`
 }
 
 // FXExposureCalculation is buildExposure's result, handed to the store to
@@ -176,8 +215,19 @@ type FXExposureCalculation struct {
 	GrossExposureAmount Decimal
 	NetExposureAmount   Decimal
 	AsOfTimestamp       time.Time
+
+	SourcePopulationHash  string // TR-17
+	SourcePopulationCount int
+	BankBalances          []FXBankBalanceRef
+
+	// TR-17b1: the entity's functional currency (REF-01), the coverage and the rate basis.
+	EntityFunctional EntityFunctionalCurrency
+	Coverage         []FXCoverageEntry
+	RateBasis        string
 }
 
+// CalculateFXExposureParams. FunctionalCurrency is the reporting currency (TR-17b1: the column keeps its name from
+// before); the entity's functional currency is FXExposureCalculation.EntityFunctional.
 type CalculateFXExposureParams struct {
 	TenantID, LegalEntityID, ExposureCurrency, FunctionalCurrency string
 	NettingScope                                                  string

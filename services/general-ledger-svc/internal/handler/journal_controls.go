@@ -15,6 +15,8 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/general-ledger-svc/internal/domain"
+	svcenvelope "zoiko.io/general-ledger-svc/internal/envelope"
+	"zoiko.io/general-ledger-svc/internal/kernel"
 )
 
 // Manual-journal controls of the accounting kernel (standard §9). Manual journals are the high-risk path, so each control
@@ -234,7 +236,46 @@ func (h *Handler) CopyJournal(w http.ResponseWriter, r *http.Request) {
 	if cr.JournalType == domain.JournalTypeAdjustment && cr.JournalPurpose == "" {
 		cr.JournalPurpose = "OTHER"
 	}
-	h.createJournal(w, r, cr, &journalID)
+	h.createJournal(w, r, cr, &journalID, copyIntent(req))
+}
+
+// journalRequestHash fingerprints a create or copy request (tracker ID-15): the command, the journal copied, what the caller
+// sent, and the envelope values that shape the journal (book, reporting basis, evidence), so a repeat that would have produced
+// another journal is not mistaken for a retry. A copy is hashed over its own body, not the journal it copies: a draft source
+// amended between a copy and its retry must not turn the retry into a conflict.
+func journalRequestHash(r *http.Request, copyOf *string, intent any) string {
+	env := svcenvelope.MustFromContext(r.Context())
+	command := "CREATE_JOURNAL"
+	if copyOf != nil {
+		command = "COPY_JOURNAL"
+	}
+	return kernel.RequestHash(struct {
+		Command        string   `json:"command"`
+		CopyOf         *string  `json:"copy_of"`
+		Request        any      `json:"request"`
+		BookID         string   `json:"book_id"`
+		ReportingBasis string   `json:"reporting_basis"`
+		EvidenceRefs   []string `json:"evidence_refs"`
+	}{command, copyOf, intent, env.BookID, env.ReportingBasis, env.EvidenceRefs})
+}
+
+// createIntent and copyIntent are what a create or copy request asks for, without the overrides that only decide whether the
+// journal is admitted now. A caller derives those from the period's state at the time it sends (financial-close-svc sets the
+// soft-close override while the period is in SOFT_CLOSE and not once it is in CLOSE_REVIEW), so a retry across a period
+// transition carries different flags for the same journal: it is still the same request.
+func createIntent(req domain.CreateJournalRequest) domain.CreateJournalRequest {
+	req.OverrideControlAccountRestriction, req.OverrideSoftClose, req.SoftCloseOverrideReason = false, false, ""
+	return req
+}
+
+func copyIntent(req copyRequest) copyRequest {
+	req.OverrideControlAccountRestriction, req.OverrideSoftClose, req.SoftCloseOverrideReason = false, false, ""
+	return req
+}
+
+func writeJournalKeyConflict(w http.ResponseWriter) {
+	writeError(w, http.StatusConflict, "idempotency_key_conflict",
+		"correlation_id was already used for a different journal request; a retry must repeat the request exactly, a new journal needs a new correlation_id")
 }
 
 // ── recurring templates ─────────────────────────────────────────────────────────

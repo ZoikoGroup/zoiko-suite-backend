@@ -50,6 +50,10 @@ type StatementLine struct {
 	RawReference string        `json:"raw_reference"`
 	BankCode     string        `json:"bank_code"`
 	CreatedAt    time.Time     `json:"created_at"`
+
+	// ValueDate is the bank's value date of the line, YYYY-MM-DD (TR-05c1); absent when the bank gave none.
+	// PostedDate is the booking date. Neither is ever derived from the other.
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 type IngestStatementLinesRequest struct {
@@ -88,6 +92,10 @@ type StatementLineIn struct {
 	Description  string        `json:"description"`
 	RawReference string        `json:"raw_reference"`
 	BankCode     string        `json:"bank_code"`
+
+	// ValueDate is the bank's value date, YYYY-MM-DD, optional (TR-05c1). Omit it when the statement gives none:
+	// it is then unknown, and posted_date (the booking date) is never used in its place.
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 type IngestStatementResult struct {
@@ -135,6 +143,10 @@ type CanonicalTransactionConfirmedEvent struct {
 	Currency        string    `json:"currency"`
 	RawReference    string    `json:"raw_reference"`
 	MappingVersion  int       `json:"mapping_version"`
+
+	// ValueDate is the statement line's value date (TR-05c1); absent when the bank gave none. TransactionDate is
+	// the booking date.
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 // BankStatementQuarantinedEvent is BNK-03's BankStatementQuarantined event
@@ -179,6 +191,10 @@ type CanonicalTransaction struct {
 	SupersededBy         string        `json:"superseded_by,omitempty"`
 	CreatedByPrincipalID string        `json:"-"`
 	CreatedAt            time.Time     `json:"created_at"`
+
+	// ValueDate is copied from the statement line at normalization and can't differ from it (migration 015's
+	// insert guard); absent when the bank gave none (TR-05c1). TransactionDate is the booking date.
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 // NormalizeTransactionParams no longer carries a required caller-supplied
@@ -334,6 +350,9 @@ type CanonicalTransactionListItem struct {
 	Category        string    `json:"category"`
 	Counterparty    string    `json:"counterparty"`
 	Status          string    `json:"status"`
+
+	// ValueDate is the bank's value date, absent when the bank gave none (TR-05c1).
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 // CanonicalTransactionPage is one keyset page of ListTransactions. A non-empty
@@ -372,6 +391,9 @@ type RawLineage struct {
 	ConnectionID         string  `json:"connection_id"`
 	LegalEntityID        string  `json:"legal_entity_id"`
 	BankAccountID        *string `json:"bank_account_id,omitempty"`
+
+	// ValueDate is the statement line's value date, absent when the bank gave none (TR-05c1).
+	ValueDate *string `json:"value_date,omitempty"`
 }
 
 // NormalizationVersion is GetNormalizationVersion's response. Caveat carries

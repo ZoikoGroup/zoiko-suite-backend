@@ -75,6 +75,14 @@ var documentedRoutes = []struct{ method, path string }{
 	{http.MethodPost, "/v1/banking/transaction-mappings"},
 	{http.MethodGet, "/v1/banking/canonical-transactions/t1"},
 	{http.MethodPost, "/v1/banking/mapping-exceptions/m1/approve"},
+	// rail calendar profiles (TR-15b4a, B19)
+	{http.MethodGet, "/v1/banking/rail-calendars"},
+	{http.MethodPost, "/v1/banking/rail-calendars"},
+	{http.MethodGet, "/v1/banking/rail-calendars/eligibility"},
+	{http.MethodGet, "/v1/banking/rail-calendars/r1"},
+	{http.MethodPost, "/v1/banking/rail-calendars/r1/approve"},
+	{http.MethodPost, "/v1/banking/rail-calendars/r1/reject"},
+	{http.MethodPost, "/v1/banking/rail-calendars/r1/revoke"},
 	// control population + probes
 	{http.MethodGet, "/v1/control-populations/bank-transactions"},
 	{http.MethodGet, "/healthz"},

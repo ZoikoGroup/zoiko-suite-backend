@@ -73,7 +73,7 @@ func (h *BNK02Handler) fetchConnectionForAuth(w http.ResponseWriter, r *http.Req
 	conn, err := h.store.GetConnectionByID(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, domain.ErrConnectionNotFound) {
-			writeError(w, http.StatusNotFound, "bank connection not found")
+			writeErrorCode(w, http.StatusNotFound, "connection_not_found", "bank connection not found")
 			return nil, false
 		}
 		h.logger.Error("fetchConnectionForAuth: store unavailable", zap.Error(err))
@@ -83,12 +83,27 @@ func (h *BNK02Handler) fetchConnectionForAuth(w http.ResponseWriter, r *http.Req
 	return conn, true
 }
 
+// writeConnectionStateConflict refuses a command the connection's current
+// status does not permit. A REVOKED connection is the Banking §4
+// CONNECTION_REVOKED condition (B18): revoked consent can neither be used nor
+// reactivated, and a caller must be able to tell that from a connection that
+// is merely in the wrong step of its lifecycle.
+func writeConnectionStateConflict(w http.ResponseWriter, status, detail string) {
+	if status == domain.ConnStatusRevoked {
+		writeErrorCode(w, http.StatusConflict, "connection_revoked", domain.ErrConnectionRevoked.Error())
+		return
+	}
+	writeErrorCode(w, http.StatusConflict, "invalid_transition", detail)
+}
+
 func (h *BNK02Handler) writeConnectionErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, domain.ErrConnectionRevoked):
+		writeErrorCode(w, http.StatusConflict, "connection_revoked", domain.ErrConnectionRevoked.Error())
 	case errors.Is(err, domain.ErrConnectionNotFound):
-		writeError(w, http.StatusNotFound, "bank connection not found")
+		writeErrorCode(w, http.StatusNotFound, "connection_not_found", "bank connection not found")
 	case errors.Is(err, domain.ErrInvalidConnectionTransition):
-		writeError(w, http.StatusConflict, "bank connection is not in a state that permits this action")
+		writeErrorCode(w, http.StatusConflict, "invalid_transition", "bank connection is not in a state that permits this action")
 	default:
 		h.logger.Error("bank connection operation failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "bank connection operation failed")
@@ -111,7 +126,7 @@ func (h *BNK02Handler) requireNewCredentialExpiry(w http.ResponseWriter, expires
 // degradation, never a silent activation.
 func (h *BNK02Handler) requireUsableCredential(w http.ResponseWriter, conn *domain.BankConnection) bool {
 	if conn.TokenLeaseRef == "" || conn.TokenExpiresAt == nil || !conn.TokenExpiresAt.After(time.Now()) {
-		writeError(w, http.StatusConflict, "bank connection authorization is expired; complete authorization again")
+		writeErrorCode(w, http.StatusConflict, "connection_authorization_expired", "bank connection authorization is expired; complete authorization again")
 		return false
 	}
 	return true
@@ -132,7 +147,7 @@ func (h *BNK02Handler) enforceRegionPolicy(w http.ResponseWriter, r *http.Reques
 		return false
 	}
 	if !allowed {
-		writeError(w, http.StatusForbidden, domain.ErrConnectionRegionNotAllowed.Error())
+		writeErrorCode(w, http.StatusForbidden, "region_not_allowed", domain.ErrConnectionRegionNotAllowed.Error())
 		return false
 	}
 	// Make the fail-open path visible in telemetry: an allowed result
@@ -161,7 +176,7 @@ type createRegionPolicyRequest struct {
 func (h *BNK02Handler) CreateRegionPolicy(w http.ResponseWriter, r *http.Request) {
 	var req createRegionPolicyRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.LegalEntityID == "" || req.Region == "" {
@@ -182,7 +197,7 @@ func (h *BNK02Handler) CreateRegionPolicy(w http.ResponseWriter, r *http.Request
 	})
 	if err != nil {
 		if errors.Is(err, domain.ErrRegionPolicyAlreadyExists) {
-			writeError(w, http.StatusConflict, err.Error())
+			writeErrorCode(w, http.StatusConflict, "region_policy_exists", err.Error())
 			return
 		}
 		h.logger.Error("CreateRegionPolicy: store unavailable", zap.Error(err))
@@ -210,7 +225,7 @@ type initiateConnectionRequest struct {
 func (h *BNK02Handler) InitiateConnection(w http.ResponseWriter, r *http.Request) {
 	var req initiateConnectionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.LegalEntityID == "" || req.BankAccountID == "" || req.BankName == "" || req.CorrelationID == "" {
@@ -230,20 +245,20 @@ func (h *BNK02Handler) InitiateConnection(w http.ResponseWriter, r *http.Request
 	account, err := h.bankAccts.VerifyBankAccount(r.Context(), tenantID, req.BankAccountID, principalID, r.Header.Get("X-Correlation-ID"))
 	if err != nil {
 		h.logger.Error("InitiateConnection: bank account verification failed", zap.Error(err))
-		writeError(w, http.StatusFailedDependency, "referenced bank_account_id could not be verified against treasury-svc")
+		writeErrorCode(w, http.StatusFailedDependency, "bank_account_unverified", "referenced bank_account_id could not be verified against treasury-svc")
 		return
 	}
 	// A connection may only bind an account owned by the legal entity the
 	// caller named. Without this, an operator authorized for entity A could
 	// attach entity B's account and consume it under A's consent.
 	if account.LegalEntityID == "" || account.LegalEntityID != req.LegalEntityID {
-		writeError(w, http.StatusUnprocessableEntity, "referenced bank_account_id does not belong to the requested legal entity")
+		writeErrorCode(w, http.StatusUnprocessableEntity, "bank_account_entity_mismatch", "referenced bank_account_id does not belong to the requested legal entity")
 		return
 	}
 	currency := strings.ToUpper(strings.TrimSpace(account.CurrencyCode))
 	if currency == "" {
 		h.logger.Error("InitiateConnection: verified bank account has no currency", zap.String("bank_account_id", req.BankAccountID))
-		writeError(w, http.StatusFailedDependency, "verified bank account has no currency")
+		writeErrorCode(w, http.StatusFailedDependency, "bank_account_currency_missing", "verified bank account has no currency")
 		return
 	}
 
@@ -297,7 +312,7 @@ type completeAuthorizationRequest struct {
 func (h *BNK02Handler) CompleteConnectionAuthorization(w http.ResponseWriter, r *http.Request) {
 	var req completeAuthorizationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.TokenLeaseRef == "" {
@@ -313,7 +328,7 @@ func (h *BNK02Handler) CompleteConnectionAuthorization(w http.ResponseWriter, r 
 		return
 	}
 	if !domain.CanCompleteAuthorization(conn.Status) {
-		writeError(w, http.StatusConflict, "bank connection is not in a state that permits completing authorization")
+		writeConnectionStateConflict(w, conn.Status, "bank connection is not in a state that permits completing authorization")
 		return
 	}
 	// Authorizing a scope outside the connection's recorded consent set
@@ -323,7 +338,7 @@ func (h *BNK02Handler) CompleteConnectionAuthorization(w http.ResponseWriter, r 
 	// so this is deliberately conservative on a second reconsent cycle (see
 	// SPEC_DEVIATIONS.md B3).
 	if !domain.ScopeSubset(req.GrantedScope, conn.ConsentScope) {
-		writeError(w, http.StatusUnprocessableEntity, "granted_scope contains a scope that was not requested")
+		writeErrorCode(w, http.StatusUnprocessableEntity, "scope_not_requested", "granted_scope contains a scope that was not requested")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -356,7 +371,7 @@ func (h *BNK02Handler) ActivateConnection(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if !domain.CanActivate(conn.Status) {
-		writeError(w, http.StatusConflict, "bank connection is not AUTHORIZING and cannot be activated")
+		writeConnectionStateConflict(w, conn.Status, "bank connection is not AUTHORIZING and cannot be activated")
 		return
 	}
 	if !h.requireUsableCredential(w, conn) {
@@ -390,7 +405,7 @@ type refreshConnectionRequest struct {
 func (h *BNK02Handler) RefreshConnection(w http.ResponseWriter, r *http.Request) {
 	var req refreshConnectionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.NewTokenLeaseRef == "" {
@@ -406,7 +421,7 @@ func (h *BNK02Handler) RefreshConnection(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !domain.CanRefresh(conn.Status) {
-		writeError(w, http.StatusConflict, "bank connection is not in a state that permits a refresh")
+		writeConnectionStateConflict(w, conn.Status, "bank connection is not in a state that permits a refresh")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -441,7 +456,7 @@ func (h *BNK02Handler) TriggerReconsent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !domain.CanTriggerReconsent(conn.Status) {
-		writeError(w, http.StatusConflict, "bank connection is not in a state that permits triggering reconsent")
+		writeConnectionStateConflict(w, conn.Status, "bank connection is not in a state that permits triggering reconsent")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -470,7 +485,7 @@ func (h *BNK02Handler) SuspendConnection(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !domain.CanSuspendConnection(conn.Status) {
-		writeError(w, http.StatusConflict, "bank connection is not ACTIVE/DEGRADED and cannot be suspended")
+		writeConnectionStateConflict(w, conn.Status, "bank connection is not ACTIVE/DEGRADED and cannot be suspended")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -507,7 +522,7 @@ func (h *BNK02Handler) RevokeConnection(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !domain.CanRevokeConnection(conn.Status) {
-		writeError(w, http.StatusConflict, "bank connection is already REVOKED")
+		writeErrorCode(w, http.StatusConflict, "connection_revoked", "bank connection is already REVOKED")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -521,7 +536,7 @@ func (h *BNK02Handler) RevokeConnection(w http.ResponseWriter, r *http.Request) 
 	tenantID := middleware.GetTenantID(r.Context())
 	if err := h.vault.RevokeLease(r.Context(), tenantID, conn.TokenLeaseRef, principalID, r.Header.Get("X-Correlation-ID")); err != nil {
 		h.logger.Error("RevokeConnection: vault revoke failed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "secret vault unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "vault_unavailable", "secret vault unavailable")
 		return
 	}
 	updated, err := h.bnk02Store.RevokeConnection(r.Context(), domain.RevokeConnectionParams{ConnectionID: id, TenantID: tenantID, Reason: req.Reason, ActorPrincipalID: principalID})
@@ -539,7 +554,7 @@ func (h *BNK02Handler) ReconnectProvider(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !domain.CanReconnectProvider(conn.Status) {
-		writeError(w, http.StatusConflict, "bank connection is not in a state that permits reconnecting")
+		writeConnectionStateConflict(w, conn.Status, "bank connection is not in a state that permits reconnecting")
 		return
 	}
 	// DEGRADED/SUSPENDED recover on the existing provider session, so the
@@ -573,7 +588,7 @@ type rotateCredentialRequest struct {
 func (h *BNK02Handler) RotateConnectionCredential(w http.ResponseWriter, r *http.Request) {
 	var req rotateCredentialRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.NewTokenLeaseRef == "" {
@@ -589,7 +604,7 @@ func (h *BNK02Handler) RotateConnectionCredential(w http.ResponseWriter, r *http
 		return
 	}
 	if !domain.CanRotateCredential(conn.Status) {
-		writeError(w, http.StatusConflict, "bank connection is not in a state that permits credential rotation")
+		writeConnectionStateConflict(w, conn.Status, "bank connection is not in a state that permits credential rotation")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -605,7 +620,7 @@ func (h *BNK02Handler) RotateConnectionCredential(w http.ResponseWriter, r *http
 	// — a rotation must not leave the old credential live.
 	if err := h.vault.RevokeLease(r.Context(), tenantID, conn.TokenLeaseRef, principalID, r.Header.Get("X-Correlation-ID")); err != nil {
 		h.logger.Error("RotateConnectionCredential: vault revoke of old lease failed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "secret vault unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "vault_unavailable", "secret vault unavailable")
 		return
 	}
 	updated, err := h.bnk02Store.RotateConnectionCredential(r.Context(), domain.RotateConnectionCredentialParams{

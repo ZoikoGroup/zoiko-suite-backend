@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -13,7 +14,7 @@ import (
 )
 
 func newTransferRouter(s *mockStore, authz *mockAuthz, tc handler.TransferClients) chi.Router {
-	h := handler.New(s, authz, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, authz, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	return r
@@ -28,6 +29,7 @@ func TestHandler_TransferCommands_AuthorizeInAccountEntities(t *testing.T) {
 	s.transfers["t1"] = withAccounts(s, &domain.TreasuryTransfer{
 		TransferID: "t1", TenantID: "tenant-abc", Status: domain.TransferPendingApproval, IsCrossEntity: true,
 		Amount: "100", CurrencyCode: "USD", MakerPrincipalID: "maker-1",
+		ValueDate: time.Now().UTC().Format(time.DateOnly), // TR-15b4b: approval checks it against the rail calendar
 	})
 	authz := &mockAuthz{allowed: true}
 	r := newTransferRouter(s, authz, &mockTransferClients{})
@@ -76,7 +78,7 @@ func TestHandler_AmendTreasuryTransfer_ReclassifiesCrossEntity(t *testing.T) {
 	r := newTransferRouter(s, authz, &mockTransferClients{})
 
 	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/amend",
-		domain.InitiateTransferRequest{SourceBankAccountID: "acct-src-t1", TargetBankAccountID: "other-entity", Amount: "100", CurrencyCode: "USD"}, "maker-1")
+		domain.InitiateTransferRequest{SourceBankAccountID: "acct-src-t1", TargetBankAccountID: "other-entity", Amount: "100", CurrencyCode: "USD", ValueDate: "2099-12-31", Purpose: "test transfer"}, "maker-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("amend: %d %s", rr.Code, rr.Body.String())
 	}
@@ -96,7 +98,7 @@ func TestHandler_AmendTreasuryTransfer_ReclassifiesCrossEntity(t *testing.T) {
 	// An amended account must be usable, as on create.
 	s.bankAccounts["suspended"] = &domain.BankAccount{BankAccountID: "suspended", TenantID: "tenant-abc", LegalEntityID: "ent-src", CurrencyCode: "USD", AccountStatus: domain.BankAccountSuspended}
 	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/amend",
-		domain.InitiateTransferRequest{SourceBankAccountID: "acct-src-t1", TargetBankAccountID: "suspended", Amount: "100", CurrencyCode: "USD"}, "maker-1")
+		domain.InitiateTransferRequest{SourceBankAccountID: "acct-src-t1", TargetBankAccountID: "suspended", Amount: "100", CurrencyCode: "USD", ValueDate: "2099-12-31", Purpose: "test transfer"}, "maker-1")
 	if rr.Code != http.StatusPreconditionFailed {
 		t.Fatalf("amend to a suspended account: %d %s, want 412", rr.Code, rr.Body.String())
 	}
@@ -114,7 +116,7 @@ func TestHandler_ExecuteTreasuryTransfer_RefusesInactiveAccount(t *testing.T) {
 	tc := &capturingTransferClients{}
 	r := newTransferRouter(s, &mockAuthz{allowed: true}, tc)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusPreconditionFailed {
 		t.Fatalf("execute from a suspended account: %d %s, want 412", rr.Code, rr.Body.String())
 	}
@@ -141,7 +143,7 @@ func TestHandler_ExecuteTreasuryTransfer_RefusesMisclassifiedTransfer(t *testing
 	tc := &capturingTransferClients{}
 	r := newTransferRouter(s, &mockAuthz{allowed: true}, tc)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("execute a misclassified cross-entity transfer: %d %s, want 409", rr.Code, rr.Body.String())
 	}

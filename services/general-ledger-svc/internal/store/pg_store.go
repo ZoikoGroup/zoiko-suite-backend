@@ -70,7 +70,8 @@ const journalHeaderColumns = `
 	close_journal_designation,
 	journal_number, accounting_book_id, source_accounting_event_id, posting_execution_id, journal_hash,
 	journal_purpose, correction_kind, reversal_reason, copy_of_journal_id, recurring_template_id,
-	withdrawn_at, withdrawn_by_principal_id, withdrawn_reason, reconciliation_case_id, evidence_bundle_id`
+	withdrawn_at, withdrawn_by_principal_id, withdrawn_reason, reconciliation_case_id, evidence_bundle_id,
+	request_hash`
 
 // scanHeaderTargets returns scan destinations matching journalHeaderColumns,
 // column for column. status and approvalStatus are scanned into plain
@@ -99,6 +100,7 @@ func scanHeaderTargets(h *domain.JournalHeader, status, approvalStatus *string) 
 		&h.JournalNumber, &h.AccountingBookID, &h.SourceAccountingEventID, &h.PostingExecutionID, &h.JournalHash,
 		&h.JournalPurpose, &h.CorrectionKind, &h.ReversalReason, &h.CopyOfJournalID, &h.RecurringTemplateID,
 		&h.WithdrawnAt, &h.WithdrawnByPrincipalID, &h.WithdrawnReason, &h.ReconciliationCaseID, &h.EvidenceBundleID,
+		&h.RequestHash,
 	}
 }
 
@@ -149,6 +151,10 @@ func mapPgError(err error) error {
 	// change per account (migration 000031).
 	if pgErr.Code == "23505" && pgErr.ConstraintName == "idx_account_change_approvals_pending" {
 		return domain.ErrAccountChangeAlreadyPending
+	}
+	// Migration 000044: a journal with linked corrections is not reversed whole (tracker TR-05d1), whichever path tries.
+	if pgErr.Code == "P0001" && strings.Contains(pgErr.Message, "has linked corrections") {
+		return domain.ErrJournalHasCorrections
 	}
 	return err
 }
@@ -343,10 +349,11 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 			soft_close_override_reason, close_journal_designation,
 			journal_number, accounting_book_id, source_accounting_event_id, posting_execution_id, journal_hash,
 			journal_purpose, correction_kind, reversal_reason, copy_of_journal_id, recurring_template_id,
-			withdrawn_at, withdrawn_by_principal_id, withdrawn_reason, reconciliation_case_id, evidence_bundle_id
+			withdrawn_at, withdrawn_by_principal_id, withdrawn_reason, reconciliation_case_id, evidence_bundle_id,
+			request_hash, correction_of_journal_id
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
 		          $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
-		          $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43)
+		          $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45)
 		ON CONFLICT (tenant_id, correlation_id) WHERE correlation_id != '' DO NOTHING
 	`, h.JournalID, tenantID, h.LegalEntityID, h.FiscalPeriod, string(h.Status),
 		h.ReversalOfJournalID, h.Description, h.CreatedByPrincipalID,
@@ -358,7 +365,8 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 		h.SoftCloseOverrideReason, h.CloseJournalDesignation,
 		h.JournalNumber, h.AccountingBookID, h.SourceAccountingEventID, h.PostingExecutionID, h.JournalHash,
 		h.JournalPurpose, h.CorrectionKind, h.ReversalReason, h.CopyOfJournalID, h.RecurringTemplateID,
-		h.WithdrawnAt, h.WithdrawnByPrincipalID, h.WithdrawnReason, h.ReconciliationCaseID, h.EvidenceBundleID)
+		h.WithdrawnAt, h.WithdrawnByPrincipalID, h.WithdrawnReason, h.ReconciliationCaseID, h.EvidenceBundleID,
+		h.RequestHash, h.CorrectionOfJournalID)
 	if err != nil {
 		return nil, false, mapPgError(err)
 	}
@@ -367,6 +375,13 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 		// Conflict: an earlier call with this correlation_id already created a
 		// journal. Resolve h to that journal in full rather than inserting a
 		// duplicate.
+		//
+		// A create request (one that carries its hash) is answered with that
+		// journal only if it is this request's own (tracker ID-15): the same
+		// correlation_id with a different request is refused, not replayed.
+		// The handler's look-up catches the usual retry first; this is the
+		// concurrent one, which waited on the unique index.
+		requestHash := h.RequestHash
 		var status, approvalStatus string
 		row := tx.QueryRow(ctx, `
 			SELECT `+journalHeaderColumns+`
@@ -377,6 +392,9 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 		}
 		h.Status = domain.JournalStatus(status)
 		h.ApprovalStatus = domain.ApprovalStatus(approvalStatus)
+		if requestHash != nil && !h.AnswersCreate(*requestHash) {
+			return nil, false, domain.ErrIdempotencyKeyConflict
+		}
 
 		existing, err := queryLines(ctx, tx, tenantID, h.JournalID)
 		if err != nil {
@@ -2916,20 +2934,28 @@ func (s *PgStore) DeactivateAccount(ctx context.Context, tenantID, accountCode s
 const postingExecutionColumns = `
 	execution_id, tenant_id, legal_entity_id, kind, source_event_id, idempotency_key,
 	status, journal_id, calculation_trace::text, failure_reason, correlation_id,
-	created_at, created_by_principal_id, committed_at, request_payload::text`
+	created_at, created_by_principal_id, committed_at, request_payload::text,
+	created_by_workload, lineage::text`
 
 func scanPostingExecution(row pgx.Row) (*domain.PostingExecution, error) {
 	var e domain.PostingExecution
-	var payload *string
+	var payload, lineage *string
 	if err := row.Scan(
 		&e.ExecutionID, &e.TenantID, &e.LegalEntityID, &e.Kind, &e.SourceEventID, &e.IdempotencyKey,
 		&e.Status, &e.JournalID, &e.CalculationTrace, &e.FailureReason, &e.CorrelationID,
 		&e.CreatedAt, &e.CreatedByPrincipalID, &e.CommittedAt, &payload,
+		&e.CreatedByWorkload, &lineage,
 	); err != nil {
 		return nil, err
 	}
 	if payload != nil {
 		e.RequestPayload = []byte(*payload)
+	}
+	if lineage != nil {
+		e.Lineage = &domain.PostingLineage{}
+		if err := json.Unmarshal([]byte(*lineage), e.Lineage); err != nil {
+			return nil, fmt.Errorf("posting execution %s: lineage: %w", e.ExecutionID, err)
+		}
 	}
 	return &e, nil
 }
@@ -2948,19 +2974,26 @@ func (s *PgStore) CreatePostingExecution(ctx context.Context, e *domain.PostingE
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		// NULL rather than an empty document when nothing was captured, so
 		// "no request to replay" is unambiguous.
-		var payload any
+		var payload, lineage any
 		if len(e.RequestPayload) > 0 {
 			payload = string(e.RequestPayload)
+		}
+		if e.Lineage != nil {
+			b, err := json.Marshal(e.Lineage)
+			if err != nil {
+				return err
+			}
+			lineage = string(b)
 		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO posting_executions (
 				execution_id, tenant_id, legal_entity_id, kind, source_event_id, idempotency_key,
 				status, calculation_trace, correlation_id, created_at, created_by_principal_id,
-				request_payload
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::jsonb)
+				request_payload, created_by_workload, lineage
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::jsonb, $13, $14::jsonb)
 		`, e.ExecutionID, tenantID, e.LegalEntityID, e.Kind, e.SourceEventID, e.IdempotencyKey,
 			e.Status, e.CalculationTrace, e.CorrelationID, e.CreatedAt, e.CreatedByPrincipalID,
-			payload)
+			payload, e.CreatedByWorkload, lineage)
 		return mapPgError(err)
 	})
 }
@@ -3089,12 +3122,18 @@ func (s *PgStore) MarkPostingExecutionCommitted(ctx context.Context, tenantID, e
 // MarkPostingExecutionFailed records a failed or quarantined outcome —
 // never left silently in an intermediate status, per the spec's own
 // state model ("no partial committed state").
+//
+// COMMITTED is terminal and is never overwritten (ID-12): a reprocess that
+// lost a race to another one, or a stale replay claim that wakes after a
+// takeover committed, would otherwise record FAILED against a posted journal.
+// Such a write is a no-op, not an error: the caller's failure is real, but it
+// is not this execution's outcome any more.
 func (s *PgStore) MarkPostingExecutionFailed(ctx context.Context, tenantID, executionID, status, reason string) error {
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
 			UPDATE posting_executions SET status = $1, failure_reason = $2
-			WHERE tenant_id = $3 AND execution_id = $4
-		`, status, reason, tenantID, executionID)
+			WHERE tenant_id = $3 AND execution_id = $4 AND status <> $5
+		`, status, reason, tenantID, executionID, domain.PostingExecutionStatusCommitted)
 		return mapPgError(err)
 	})
 }

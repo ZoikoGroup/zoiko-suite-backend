@@ -30,13 +30,13 @@ type InboundSettlementStore interface {
 
 const settlementColumns = `settlement_id, tenant_id, legal_entity_id, bank_account_id, transaction_id, transaction_version, settlement_key,
 	classification, status, identified, customer_reference, provider_alias, amount, currency, value_date::text, booking_date::text,
-	COALESCE(duplicate_of, ''), reason, confirmed_by, confirmed_at`
+	COALESCE(duplicate_of, ''), reason, confirmed_by, confirmed_at, to_char(bank_value_date, 'YYYY-MM-DD')`
 
 func scanSettlement(row pgx.Row) (*domain.InboundSettlement, error) {
 	var s domain.InboundSettlement
 	err := row.Scan(&s.SettlementID, &s.TenantID, &s.LegalEntityID, &s.BankAccountID, &s.TransactionID, &s.TransactionVersion, &s.SettlementKey,
 		&s.Classification, &s.Status, &s.Identified, &s.CustomerReference, &s.ProviderAlias, &s.Amount, &s.Currency, &s.ValueDate, &s.BookingDate,
-		&s.DuplicateOf, &s.Reason, &s.ConfirmedBy, &s.ConfirmedAt)
+		&s.DuplicateOf, &s.Reason, &s.ConfirmedBy, &s.ConfirmedAt, &s.BankValueDate)
 	if err != nil {
 		return nil, err
 	}
@@ -82,17 +82,18 @@ func (p *PgStore) confirmInboundSettlementTx(ctx context.Context, tx pgx.Tx, par
 		stmtStatus              string
 		posted, txnDate         time.Time
 		rawRef, legalEntity, ba string
+		bankValueDate           *string // the line's value date; nil when the bank gave none (TR-05c1)
 	)
 	err := tx.QueryRow(ctx, `
 		SELECT t.mapping_version, t.amount, t.currency, t.status, t.transaction_date, l.posted_date, l.raw_reference,
-		       s.status, c.legal_entity_id, c.bank_account_id
+		       s.status, c.legal_entity_id, c.bank_account_id, to_char(t.value_date, 'YYYY-MM-DD')
 		FROM bank_transactions_canonical t
 		JOIN bank_statement_lines l ON l.line_id = t.statement_line_id
 		JOIN bank_statements s ON s.statement_id = l.statement_id
 		JOIN bank_connections c ON c.connection_id = s.connection_id
 		WHERE t.transaction_id = $1 AND t.tenant_id = $2
 		FOR UPDATE OF t`, params.TransactionID, params.TenantID).
-		Scan(&version, &amount, &currency, &txnStatus, &txnDate, &posted, &rawRef, &stmtStatus, &legalEntity, &ba)
+		Scan(&version, &amount, &currency, &txnStatus, &txnDate, &posted, &rawRef, &stmtStatus, &legalEntity, &ba, &bankValueDate)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, domain.ErrTransactionNotFound
 	}
@@ -120,6 +121,8 @@ func (p *PgStore) confirmInboundSettlementTx(ctx context.Context, tx pgx.Tx, par
 	if amount.Sign() <= 0 {
 		return nil, false, domain.ErrSettlementNotACredit
 	}
+	// valueDate is the transaction's booking date, under D5's name: it is in the settlement key and AR-08's receipt, so it
+	// keeps that meaning. The bank's value date is bankValueDate (TR-05c1, banking B17).
 	valueDate := txnDate.UTC().Format("2006-01-02")
 	bookingDate := posted.UTC().Format("2006-01-02")
 	key := domain.SettlementKey(params.TenantID, ba, params.TransactionID, currency, amount, valueDate, rawRef)
@@ -145,11 +148,12 @@ func (p *PgStore) confirmInboundSettlementTx(ctx context.Context, tx pgx.Tx, par
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO bank_inbound_settlements (tenant_id, legal_entity_id, bank_account_id, transaction_id, transaction_version, settlement_key,
 			classification, status, identified, customer_reference, provider_alias, amount, currency, value_date, booking_date, duplicate_of,
-			reason, confirmed_by, correlation_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::numeric,$13,$14::date,$15::date,$16,$17,$18,$19)
+			reason, confirmed_by, correlation_id, bank_value_date)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::numeric,$13,$14::date,$15::date,$16,$17,$18,$19,$20::date)
 		RETURNING settlement_id`,
 		params.TenantID, legalEntity, ba, params.TransactionID, version, key, class, status, identified, params.CustomerReference,
-		params.ProviderAlias, amount.String(), currency, valueDate, bookingDate, dupOf, params.Reason, params.ActorPrincipalID, params.CorrelationID).Scan(&id); err != nil {
+		params.ProviderAlias, amount.String(), currency, valueDate, bookingDate, dupOf, params.Reason, params.ActorPrincipalID, params.CorrelationID,
+		bankValueDate).Scan(&id); err != nil {
 		return nil, false, err
 	}
 	s, err := scanSettlement(tx.QueryRow(ctx, `SELECT `+settlementColumns+` FROM bank_inbound_settlements WHERE settlement_id = $1 AND tenant_id = $2`, id, params.TenantID))
@@ -161,7 +165,7 @@ func (p *PgStore) confirmInboundSettlementTx(ctx context.Context, tx pgx.Tx, par
 			LegalEntityID: s.LegalEntityID, BankAccountID: s.BankAccountID, TransactionID: s.TransactionID, TransactionVersion: s.TransactionVersion,
 			Direction: "CREDIT", Amount: s.Amount, Currency: s.Currency, ValueDate: s.ValueDate, BookingDate: s.BookingDate,
 			ConfirmedAt: s.ConfirmedAt.UTC(), ProviderAlias: s.ProviderAlias, Classification: s.Classification, Identified: s.Identified,
-			CustomerReference: s.CustomerReference}
+			CustomerReference: s.CustomerReference, BankValueDate: s.BankValueDate}
 		if err := p.enqueueEvent(ctx, tx, "com.zoikosuite.banking.inbound-settlement.confirmed", "banking.inbound-settlement.confirmed",
 			"inbound-settlement", s.SettlementID, s.TenantID, s.LegalEntityID, params.ActorPrincipalID, params.CorrelationID, ev); err != nil {
 			return nil, false, err

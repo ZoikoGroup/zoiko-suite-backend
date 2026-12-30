@@ -51,13 +51,36 @@ func loadShadowRows(ctx context.Context, tx pgx.Tx, tenantID string, r *shadowle
 		}
 		r.Rows = append(r.Rows, row)
 	}
+	if err := rows.Err(); err != nil {
+		return mapPgError(err)
+	}
+	return loadShadowLegacyLines(ctx, tx, tenantID, r)
+}
+
+// loadShadowLegacyLines reads the legacy extract the report compared (migration 000043); none for an older report.
+func loadShadowLegacyLines(ctx context.Context, tx pgx.Tx, tenantID string, r *shadowledger.Report) error {
+	rows, err := tx.Query(ctx, `SELECT legacy_account, account_code, net_balance::text
+		FROM shadow_equivalence_legacy_lines WHERE tenant_id = $1 AND report_id = $2 ORDER BY legacy_account`, tenantID, r.ReportID)
+	if err != nil {
+		return mapPgError(err)
+	}
+	defer rows.Close()
+	r.LegacyLines = nil
+	for rows.Next() {
+		var l shadowledger.LegacyLine
+		if err := rows.Scan(&l.LegacyAccount, &l.AccountCode, &l.NetBalance); err != nil {
+			return mapPgError(err)
+		}
+		r.LegacyLines = append(r.LegacyLines, l)
+	}
 	return mapPgError(rows.Err())
 }
 
 // CreateShadowEquivalenceReport compares a legacy extract with a VALIDATED trial balance dataset and records the
 // Equivalence Report and its rows, with a shadow-equivalence.reported event, in one transaction. The same dataset,
-// extract, lines and tolerance return the report already made (created false). The request must have passed
-// shadowledger.ValidateRequest; tolerance is its parsed value.
+// extract, lines and tolerance return the report already made (created false), provided the request names the
+// extract as that report does (source_system, source_extract_ref); otherwise ErrShadowReportConflict. The request must
+// have passed shadowledger.ValidateRequest; tolerance is its parsed value.
 func (s *PgStore) CreateShadowEquivalenceReport(ctx context.Context, tenantID string, req shadowledger.Request, tolerance string, principalID string) (*shadowledger.Report, bool, error) {
 	var out *shadowledger.Report
 	created := false
@@ -77,6 +100,9 @@ func (s *PgStore) CreateShadowEquivalenceReport(ctx context.Context, tenantID st
 			WHERE tenant_id = $1 AND trial_balance_snapshot_id = $2 AND source_extract_hash = $3 AND lines_hash = $4 AND tolerance = $5::numeric`,
 			tenantID, snap.TrialBalanceSnapshotID, req.SourceExtractHash, linesHash, tolText))
 		if err == nil {
+			if existing.SourceSystem != req.SourceSystem || existing.SourceExtractRef != req.SourceExtractRef {
+				return domain.ErrShadowReportConflict
+			}
 			out = existing
 			return loadShadowRows(ctx, tx, tenantID, out)
 		}
@@ -96,7 +122,7 @@ func (s *PgStore) CreateShadowEquivalenceReport(ctx context.Context, tenantID st
 			ReportID: uuid.NewString(), LegalEntityID: snap.LegalEntityID, FiscalPeriod: snap.FiscalPeriod, BookID: snap.BookID,
 			TrialBalanceSnapshotID: snap.TrialBalanceSnapshotID, SourceSystem: req.SourceSystem, SourceExtractRef: req.SourceExtractRef,
 			SourceExtractHash: req.SourceExtractHash, LinesHash: linesHash, Tolerance: tolText, AccountCount: len(res.Rows),
-			CreatedBy: principalID, Result: res,
+			CreatedBy: principalID, Result: res, LegacyLines: shadowledger.Canonical(req.Lines),
 		}
 		r.ReportHash = shadowledger.ReportHash(r.TrialBalanceSnapshotID, r.SourceExtractHash, r.LinesHash, r.Tolerance, res)
 		now := time.Now().UTC()
@@ -118,6 +144,18 @@ func (s *PgStore) CreateShadowEquivalenceReport(ctx context.Context, tenantID st
 				r.ReportID, tenantID, row.AccountCode, row.LegacyAccounts, row.LegacyNet, row.ZoikoNet, row.Difference, row.Status); err != nil {
 				return mapPgError(err)
 			}
+		}
+		// The extract as compared, so lines_hash and the report can be re-derived from what is stored (000043).
+		accts := make([]string, len(r.LegacyLines))
+		codes := make([]string, len(r.LegacyLines))
+		amts := make([]string, len(r.LegacyLines))
+		for i, l := range r.LegacyLines {
+			accts[i], codes[i], amts[i] = l.LegacyAccount, l.AccountCode, l.NetBalance
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO shadow_equivalence_legacy_lines (report_id, tenant_id, legacy_account, account_code, net_balance)
+			SELECT $1, $2, a, c, n::numeric FROM unnest($3::text[], $4::text[], $5::text[]) AS l(a, c, n)`,
+			r.ReportID, tenantID, accts, codes, amts); err != nil {
+			return mapPgError(err)
 		}
 		fact := "shadow-equivalence.reported"
 		if err := s.enqueueShadowEvent(ctx, tx, fact, tenantID, r, principalID, map[string]any{
@@ -192,13 +230,26 @@ func (s *PgStore) GetShadowEquivalenceReport(ctx context.Context, tenantID, repo
 }
 
 // ListShadowEquivalenceReports lists an entity's reports newest first (without rows), optionally for one period, at
-// most limit.
-func (s *PgStore) ListShadowEquivalenceReports(ctx context.Context, tenantID, legalEntityID, fiscalPeriod string, limit int) ([]shadowledger.Report, error) {
+// most limit, with the shadow-equivalence success rate over EVERY report in that scope (the latest of each period and
+// book), not just the page returned (tracker SL-01).
+func (s *PgStore) ListShadowEquivalenceReports(ctx context.Context, tenantID, legalEntityID, fiscalPeriod string, limit int) ([]shadowledger.Report, shadowledger.Summary, error) {
 	if limit <= 0 || limit > MaxListLimit {
 		limit = DefaultListLimit
 	}
 	out := []shadowledger.Report{}
+	var sum shadowledger.Summary
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		// The rule shadowledger.Summarize states, over the whole scope: the latest report of each period and book counts
+		// once, ties broken as the listing orders them.
+		var scopes, equivalent int
+		if err := tx.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE verdict = 'EQUIVALENT') FROM (
+				SELECT DISTINCT ON (fiscal_period, COALESCE(book_id, '')) verdict FROM shadow_equivalence_reports
+				WHERE tenant_id = $1 AND legal_entity_id::text = $2 AND ($3 = '' OR fiscal_period = $3)
+				ORDER BY fiscal_period, COALESCE(book_id, ''), created_at DESC, report_id) latest`,
+			tenantID, legalEntityID, fiscalPeriod).Scan(&scopes, &equivalent); err != nil {
+			return mapPgError(err)
+		}
+		sum = shadowledger.NewSummary(scopes, equivalent)
 		rows, err := tx.Query(ctx, `SELECT `+shadowReportCols+` FROM shadow_equivalence_reports
 			WHERE tenant_id = $1 AND legal_entity_id::text = $2 AND ($3 = '' OR fiscal_period = $3)
 			ORDER BY created_at DESC, report_id LIMIT $4`, tenantID, legalEntityID, fiscalPeriod, limit)
@@ -217,7 +268,7 @@ func (s *PgStore) ListShadowEquivalenceReports(ctx context.Context, tenantID, le
 		return mapPgError(rows.Err())
 	})
 	if err != nil {
-		return nil, err
+		return nil, shadowledger.Summary{}, err
 	}
-	return out, nil
+	return out, sum, nil
 }

@@ -24,12 +24,18 @@ func (h *Handler) WithCallbacks(p *callbacks.Processor, receipts store.CallbackS
 // tenant and provider, is the authentication.
 func (h *Handler) ProviderCallback(w http.ResponseWriter, r *http.Request) {
 	if h.callbacks == nil {
-		writeError(w, http.StatusNotFound, "provider callbacks are not enabled on this service")
+		writeErrorCode(w, http.StatusNotFound, "provider_callbacks_disabled", "provider callbacks are not enabled on this service")
 		return
 	}
 	res := h.callbacks.Handle(r.Context(), chi.URLParam(r, "provider"), chi.URLParam(r, "tenantID"), r.Header, http.MaxBytesReader(w, r.Body, 256<<10))
 	if res.Status == http.StatusServiceUnavailable {
 		w.Header().Set("Retry-After", "30")
+	}
+	if res.Status >= http.StatusBadRequest {
+		// A refusal is a problem document like every other (B16); its code is the
+		// processor's reason (signature_invalid, outside_replay_window, ...).
+		writeErrorCode(w, res.Status, res.Outcome, "")
+		return
 	}
 	writeJSON(w, res.Status, res.Body)
 }
@@ -37,7 +43,7 @@ func (h *Handler) ProviderCallback(w http.ResponseWriter, r *http.Request) {
 // ListCallbackReceipts is GET /bnk07/callback-receipts?legal_entity_id=...[&payment_id=...][&unmatched=true][&limit=N].
 func (h *Handler) ListCallbackReceipts(w http.ResponseWriter, r *http.Request) {
 	if h.receipts == nil {
-		writeError(w, http.StatusNotFound, "provider callbacks are not enabled on this service")
+		writeErrorCode(w, http.StatusNotFound, "provider_callbacks_disabled", "provider callbacks are not enabled on this service")
 		return
 	}
 	entity := r.URL.Query().Get("legal_entity_id")
@@ -64,7 +70,7 @@ func (h *Handler) ListCallbackReceipts(w http.ResponseWriter, r *http.Request) {
 	list, err := h.receipts.ListReceipts(r.Context(), entity, r.URL.Query().Get("unmatched") == "true", paymentID, limit)
 	if err != nil {
 		h.log.Error("ListCallbackReceipts: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	if list == nil {

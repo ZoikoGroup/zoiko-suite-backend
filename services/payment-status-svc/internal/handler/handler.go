@@ -17,6 +17,7 @@ import (
 	"zoiko.io/payment-status-svc/internal/callbacks"
 	"zoiko.io/payment-status-svc/internal/domain"
 	svcmiddleware "zoiko.io/payment-status-svc/internal/middleware"
+	"zoiko.io/payment-status-svc/internal/problem"
 	"zoiko.io/payment-status-svc/internal/store"
 	"zoiko.io/payment-status-svc/internal/webhook"
 )
@@ -91,14 +92,37 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeError writes a refusal as an RFC 9457 problem document (TR-18b2d,
+// B16). msg was the whole body once ({"error": msg}); a msg that is already a
+// lower_snake code stays the code, and a sentence becomes the detail under the
+// status's own code. A refusal callers need to tell apart uses writeErrorCode.
 func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+	code, detail := problem.CodeAndDetail(status, msg)
+	problem.WriteFor(w, status, code, detail)
+}
+
+// writeErrorCode writes a refusal with its own stable code; a code that is a
+// Banking §4 condition carries that problem type (internal/problem).
+func writeErrorCode(w http.ResponseWriter, status int, code, detail string) {
+	problem.WriteFor(w, status, code, detail)
+}
+
+// writePaymentStateConflict refuses a command the payment's current status
+// does not permit (B16). A payment already in a governed final state is the
+// Banking §4 FINAL_STATE_CONFLICT condition: the command would contradict a
+// final outcome. Anything else is a step the lifecycle does not allow.
+func writePaymentStateConflict(w http.ResponseWriter, s domain.ExecutionStatus, detail string) {
+	if domain.IsFinal(s) {
+		writeErrorCode(w, http.StatusConflict, "final_state_conflict", detail+" (the payment is "+string(s)+", a governed final state)")
+		return
+	}
+	writeErrorCode(w, http.StatusConflict, "invalid_transition", detail)
 }
 
 func (h *Handler) requirePrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
 	principalID := r.Header.Get("X-Principal-Id")
 	if principalID == "" {
-		writeError(w, http.StatusUnauthorized, "X-Principal-Id header is required")
+		writeErrorCode(w, http.StatusUnauthorized, "identity_missing", "X-Principal-Id header is required")
 		return "", false
 	}
 	return principalID, true
@@ -111,7 +135,7 @@ func (h *Handler) requirePrincipal(w http.ResponseWriter, r *http.Request) (stri
 func (h *Handler) requireIdempotencyKey(w http.ResponseWriter, r *http.Request) (string, bool) {
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if key == "" {
-		writeError(w, http.StatusBadRequest, domain.ErrIdempotencyKeyRequired.Error())
+		writeErrorCode(w, http.StatusBadRequest, "idempotency_key_required", domain.ErrIdempotencyKeyRequired.Error())
 		return "", false
 	}
 	if len(key) > 200 {
@@ -124,11 +148,11 @@ func (h *Handler) requireIdempotencyKey(w http.ResponseWriter, r *http.Request) 
 func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, principalID, legalEntityID, actionType string) bool {
 	if err := h.authz.CheckAllowed(r.Context(), principalID, legalEntityID, actionType); err != nil {
 		if errors.Is(err, authzpkg.ErrAuthorizationDenied) {
-			writeError(w, http.StatusForbidden, "not authorized to perform this action")
+			writeErrorCode(w, http.StatusForbidden, "authorization_denied", "not authorized to perform this action")
 			return false
 		}
 		h.log.Error("authorization check failed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "authorization service unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "authorization_unavailable", "authorization service unavailable")
 		return false
 	}
 	return true
@@ -138,11 +162,11 @@ func (h *Handler) fetchPaymentForAuth(w http.ResponseWriter, r *http.Request, pa
 	p, err := h.store.FindPayment(r.Context(), paymentID)
 	if err != nil {
 		if errors.Is(err, domain.ErrPaymentNotFound) {
-			writeError(w, http.StatusNotFound, "payment execution state not found")
+			writeErrorCode(w, http.StatusNotFound, "payment_not_found", "payment execution state not found")
 			return nil, false
 		}
 		h.log.Error("fetchPaymentForAuth: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return nil, false
 	}
 	return p, true
@@ -151,7 +175,7 @@ func (h *Handler) fetchPaymentForAuth(w http.ResponseWriter, r *http.Request, pa
 func (h *Handler) RecordPaymentStatus(w http.ResponseWriter, r *http.Request) {
 	var req domain.RecordPaymentStatusRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.LegalEntityID == "" {
@@ -171,7 +195,7 @@ func (h *Handler) RecordPaymentStatus(w http.ResponseWriter, r *http.Request) {
 	created, err := h.store.RecordPaymentStatus(r.Context(), verifiedTenant, req, principalID, r.Header.Get("X-Correlation-ID"))
 	if err != nil {
 		h.log.Error("RecordPaymentStatus: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 
@@ -210,7 +234,7 @@ func (h *Handler) GetStatusHistory(w http.ResponseWriter, r *http.Request) {
 	events, err := h.store.ListEvents(r.Context(), paymentID)
 	if err != nil {
 		h.log.Error("GetStatusHistory: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	if events == nil {
@@ -235,7 +259,7 @@ func (h *Handler) GetFinalityEvidence(w http.ResponseWriter, r *http.Request) {
 	evidence, err := h.store.ListFinalityEvidence(r.Context(), paymentID)
 	if err != nil {
 		h.log.Error("GetFinalityEvidence: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	if evidence == nil {
@@ -286,7 +310,7 @@ func (h *Handler) ListUnresolvedPayments(w http.ResponseWriter, r *http.Request)
 	payments, err := h.store.ListUnresolved(r.Context(), legalEntityID)
 	if err != nil {
 		h.log.Error("ListUnresolvedPayments: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	if payments == nil {
@@ -306,24 +330,24 @@ func (h *Handler) ProcessProviderCallback(w http.ResponseWriter, r *http.Request
 	// endpoint is off rather than trusting a development default.
 	if len(h.webhookSecret) == 0 {
 		h.log.Error("ProcessProviderCallback: no WEBHOOK_SHARED_SECRET configured — refusing every callback")
-		writeError(w, http.StatusServiceUnavailable, "webhook receiver is not configured")
+		writeErrorCode(w, http.StatusServiceUnavailable, "webhook_not_configured", "webhook receiver is not configured")
 		return
 	}
 	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "failed to read request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "failed to read request body")
 		return
 	}
 	signature := r.Header.Get("X-Webhook-Signature")
 	if !webhook.Verify(h.webhookSecret, rawBody, signature) {
 		h.log.Warn("ProcessProviderCallback: invalid or missing signature — rejecting")
-		writeError(w, http.StatusUnauthorized, domain.ErrInvalidSignature.Error())
+		writeErrorCode(w, http.StatusUnauthorized, "signature_invalid", domain.ErrInvalidSignature.Error())
 		return
 	}
 
 	var payload domain.ProviderCallbackPayload
 	if err := json.Unmarshal(rawBody, &payload); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid callback payload")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_callback_payload", "invalid callback payload")
 		return
 	}
 	if payload.PaymentID == "" || payload.ProviderEventRef == "" {
@@ -331,22 +355,22 @@ func (h *Handler) ProcessProviderCallback(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if !domain.ValidCallbackStatus(payload.ReportedStatus) {
-		writeError(w, http.StatusBadRequest, domain.ErrInvalidCallbackStatus.Error())
+		writeErrorCode(w, http.StatusBadRequest, "invalid_callback_status", domain.ErrInvalidCallbackStatus.Error())
 		return
 	}
 
 	updated, applied, err := h.store.ApplyCallbackStatus(r.Context(), payload.PaymentID, payload, eventTypeFor(payload.ReportedStatus), "PROVIDER_CALLBACK", "provider-callback", payload.ProviderEventRef, true)
 	if err != nil {
 		if errors.Is(err, domain.ErrPaymentNotFound) {
-			writeError(w, http.StatusNotFound, "payment execution state not found")
+			writeErrorCode(w, http.StatusNotFound, "payment_not_found", "payment execution state not found")
 			return
 		}
 		if errors.Is(err, domain.ErrOpenConflictExists) {
-			writeError(w, http.StatusConflict, domain.ErrOpenConflictExists.Error())
+			writeErrorCode(w, http.StatusConflict, "open_status_conflict", domain.ErrOpenConflictExists.Error())
 			return
 		}
 		h.log.Error("ProcessProviderCallback: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 
@@ -375,7 +399,7 @@ func (h *Handler) LinkStatementConfirmation(w http.ResponseWriter, r *http.Reque
 	paymentID := chi.URLParam(r, "paymentID")
 	var req domain.LinkStatementRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.StatementReference == "" {
@@ -398,7 +422,7 @@ func (h *Handler) LinkStatementConfirmation(w http.ResponseWriter, r *http.Reque
 	updated, conflict, err := h.store.LinkStatement(r.Context(), paymentID, req, principalID, r.Header.Get("X-Correlation-ID"))
 	if err != nil {
 		h.log.Error("LinkStatementConfirmation: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 
@@ -412,7 +436,7 @@ func (h *Handler) ResolveStatusConflict(w http.ResponseWriter, r *http.Request) 
 	paymentID := chi.URLParam(r, "paymentID")
 	var req domain.ResolveConflictRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.Reason == "" {
@@ -420,7 +444,7 @@ func (h *Handler) ResolveStatusConflict(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !domain.ValidResolutionStatus(req.FinalStatus) {
-		writeError(w, http.StatusBadRequest, domain.ErrInvalidResolution.Error())
+		writeErrorCode(w, http.StatusBadRequest, "invalid_resolution", domain.ErrInvalidResolution.Error())
 		return
 	}
 
@@ -436,26 +460,26 @@ func (h *Handler) ResolveStatusConflict(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !p.HasOpenConflict {
-		writeError(w, http.StatusConflict, "payment has no open conflict to resolve")
+		writeErrorCode(w, http.StatusConflict, "no_open_conflict", "payment has no open conflict to resolve")
 		return
 	}
 	if p.CreatedByPrincipalID != "" && p.CreatedByPrincipalID == principalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfResolutionForbidden.Error())
+		writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", domain.ErrSelfResolutionForbidden.Error())
 		return
 	}
 
 	updated, err := h.store.ResolveConflict(r.Context(), paymentID, req, principalID, r.Header.Get("X-Correlation-ID"))
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidResolution) {
-			writeError(w, http.StatusBadRequest, domain.ErrInvalidResolution.Error())
+			writeErrorCode(w, http.StatusBadRequest, "invalid_resolution", domain.ErrInvalidResolution.Error())
 			return
 		}
 		if errors.Is(err, domain.ErrInvalidTransition) {
-			writeError(w, http.StatusConflict, "payment has no open conflict to resolve")
+			writeErrorCode(w, http.StatusConflict, "no_open_conflict", "payment has no open conflict to resolve")
 			return
 		}
 		h.log.Error("ResolveStatusConflict: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 
@@ -470,7 +494,7 @@ func (h *Handler) RecordReturn(w http.ResponseWriter, r *http.Request) {
 	paymentID := chi.URLParam(r, "paymentID")
 	var req domain.RecordReturnRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.Reason == "" {
@@ -490,22 +514,22 @@ func (h *Handler) RecordReturn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !domain.CanReturn(p.Status) {
-		writeError(w, http.StatusConflict, "only a SETTLED payment may be returned")
+		writePaymentStateConflict(w, p.Status, "only a SETTLED payment may be returned")
 		return
 	}
 	if p.CreatedByPrincipalID != "" && p.CreatedByPrincipalID == principalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfResolutionForbidden.Error())
+		writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", domain.ErrSelfResolutionForbidden.Error())
 		return
 	}
 
 	updated, err := h.store.RecordReturn(r.Context(), paymentID, req, principalID)
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidTransition) {
-			writeError(w, http.StatusConflict, "only a SETTLED payment may be returned, and each return event may only be applied once")
+			writeErrorCode(w, http.StatusConflict, "invalid_transition", "only a SETTLED payment may be returned, and each return event may only be applied once")
 			return
 		}
 		h.log.Error("RecordReturn: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 
@@ -516,7 +540,7 @@ func (h *Handler) CancelPaymentWhereSupported(w http.ResponseWriter, r *http.Req
 	paymentID := chi.URLParam(r, "paymentID")
 	var req domain.CancelRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 
@@ -532,18 +556,18 @@ func (h *Handler) CancelPaymentWhereSupported(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if !domain.CanCancel(p.Status) {
-		writeError(w, http.StatusConflict, "payment can no longer be cancelled")
+		writePaymentStateConflict(w, p.Status, "payment can no longer be cancelled")
 		return
 	}
 
 	updated, err := h.store.CancelPayment(r.Context(), paymentID, req, principalID, r.Header.Get("X-Correlation-ID"))
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidTransition) {
-			writeError(w, http.StatusConflict, "payment can no longer be cancelled")
+			writeErrorCode(w, http.StatusConflict, "invalid_transition", "payment can no longer be cancelled")
 			return
 		}
 		h.log.Error("CancelPaymentWhereSupported: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 
@@ -560,11 +584,11 @@ func (h *Handler) PollPaymentStatus(w http.ResponseWriter, r *http.Request) {
 	paymentID := chi.URLParam(r, "paymentID")
 	var payload domain.ProviderCallbackPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if !domain.ValidCallbackStatus(payload.ReportedStatus) {
-		writeError(w, http.StatusBadRequest, domain.ErrInvalidCallbackStatus.Error())
+		writeErrorCode(w, http.StatusBadRequest, "invalid_callback_status", domain.ErrInvalidCallbackStatus.Error())
 		return
 	}
 	payload.PaymentID = paymentID
@@ -597,7 +621,7 @@ func (h *Handler) PollPaymentStatus(w http.ResponseWriter, r *http.Request) {
 	// ResolveStatusConflict/RecordReturn, which only gate the commands that
 	// actually assert/change finality.
 	if domain.IsFinal(payload.ReportedStatus) && p.CreatedByPrincipalID != "" && p.CreatedByPrincipalID == principalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfResolutionForbidden.Error())
+		writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", domain.ErrSelfResolutionForbidden.Error())
 		return
 	}
 
@@ -608,15 +632,15 @@ func (h *Handler) PollPaymentStatus(w http.ResponseWriter, r *http.Request) {
 	updated, applied, err := h.store.ApplyCallbackStatus(r.Context(), paymentID, payload, eventTypeFor(payload.ReportedStatus), "MANUAL_POLL", principalID, "", false)
 	if err != nil {
 		if errors.Is(err, domain.ErrPaymentNotFound) {
-			writeError(w, http.StatusNotFound, "payment execution state not found")
+			writeErrorCode(w, http.StatusNotFound, "payment_not_found", "payment execution state not found")
 			return
 		}
 		if errors.Is(err, domain.ErrOpenConflictExists) {
-			writeError(w, http.StatusConflict, domain.ErrOpenConflictExists.Error())
+			writeErrorCode(w, http.StatusConflict, "open_status_conflict", domain.ErrOpenConflictExists.Error())
 			return
 		}
 		h.log.Error("PollPaymentStatus: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"payment": updated, "applied": applied})
@@ -633,11 +657,11 @@ func (h *Handler) ConfirmSettlement(w http.ResponseWriter, r *http.Request) {
 	paymentID := chi.URLParam(r, "paymentID")
 	var req domain.ConfirmSettlementRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if err := req.Validate(); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeErrorCode(w, http.StatusBadRequest, "invalid_finality_request", err.Error())
 		return
 	}
 
@@ -657,7 +681,7 @@ func (h *Handler) ConfirmSettlement(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.CreatedByPrincipalID != "" && p.CreatedByPrincipalID == principalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfResolutionForbidden.Error())
+		writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", domain.ErrSelfResolutionForbidden.Error())
 		return
 	}
 
@@ -671,11 +695,11 @@ func (h *Handler) RecordRejection(w http.ResponseWriter, r *http.Request) {
 	paymentID := chi.URLParam(r, "paymentID")
 	var req domain.RecordRejectionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if err := req.Validate(); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeErrorCode(w, http.StatusBadRequest, "invalid_finality_request", err.Error())
 		return
 	}
 
@@ -695,7 +719,7 @@ func (h *Handler) RecordRejection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.CreatedByPrincipalID != "" && p.CreatedByPrincipalID == principalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfResolutionForbidden.Error())
+		writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", domain.ErrSelfResolutionForbidden.Error())
 		return
 	}
 
@@ -707,20 +731,20 @@ func (h *Handler) writeFinalityResult(w http.ResponseWriter, operation string, u
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrPaymentNotFound):
-			writeError(w, http.StatusNotFound, "payment execution state not found")
+			writeErrorCode(w, http.StatusNotFound, "payment_not_found", "payment execution state not found")
 		case errors.Is(err, domain.ErrSelfResolutionForbidden):
-			writeError(w, http.StatusForbidden, domain.ErrSelfResolutionForbidden.Error())
+			writeErrorCode(w, http.StatusForbidden, "segregation_of_duties", domain.ErrSelfResolutionForbidden.Error())
 		case errors.Is(err, domain.ErrOpenConflictExists):
-			writeError(w, http.StatusConflict, domain.ErrOpenConflictExists.Error())
+			writeErrorCode(w, http.StatusConflict, "open_status_conflict", domain.ErrOpenConflictExists.Error())
 		case errors.Is(err, domain.ErrInvalidTransition):
-			writeError(w, http.StatusConflict, "payment is already in a governed final state or cannot accept this finality decision")
+			writeErrorCode(w, http.StatusConflict, "final_state_conflict", "payment is already in a governed final state or cannot accept this finality decision")
 		case errors.Is(err, domain.ErrIdempotencyKeyConflict):
-			writeError(w, http.StatusConflict, domain.ErrIdempotencyKeyConflict.Error())
+			writeErrorCode(w, http.StatusConflict, "idempotency_key_conflict", domain.ErrIdempotencyKeyConflict.Error())
 		case errors.Is(err, domain.ErrInvalidFinalityRequest):
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeErrorCode(w, http.StatusBadRequest, "invalid_finality_request", err.Error())
 		default:
 			h.log.Error(operation+": store unavailable", zap.Error(err))
-			writeError(w, http.StatusServiceUnavailable, "store unavailable")
+			writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		}
 		return
 	}
@@ -747,7 +771,7 @@ func (h *Handler) LookupSettlementAliases(w http.ResponseWriter, r *http.Request
 	}
 	var req domain.SettlementAliasLookupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	req.Reference = strings.TrimSpace(req.Reference)
@@ -765,7 +789,7 @@ func (h *Handler) LookupSettlementAliases(w http.ResponseWriter, r *http.Request
 	aliases, err := h.store.LookupSettlementAliases(r.Context(), req.LegalEntityID, req.Reference)
 	if err != nil {
 		h.log.Error("LookupSettlementAliases: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		writeErrorCode(w, http.StatusServiceUnavailable, "store_unavailable", "store unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"data": aliases, "count": len(aliases)})

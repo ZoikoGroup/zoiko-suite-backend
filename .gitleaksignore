@@ -78,3 +78,16 @@ b4634f13b0fe152baeb1971abbf6c1c68a7c8852:services/eventing/integration/integrati
 # cover the two commits already pushed.
 dfce8f0520258965e6b353ec9e967e9242fea342:services/financial-close-svc/internal/signing/signing_test.go:generic-api-key:110
 a5dde99018093984a541d31f32908f4966151dc5:services/general-ledger-svc/internal/signing/signing_test.go:generic-api-key:110
+
+# PY-03 golden fixtures (commits 4c6d9fb9 and f8470e3a): the flagged lines are "idempotency_key" values, a random
+# UUID prefixed k-, in JSON test fixtures of the payment-status contract tests. They name a request, not a credential,
+# and nothing in the fixtures is a secret. The rule (generic-api-key) matches the key name plus an entropic value.
+# Fingerprints cover the historical patch: gitleaks git scans additions, so a later edit to the files cannot clear them.
+4c6d9fb96f538ce2c94dffa6f59506313bf5948d:services/payment-status-svc/internal/paymentinit/testdata/bnk06_manual_rejected.json:generic-api-key:35
+4c6d9fb96f538ce2c94dffa6f59506313bf5948d:services/payment-status-svc/internal/paymentinit/testdata/bnk06_manual_rejected.json:generic-api-key:52
+f8470e3a9d8f71e7e6a39915769c5d18fb4f01d2:services/payment-status-svc/internal/paymentinit/testdata/bnk06_manual_rejected.json:generic-api-key:34
+f8470e3a9d8f71e7e6a39915769c5d18fb4f01d2:services/payment-status-svc/internal/paymentinit/testdata/bnk06_manual_rejected.json:generic-api-key:47
+4c6d9fb96f538ce2c94dffa6f59506313bf5948d:services/payment-status-svc/internal/paymentinit/testdata/bnk06_manual_submitted.json:generic-api-key:35
+4c6d9fb96f538ce2c94dffa6f59506313bf5948d:services/payment-status-svc/internal/paymentinit/testdata/bnk06_manual_submitted.json:generic-api-key:52
+f8470e3a9d8f71e7e6a39915769c5d18fb4f01d2:services/payment-status-svc/internal/paymentinit/testdata/bnk06_manual_submitted.json:generic-api-key:34
+f8470e3a9d8f71e7e6a39915769c5d18fb4f01d2:services/payment-status-svc/internal/paymentinit/testdata/bnk06_manual_submitted.json:generic-api-key:47

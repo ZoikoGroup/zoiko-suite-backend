@@ -21,7 +21,7 @@ import (
 
 func outageRouter(s *mockStore) chi.Router {
 	c := &mockClients{fcErr: domain.ErrARServiceUnavailable}
-	h := handler.New(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	return r
@@ -72,7 +72,7 @@ func TestLiquidityOutage_ForecastRefused(t *testing.T) {
 func TestObligationsOutage_EffectiveCashAndCashPositionRefused(t *testing.T) {
 	s := newMockStore()
 	c := &mockClients{obErr: domain.ErrObligationsUnavailable}
-	h := handler.New(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
