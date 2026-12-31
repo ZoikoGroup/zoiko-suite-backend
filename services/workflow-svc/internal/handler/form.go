@@ -680,6 +680,12 @@ var (
 // authorization-svc 000044).
 const actionCaseOpen = "CASE_OPEN"
 
+// actionCaseManage authorizes a case status change (triage, progress, wait,
+// resolve, close, reopen) on the case's own legal entity (access-control
+// 000086). Until 28 Dec 2026 a status change needed only WORKFLOW_READ at the
+// platform scope, so a read grant could close any case in the tenant.
+const actionCaseManage = "CASE_MANAGE"
+
 // normalise fills the defaults and returns the first missing or invalid field.
 // A case opened from a source milestone with no case_type takes
 // <SOURCE_TYPE>_ESCALATION (OBLIGATION_CLOCK_ESCALATION for obligations-svc).
@@ -846,7 +852,11 @@ func (h *Handler) GetCase(w http.ResponseWriter, r *http.Request) {
 }
 
 // ListCases handles GET /v1/cases.
-// Lists cases with optional filters.
+//
+// Answers {records, next_cursor} like the service's other lists (API-4),
+// newest first; pass next_cursor back as ?cursor= for the next page, which
+// keeps its place when new cases open meanwhile. Until 28 Dec 2026 it answered
+// a bare array paged by ?offset= (still honoured when no cursor is given).
 func (h *Handler) ListCases(w http.ResponseWriter, r *http.Request) {
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
@@ -866,13 +876,30 @@ func (h *Handler) ListCases(w http.ResponseWriter, r *http.Request) {
 		limit = 200
 	}
 
+	if limit < 1 {
+		limit = 50
+	}
+
+	// One more row than the page tells whether another page follows.
 	filter := domain.ListCasesFilter{
 		TenantID:      tenantID,
 		LegalEntityID: r.URL.Query().Get("legal_entity_id"),
 		CaseType:      r.URL.Query().Get("case_type"),
 		CaseState:     domain.CaseState(r.URL.Query().Get("case_state")),
-		Limit:         limit,
+		Limit:         limit + 1,
 		Offset:        getIntQuery(r, "offset", 0),
+	}
+	if cursorStr := r.URL.Query().Get("cursor"); cursorStr != "" {
+		c, err := domain.DecodePaginationCursor(cursorStr)
+		var after time.Time
+		if err == nil && c != nil {
+			after, err = time.Parse(time.RFC3339Nano, c.StartedAt)
+		}
+		if err != nil || c == nil || !isValidUUID(c.InstanceID) {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_cursor", "message": "cursor is not valid"})
+			return
+		}
+		filter.AfterCreatedAt, filter.AfterID = &after, c.InstanceID
 	}
 
 	if wfID := r.URL.Query().Get("workflow_instance_id"); wfID != "" {
@@ -900,7 +927,22 @@ func (h *Handler) ListCases(w http.ResponseWriter, r *http.Request) {
 	if results == nil {
 		results = []*domain.Case{}
 	}
-	writeJSON(w, r, http.StatusOK, results)
+	type listResponse struct {
+		Records    []*domain.Case `json:"records"`
+		NextCursor string         `json:"next_cursor,omitempty"`
+	}
+	resp := listResponse{Records: results}
+	if len(results) > limit {
+		last := results[limit-1]
+		resp.Records = results[:limit]
+		if encoded, err := domain.EncodePaginationCursor(&domain.PaginationCursor{
+			StartedAt:  last.CreatedAt.UTC().Format(time.RFC3339Nano),
+			InstanceID: last.CaseID,
+		}); err == nil {
+			resp.NextCursor = encoded
+		}
+	}
+	writeJSON(w, r, http.StatusOK, resp)
 }
 
 type transitionCaseRequest struct {
@@ -945,21 +987,49 @@ func (h *Handler) TransitionCase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !h.authorizeRead(w, r, nil, principalID, correlationID, "TransitionCase") {
+	// A resolution, closure or reopening records why (R-001 §6.3; the HR
+	// console already asked for it, the service did not).
+	switch domain.CaseState(req.CaseState) {
+	case domain.CaseStateResolved, domain.CaseStateClosed, domain.CaseStateReopened:
+		if req.Reason == nil || strings.TrimSpace(*req.Reason) == "" {
+			writeError(w, r, http.StatusBadRequest, "reason_required", "a reason is required to move a case to "+req.CaseState, correlationID, map[string]any{"field": "reason"})
+			return
+		}
+	}
+
+	// CASE_MANAGE on the case's own legal entity. The case is read first (in
+	// the caller's tenant) for that entity; an unknown case is 404 before any
+	// authorization question is asked.
+	existing, err := h.store.FindCaseByID(r.Context(), caseID)
+	if err != nil {
+		writeStoreErr(w, r, h.log, err, correlationID, "TransitionCase")
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionCaseManage, existing.CreatedByPrincipalID); err != nil {
+		if errors.Is(err, domain.ErrAuthorizationDenied) {
+			writeError(w, r, http.StatusForbidden, "authorization_denied", "principal is not authorized for "+actionCaseManage+" on this case's legal entity",
+				correlationID, map[string]any{"action_type": actionCaseManage})
+			return
+		}
+		h.log.Error("TransitionCase: authorization-svc unavailable — failing closed", zap.String("correlation_id", correlationID), zap.Error(err))
+		writeError(w, r, http.StatusServiceUnavailable, "authorization_service_unavailable", "authorization service unavailable", correlationID,
+			map[string]any{"retryable": true})
 		return
 	}
 
-	// Parse If-Match header
+	// Parse If-Match: the case's own ETag ("v<row_version>", as GET and
+	// every write answer it) or a bare integer. Until 28 Dec 2026 only the
+	// bare integer was accepted, so echoing the ETag the service had just
+	// sent was refused 400 invalid_if_match.
 	expectedVersion := req.ExpectedVersion
 	if match := r.Header.Get("If-Match"); match != "" {
-		match = strings.TrimPrefix(match, "W/")
-		match = strings.Trim(match, `"`)
-		if v, err := strconv.Atoi(match); err == nil {
+		match = strings.TrimPrefix(strings.Trim(strings.TrimPrefix(strings.TrimSpace(match), "W/"), `"`), "v")
+		if v, err := strconv.Atoi(match); err == nil && v > 0 {
 			expectedVersion = v
 		} else {
 			writeJSON(w, r, http.StatusBadRequest, map[string]string{
 				"error":  "invalid_if_match",
-				"detail": "If-Match must be an integer version",
+				"detail": `If-Match must be the case's ETag ("v<row_version>")`,
 			})
 			return
 		}
@@ -976,6 +1046,15 @@ func (h *Handler) TransitionCase(w http.ResponseWriter, r *http.Request) {
 
 	updated, transitioned, err := h.store.TransitionCase(r.Context(), params)
 	if err != nil {
+		// A stale If-Match is a failed precondition (API-3), not a 409.
+		if errors.Is(err, domain.ErrConcurrencyConflict) {
+			writeError(w, r, http.StatusPreconditionFailed, "precondition_failed", "the case changed since you read it: reload and try again", correlationID, nil)
+			return
+		}
+		if errors.Is(err, domain.ErrCaseClosureBlocked) {
+			writeError(w, r, http.StatusConflict, "case_closure_blocked", err.Error(), correlationID, nil)
+			return
+		}
 		writeStoreErr(w, r, h.log, err, correlationID, "TransitionCase")
 		return
 	}
@@ -1347,6 +1426,7 @@ func (h *Handler) CreateWorkItem(w http.ResponseWriter, r *http.Request) {
 		Role:                req.Role,
 		AssigneePrincipalID: req.AssigneePrincipalID,
 		Mandatory:           req.Mandatory,
+		BulkSafe:            req.BulkSafe,
 		CompletionSchema:    req.CompletionSchema,
 		DueAt:               dueAt,
 		ActorPrincipalID:    principalID,
@@ -1499,9 +1579,13 @@ func (h *Handler) ClaimWorkItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, _, err := h.store.ClaimWorkItem(r.Context(), workItemID, 0, req.AssigneePrincipalID, principalID, correlationID)
+	expected, ok := workItemExpectedVersion(w, r)
+	if !ok {
+		return
+	}
+	item, _, err := h.store.ClaimWorkItem(r.Context(), workItemID, expected, req.AssigneePrincipalID, principalID, correlationID)
 	if err != nil {
-		writeStoreErr(w, r, h.log, err, correlationID, "ClaimWorkItem")
+		h.writeWorkItemErr(w, r, err, correlationID, "ClaimWorkItem")
 		return
 	}
 	writeJSONWithETag(w, r, http.StatusOK, item, item.RowVersion)
@@ -1524,9 +1608,13 @@ func (h *Handler) ReleaseWorkItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, _, err := h.store.ReleaseWorkItem(r.Context(), workItemID, 0, principalID, correlationID)
+	expected, ok := workItemExpectedVersion(w, r)
+	if !ok {
+		return
+	}
+	item, _, err := h.store.ReleaseWorkItem(r.Context(), workItemID, expected, principalID, correlationID)
 	if err != nil {
-		writeStoreErr(w, r, h.log, err, correlationID, "ReleaseWorkItem")
+		h.writeWorkItemErr(w, r, err, correlationID, "ReleaseWorkItem")
 		return
 	}
 	writeJSONWithETag(w, r, http.StatusOK, item, item.RowVersion)
@@ -1563,16 +1651,20 @@ func (h *Handler) CompleteWorkItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	expected, ok := workItemExpectedVersion(w, r)
+	if !ok {
+		return
+	}
 	item, _, err := h.store.SatisfyWorkItem(r.Context(), domain.SatisfyWorkItemParams{
 		WorkItemID:       workItemID,
-		ExpectedVersion:  0,
+		ExpectedVersion:  expected,
 		ActorPrincipalID: principalID,
 		CompletionData:   req.CompletionData,
 		CorrelationID:    correlationID,
 		Meta:             h.commandMeta(r, correlationID, "COMPLETE_WORK_ITEM"),
 	})
 	if err != nil {
-		writeStoreErr(w, r, h.log, err, correlationID, "CompleteWorkItem")
+		h.writeWorkItemErr(w, r, err, correlationID, "CompleteWorkItem")
 		return
 	}
 	writeJSONWithETag(w, r, http.StatusOK, item, item.RowVersion)
@@ -1620,9 +1712,13 @@ func (h *Handler) ReassignWorkItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, _, err := h.store.ReassignWorkItem(r.Context(), workItemID, 0, req.NewAssigneePrincipalID, principalID, correlationID)
+	expected, ok := workItemExpectedVersion(w, r)
+	if !ok {
+		return
+	}
+	item, _, err := h.store.ReassignWorkItem(r.Context(), workItemID, expected, req.NewAssigneePrincipalID, principalID, req.Reason, correlationID)
 	if err != nil {
-		writeStoreErr(w, r, h.log, err, correlationID, "ReassignWorkItem")
+		h.writeWorkItemErr(w, r, err, correlationID, "ReassignWorkItem")
 		return
 	}
 	writeJSONWithETag(w, r, http.StatusOK, item, item.RowVersion)
@@ -1645,15 +1741,56 @@ func (h *Handler) CancelWorkItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, _, err := h.store.CancelWorkItem(r.Context(), workItemID, 0, principalID, correlationID)
+	expected, ok := workItemExpectedVersion(w, r)
+	if !ok {
+		return
+	}
+	item, _, err := h.store.CancelWorkItem(r.Context(), workItemID, expected, principalID, correlationID)
 	if err != nil {
-		writeStoreErr(w, r, h.log, err, correlationID, "CancelWorkItem")
+		h.writeWorkItemErr(w, r, err, correlationID, "CancelWorkItem")
 		return
 	}
 	writeJSONWithETag(w, r, http.StatusOK, item, item.RowVersion)
 }
 
+type escalateWorkItemRequest struct {
+	Reason                 string  `json:"reason"`
+	Queue                  *string `json:"queue,omitempty"`
+	NewAssigneePrincipalID *string `json:"new_assignee_principal_id,omitempty"`
+}
+
+// normalise trims the fields, drops blank optionals and returns the first
+// missing or invalid field.
+func (req *escalateWorkItemRequest) normalise() (field, problem string) {
+	req.Reason = strings.TrimSpace(req.Reason)
+	trim := func(p *string) *string {
+		if p == nil {
+			return nil
+		}
+		v := strings.TrimSpace(*p)
+		if v == "" {
+			return nil
+		}
+		return &v
+	}
+	req.Queue = trim(req.Queue)
+	req.NewAssigneePrincipalID = trim(req.NewAssigneePrincipalID)
+	switch {
+	case req.Reason == "":
+		return "reason", "missing"
+	case req.Queue == nil && req.NewAssigneePrincipalID == nil:
+		return "queue", "give a new queue, a new_assignee_principal_id, or both"
+	}
+	return "", ""
+}
+
 // EscalateWorkItem handles POST /v1/work-items/{work_item_id}/escalate.
+//
+// Body: reason (required) plus queue and/or new_assignee_principal_id (at
+// least one). The item moves: a new owner takes it CLAIMED, a queue move
+// alone returns it UNASSIGNED to the new queue. The reassignment is recorded
+// with its reason and a work_item.escalated event is emitted. Until 28 Dec
+// 2026 the command only emitted the event and the item stayed where it was.
 func (h *Handler) EscalateWorkItem(w http.ResponseWriter, r *http.Request) {
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
@@ -1670,9 +1807,35 @@ func (h *Handler) EscalateWorkItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, _, err := h.store.EscalateWorkItem(r.Context(), workItemID, 0, principalID, correlationID)
+	var req escalateWorkItemRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_json", "message": err.Error()})
+		return
+	}
+	if field, problem := req.normalise(); field != "" {
+		code := "invalid_field"
+		if problem == "missing" {
+			code = "missing_field"
+		}
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": code, "field": field, "detail": problem})
+		return
+	}
+
+	expected, ok := workItemExpectedVersion(w, r)
+	if !ok {
+		return
+	}
+	item, _, err := h.store.EscalateWorkItem(r.Context(), domain.EscalateWorkItemParams{
+		WorkItemID:       workItemID,
+		ExpectedVersion:  expected,
+		Queue:            req.Queue,
+		NewAssignee:      req.NewAssigneePrincipalID,
+		Reason:           req.Reason,
+		ActorPrincipalID: principalID,
+		CorrelationID:    correlationID,
+	})
 	if err != nil {
-		writeStoreErr(w, r, h.log, err, correlationID, "EscalateWorkItem")
+		h.writeWorkItemErr(w, r, err, correlationID, "EscalateWorkItem")
 		return
 	}
 	writeJSONWithETag(w, r, http.StatusOK, item, item.RowVersion)
@@ -1752,4 +1915,39 @@ func nilIfBool(s string) *bool {
 	}
 	b := s == "true"
 	return &b
+}
+
+// workItemExpectedVersion reads the If-Match a work item command carries
+// ("v<n>", as GET answers it, or a bare n). Absent, the command is
+// unconditional (0); present, the store refuses it unless the item is still
+// at that version (R-001 9: claim and completion reject stale tokens). Until
+// 28 Dec 2026 every work item command passed 0, so If-Match was ignored.
+func workItemExpectedVersion(w http.ResponseWriter, r *http.Request) (int, bool) {
+	raw := strings.TrimSpace(r.Header.Get("If-Match"))
+	if raw == "" {
+		return 0, true
+	}
+	raw = strings.TrimPrefix(strings.Trim(strings.TrimPrefix(raw, "W/"), `"`), "v")
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_if_match", "message": `If-Match must be the work item's ETag ("v<row_version>")`})
+		return 0, false
+	}
+	return n, true
+}
+
+// writeWorkItemErr maps the work item refusals; anything else is writeStoreErr.
+func (h *Handler) writeWorkItemErr(w http.ResponseWriter, r *http.Request, err error, correlationID, op string) {
+	switch {
+	case errors.Is(err, domain.ErrConcurrencyConflict):
+		writeError(w, r, http.StatusPreconditionFailed, "precondition_failed", "the work item changed since you read it: reload and try again", correlationID, nil)
+	case errors.Is(err, domain.ErrWorkItemCompletionIncomplete):
+		writeError(w, r, http.StatusBadRequest, "completion_incomplete", err.Error(), correlationID, map[string]any{"field": "completion_data"})
+	case errors.Is(err, domain.ErrNotWorkItemAssignee):
+		writeError(w, r, http.StatusForbidden, "not_work_item_assignee", err.Error(), correlationID, nil)
+	case errors.Is(err, domain.ErrWorkItemNotBulkSafe):
+		writeError(w, r, http.StatusConflict, "work_item_not_bulk_safe", err.Error(), correlationID, nil)
+	default:
+		writeStoreErr(w, r, h.log, err, correlationID, op)
+	}
 }

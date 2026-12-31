@@ -1502,6 +1502,18 @@ components:
           properties:
             secret_class: { $ref: "#/components/schemas/SecretClass" }
             secret_path: { type: string }
+            rotation_interval_seconds:
+              type: integer
+              description: |
+                The version's automated rotation interval (secret_rotation_schedules).
+                Absent when the version is not scheduled for automated rotation.
+            next_rotation_at:
+              type: string
+              format: date-time
+              description: |
+                When the rotation sweeper next rotates this version's material.
+                Absent when the version is not scheduled. Read-only: set when the
+                version is created with rotation_interval_seconds, moved by each rotation.
 
     ActivatedVersion:
       allOf:

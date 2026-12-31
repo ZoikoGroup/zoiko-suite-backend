@@ -578,10 +578,15 @@ $BUNDLES = @(
         # constants in workflow-svc/internal/handler; with no grant each of
         # those routes answered 403 to everyone. Sign-offs and plan approval
         # keep their own SoD in the service (preparer != reviewer).
+        # CASE_MANAGE (28 Dec 2026, access-control 000086) authorizes case
+        # status changes, which used to need only WORKFLOW_READ. It sits in
+        # this bundle beside CASE_OPEN, so exactly the people who can open a
+        # case can move it, and no new role assignment is needed (admin@'s
+        # session cookie is close to the browser's 4096-byte limit).
         Actions = @("WORKFLOW_APPROVE", "WORKFLOW_READ", "WORKFLOW_CANCEL", "WORKFLOW_ESCALATE",
                     "WORKFLOW_ESCALATE_TO", "WORKFLOW_INVALIDATE", "WORKFLOW_ADMINISTER", "WORKFLOW_DEFINE",
                     "WORKFLOW_REQUEST_CHANGES",
-                    "FORM_MANAGE", "FORM_APPROVE", "FORM_SUBMIT", "FORM_READ", "CASE_OPEN",
+                    "FORM_MANAGE", "FORM_APPROVE", "FORM_SUBMIT", "FORM_READ", "CASE_OPEN", "CASE_MANAGE",
                     "WORK_ITEM_MANAGE", "WORK_ITEM_COMPLETE", "WORK_ITEM_READ",
                     "AUDIT_ENGAGEMENT_CREATE", "AUDIT_ENGAGEMENT_ACCEPTANCE_SUBMIT", "AUDIT_ENGAGEMENT_ACCEPTANCE_DECIDE",
                     "AUDIT_ENGAGEMENT_MANAGE", "AUDIT_ENGAGEMENT_READ",
@@ -2809,6 +2814,132 @@ foreach ($p in @($PRINCIPAL_ID, $APPROVER_ID)) {
         Write-Host "     $p holds WORKFORCE_HANDOFF_ACKNOWLEDGE -- HR must not answer its own handoff" -ForegroundColor Red
     } else {
         Write-Host "     $p does not hold WORKFORCE_HANDOFF_ACKNOWLEDGE ($outcome)" -ForegroundColor Green
+    }
+}
+
+# Delegation administrators (DA-3, 30 Dec 2026; the user's go-ahead to close DA-3).
+# DELEGATION_ADMINISTER lets a person PROPOSE a delegation naming someone else as the
+# delegator. The grant stays PROPOSED until the delegator, or a second administrator who
+# is neither its maker nor its delegate, activates it (delegated-authority-svc
+# ADMINISTRATOR_APPROVAL; the database enforces the same rule). Two holders, so the
+# maker-checker path can be walked live: admin@ proposes and legal.counsel@ approves, or
+# the other way round. Demo legal entity only. It stays OUT of DELEGATION_FULL (see the
+# comment there): moving authority between other people is a separate, deliberate role.
+$DELEGATION_ADMIN_ROLE_ID = "5eed0000-0000-4000-8000-00000000a050"
+$DELEGATION_ADMIN_PRINCIPALS = @($PRINCIPAL_ID, $APPROVER_ID)
+$daMissing = @()
+foreach ($p in $DELEGATION_ADMIN_PRINCIPALS) {
+    $probe = Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $p; legal_entity_id = $LEGAL_ENTITY; action_type = "DELEGATION_ADMINISTER" }
+    if ($probe.body.decision_outcome -ne "GRANTED") { $daMissing += $p }
+}
+if ($daMissing.Count -eq 0) {
+    Write-Host "DELEGATION_ADMINISTRATOR: already granted to admin@ and legal.counsel@" -ForegroundColor Green
+} else {
+    Write-Host "DELEGATION_ADMINISTRATOR: $($daMissing.Count) grants missing" -ForegroundColor Yellow
+    Write-Host "role DELEGATION_ADMINISTRATOR" -NoNewline
+    try {
+        $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+            role_id                 = $DELEGATION_ADMIN_ROLE_ID
+            tenant_id               = $TENANT_ID
+            role_code               = "DELEGATION_ADMINISTRATOR"
+            role_name               = "Delegation administrator (proposes delegations between other people)"
+            role_scope_type         = "LEGAL_ENTITY"
+            created_by_principal_id = $SEED_ADMIN_ID
+        }
+        Write-Host "  -> $($role.status)"
+    } catch {
+        Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+    }
+    try {
+        $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$DELEGATION_ADMIN_ROLE_ID/permission-bundles" -Body @{
+            bundle_code       = "DELEGATION_ADMINISTRATOR"
+            permitted_actions = @("DELEGATION_ADMINISTER")
+        }
+        Write-Host "bundle DELEGATION_ADMINISTRATOR  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+    } catch {
+        Write-Host "bundle DELEGATION_ADMINISTRATOR  -> already exists" -ForegroundColor DarkGray
+    }
+    foreach ($p in $daMissing) {
+        Add-Ref05Assignment -PrincipalId $p -RoleId $DELEGATION_ADMIN_ROLE_ID -Scope $LEGAL_ENTITY -Label "legal entity (delegation administrator)"
+    }
+    # DELEGATION_ADMINISTER is an iam.* action (iam.delegation.grant), so each assignment waits for a checker.
+    Approve-PendingAssignments -Principals $daMissing
+}
+Write-Host "Verifying delegation administrators (DA-3):" -ForegroundColor Cyan
+foreach ($p in $DELEGATION_ADMIN_PRINCIPALS) {
+    $outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $p; legal_entity_id = $LEGAL_ENTITY; action_type = "DELEGATION_ADMINISTER" }).body.decision_outcome
+    if ($outcome -ne "GRANTED") {
+        $failed += "DELEGATION_ADMINISTER ($p on $LEGAL_ENTITY)"
+        Write-Host ("     {0,-38} DELEGATION_ADMINISTER -> {1}" -f $p, $outcome) -ForegroundColor Red
+    } else {
+        Write-Host ("     {0,-38} DELEGATION_ADMINISTER -> GRANTED" -f $p) -ForegroundColor Green
+    }
+}
+# Nobody else: hr.director@ is the delegate in the e2e and must not administer delegations.
+$outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{
+    principal_id = "77777777-7777-7777-7777-777777777777"; legal_entity_id = $LEGAL_ENTITY; action_type = "DELEGATION_ADMINISTER"
+}).body.decision_outcome
+if ($outcome -eq "GRANTED") {
+    $failed += "hr.director@ unexpectedly holds DELEGATION_ADMINISTER"
+    Write-Host "     hr.director@ holds DELEGATION_ADMINISTER -- too broad" -ForegroundColor Red
+} else {
+    Write-Host "     hr.director@ does not hold DELEGATION_ADMINISTER ($outcome)" -ForegroundColor Green
+}
+
+# Workflow requester (30 Dec 2026; the user's go-ahead). cfo@ is the demo requester
+# (e2e-my-work, the console walks) on the demo legal entity, but holds WORKFLOW_FULL on
+# the platform scope only, so withdrawing their own request on 2222 was refused
+# (workflow-svc: the initiator cancels under WORKFLOW_CANCEL). This narrow role gives
+# WORKFLOW_CANCEL alone; workflow-svc still refuses cancelling anyone else's workflow
+# without WORKFLOW_ADMINISTER, so cfo@ can withdraw only what cfo@ started.
+$WORKFLOW_REQUESTER_ROLE_ID = "5eed0000-0000-4000-8000-00000000a060"
+$CFO_ID = "55555555-5555-5555-5555-555555555555"
+$probe = Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $CFO_ID; legal_entity_id = $LEGAL_ENTITY; action_type = "WORKFLOW_CANCEL" }
+if ($probe.body.decision_outcome -eq "GRANTED") {
+    Write-Host "WORKFLOW_REQUESTER: cfo@ already holds WORKFLOW_CANCEL on the demo entity" -ForegroundColor Green
+} else {
+    Write-Host "role WORKFLOW_REQUESTER" -NoNewline
+    try {
+        $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+            role_id                 = $WORKFLOW_REQUESTER_ROLE_ID
+            tenant_id               = $TENANT_ID
+            role_code               = "WORKFLOW_REQUESTER"
+            role_name               = "Workflow requester (withdraws their own requests)"
+            role_scope_type         = "LEGAL_ENTITY"
+            created_by_principal_id = $SEED_ADMIN_ID
+        }
+        Write-Host "  -> $($role.status)"
+    } catch {
+        Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+    }
+    try {
+        $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$WORKFLOW_REQUESTER_ROLE_ID/permission-bundles" -Body @{
+            bundle_code       = "WORKFLOW_REQUESTER"
+            permitted_actions = @("WORKFLOW_CANCEL")
+        }
+        Write-Host "bundle WORKFLOW_REQUESTER  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+    } catch {
+        Write-Host "bundle WORKFLOW_REQUESTER  -> already exists" -ForegroundColor DarkGray
+    }
+    Add-Ref05Assignment -PrincipalId $CFO_ID -RoleId $WORKFLOW_REQUESTER_ROLE_ID -Scope $LEGAL_ENTITY -Label "legal entity (workflow requester)"
+    Approve-PendingAssignments -Principals @($CFO_ID)
+}
+Write-Host "Verifying workflow requester:" -ForegroundColor Cyan
+$outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $CFO_ID; legal_entity_id = $LEGAL_ENTITY; action_type = "WORKFLOW_CANCEL" }).body.decision_outcome
+if ($outcome -ne "GRANTED") {
+    $failed += "WORKFLOW_CANCEL ($CFO_ID on $LEGAL_ENTITY)"
+    Write-Host "     cfo@ WORKFLOW_CANCEL -> $outcome" -ForegroundColor Red
+} else {
+    Write-Host "     cfo@ WORKFLOW_CANCEL -> GRANTED" -ForegroundColor Green
+}
+# Narrow: no administrative cancel, no approving.
+foreach ($action in @("WORKFLOW_ADMINISTER", "WORKFLOW_APPROVE")) {
+    $outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $CFO_ID; legal_entity_id = $LEGAL_ENTITY; action_type = $action }).body.decision_outcome
+    if ($outcome -eq "GRANTED") {
+        $failed += "cfo@ unexpectedly holds $action on $LEGAL_ENTITY"
+        Write-Host "     cfo@ holds $action -- too broad" -ForegroundColor Red
+    } else {
+        Write-Host "     cfo@ does not hold $action ($outcome)" -ForegroundColor Green
     }
 }
 

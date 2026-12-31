@@ -300,3 +300,172 @@ Until now an approver without platform-scope `WORKFLOW_READ` could not list the 
   400/403/403/200). Console: `tests/e2e/console/tasks-approvals.spec.ts` 5/5 against `next dev` :3000.
 - **Open** (tracker): ROLE-stage and delegate-only items are not listed in decide; due-soon skips weekends only (no
   holiday calendar).
+
+## Gap-closing live test (30 Dec 2026): emergency approval walked, quorum pool on reads
+
+The 28 Dec work left one thing unwalked: an emergency approval under a real
+break-glass session (tracker D2-6.F31). Walked live in the console on 30 Dec;
+it found one service fault and three console faults, all fixed the same day.
+
+- **Fault (service): `GET /v1/workflows/{id}` returned a QUORUM stage with no
+  `quorum_approvers`.** `FindStagesByWorkflowID` read `workflow_stages` only; the
+  pool lives in `workflow_stage_quorum_approvers` and was attached by the My Work
+  list alone. The console reads stages from this route, so it treated every
+  quorum stage as a single-approver stage: the drawer offered a plain Approve
+  (which a quorum stage refuses) and never pre-ticked QUORUM on an emergency
+  approval. Fixed with `attachQuorumPools` (one query, only when a quorum stage
+  exists). Test `TestPgStore_FindStagesByWorkflowID_CarriesTheQuorumPool` (red
+  before, green after). Store suite 103/0; every other package green.
+- **Console:** the emergency form and Withdraw were unmounted when their own
+  success closed the workflow, so their result ("A review task was filed on the
+  Work Queue tab" / "Cancelled") was never shown; both now stay mounted and
+  show only the result once closed. Task commands were keyed by `row_version`,
+  so Claim/Release lost their result on refresh; a completed task's card
+  vanished without a word (now: "Task … is no longer open").
+
+Evidence (30 Dec): console walk 25/0: break-glass requested by admin@ and
+approved by legal.counsel@ in /admin/authorization; a random session id refused
+in words; emergency approval of a 2-of-2 quorum stage from a published
+emergency-allowed definition → APPROVED, `emergency_approvals` row (QUORUM,
+incident), transition basis `break_glass:session=…`, EMERGENCY_REVIEW task;
+admin@ (the approver) refused completing it; legal.counsel@ completed it
+UPHELD; session revoked; Withdraw by the requester → CANCELLED. Quorum voting
+from the drawer 8/0 (two votes → APPROVED). Regression: e2e-my-work 29/0, ops
+probe 24/0, feature probe 236/0. Image from host binaries over
+`deployments-workflow-svc:latest`, rollback `:pre-30dec`.
+
+Withdraw for cfo@ (the demo requester) on entity 2222: cfo@ held WORKFLOW_FULL
+on f001 only, so it was refused. The user approved a narrow grant on 30 Dec:
+`seed-demo-rbac.ps1` role WORKFLOW_REQUESTER (5eed…a060, WORKFLOW_CANCEL only,
+entity 2222) for cfo@. Verified live: cfo@ withdraws their own request (200
+CANCELLED), cancelling admin@'s is 403 (needs WORKFLOW_ADMINISTER); cfo@ still
+holds neither WORKFLOW_ADMINISTER nor WORKFLOW_APPROVE there; console cookie 2314 B.
+
+## Operator repair and emergency approval routed (28 Dec 2026, tracker D2-6.F30 / F31)
+
+000026 had added the tables and store code for WF-S24 / WF-S25, but no route reached them and the code could
+not have run: the emergency approval dereferenced a nil pointer before its insert and wrote `legal_entity_id`,
+a column `emergency_approvals` did not have; the operator list put its cursor after `ORDER BY`; an approval
+accepted any state (twice, or after a rejection); FORCE_ESCALATE / FORCE_EXPIRE were bare UPDATEs with no
+transition, event, notice or ledger record; a definition could not be given `emergency_allowed` through any API.
+
+- **Migration 000034** `operator_emergency_repair`: `emergency_approvals.legal_entity_id` (NOT NULL),
+  `stage_order`, `review_cycle` and one emergency decision per stage and cycle; `operator_actions` may target an
+  outbox event (`outbox_event_id`, workflow optional, CHECK one of the two), Idempotency-Key storage, rejection
+  columns, and a DB CHECK that the approver is never the requester; index for parked outbox rows.
+- **Routes** (`internal/handler/operator.go`, store `internal/store/operator_store.go`):
+  `POST/GET /v1/operator-actions`, `GET …/{id}`, `POST …/{id}/approve`, `POST …/{id}/reject`,
+  `GET /v1/outbox/parked`, `POST /v1/workflows/{id}/emergency-approve`, `GET /v1/emergency-approvals[/{id}]`.
+  Operator commands need WORKFLOW_ADMINISTER at the instance's legal entity (platform scope for an outbox
+  event); lists are tenant-wide reads. RETRY_TIMER, RECOMPUTE_NEXT_ACTION and REQUEUE_PARKED_EVENT run when
+  asked; FORCE_ESCALATE, FORCE_EXPIRE and RELEASE_CLAIM wait for a second person. Execution runs in the same
+  transaction through `transitionInstanceStatusTx` (split out of `transitionInstanceStatus`), so a forced
+  escalation or expiry has its transition, `workflow.*` events, notices and ledger record.
+- **Emergency approval**: authorization-svc must grant WORKFLOW_APPROVE *through* the named break-glass session
+  (`authz.CheckEmergency`, basis `break_glass:session=<id>:…`, the policy-svc rule); a standing grant is 403
+  `break_glass_session_required`. Only a definition with `emergency_allowed` may be decided this way, and only for
+  a condition it names and that holds now (QUORUM: the stage is a quorum; TIMING: overdue or escalated). It
+  decides the current stage through `advanceTx`; later stages still run; the initiator and a person who decided
+  another stage are refused. A mandatory `EMERGENCY_REVIEW` work item is filed in the same transaction, and
+  `SatisfyWorkItem` refuses its completion by the emergency approver (also through bulk completion).
+- **Definitions** take `emergency_allowed` + `emergency_conditions` at creation (400 when allowed with none).
+- **Evidence.** `go build`, `go vet` clean; `go test ./...` 20 packages ok (handler: 18 new tests in
+  `operator_test.go`); store suite on a scratch DB as the NOBYPASSRLS role 95 pass / 0 fail, new
+  `TestPgStore_OperatorAction_*` (3), `TestPgStore_EmergencyApproval_*` (2), `TestPgStore_DefinitionCarriesItsEmergencySettings`;
+  mutant "skip the review self-completion guard" killed; 000034 down/up/down/up clean. Live (image from host
+  binaries, old kept as `deployments-workflow-svc:pre-28dec`; `workflow` DB 33/33): scratchpad probe 24/24
+  (cfo@ requester, admin@ operator, legal.counsel@ second person: low-risk executes, no reason 400, no grant 403,
+  high-risk pending, replay 200, requester approve 403, second person executes and the trail shows it, reject,
+  cursor page 2, parked list, emergency definition 201/400, initiator 403, standing grant 403, list 200).
+- **Open.** The emergency happy path was not driven live: it needs a break-glass session, which needs a TOTP
+  step-up (store tests cover it). The stuck-instance reconciler of F30 (flag, `workflow.stuck_detected`, open an
+  OPERATIONAL case) is not built. Demo requesters hold no WORKFLOW_CANCEL, so the console's Withdraw is refused
+  for them (grant decision).
+
+## Full live test of every feature (28 Dec 2026, afternoon)
+
+Every route group was driven live on the 9-container stack (personas: cfo@ requester, legal.counsel@ and
+admin@ approvers/operators, hr.director@ outsider) with a scripted probe (215 checks), plus `e2e-my-work.py`
+(29) and the operator/emergency probe (24), and the console pages walked in a browser. Faults found and fixed:
+
+- **Definitions could start work before they were approved.** Create checked only `is_active`, which is true
+  from the moment a draft is saved, so DRAFT, VALIDATED, APPROVAL_PENDING and REJECTED routes started live
+  workflows. Now only a PUBLISHED definition inside its effective window starts work (409
+  `workflow_definition_not_published` / `workflow_definition_not_effective`), and `stages` sent with a
+  definition is 400 `stages_with_definition` (it replaced the governed route while the instance still claimed
+  the definition's version).
+- **suspend / retire / activate / supersede moved only `is_active`.** A retired or suspended route kept reading
+  PUBLISHED, and supersede by a DRAFT "activated" the draft. They now move `definition_status` with an event
+  (PUBLISHED→SUSPENDED, SUSPENDED→PUBLISHED as `activate`, →RETIRED, PUBLISHED/SUSPENDED→SUPERSEDED with a
+  PUBLISHED replacement of the same type) and answer the definition; `is_active` mirrors the status. Publishing
+  a second copy of a live version was 503 (unique index); now 409. `publish` with no body was 400 EOF; the body is
+  optional as documented.
+- **Escalation targets were not checked.** `escalation_target` on create and `escalate-to` accepted the
+  initiator or a person without WORKFLOW_APPROVE, stranding the workflow; both now 400
+  `initiator_cannot_be_approver` / 403 `approver_not_authorized` (authorization-svc down fails closed).
+- **next-approver** named nobody for a QUORUM stage; it now lists `quorum_approvers`.
+- **request-changes** ignored If-Match; a stale one is now 412 (still optional).
+- **Work items** (000035: `bulk_safe`, `completion_data`, `completed_by`, `completed_at`): completing an item
+  wrote its data over `completion_schema`; data was never checked against the schema's `required` fields;
+  `bulk_safe` was dropped so bulk-complete closed anything; a claimed item could be completed by anyone; every
+  command ignored If-Match. Now data is kept apart, missing required fields are 400 `completion_incomplete`,
+  bulk completion refuses non-bulk-safe items, a claimed item is completed by its assignee (403
+  `not_work_item_assignee`), and If-Match is honoured when sent (412 when stale). The migration copies the data
+  of items completed earlier into `completion_data`.
+- **Cases**: the status route refused the case's own ETag (`"v1"`, only a bare integer passed) and answered a
+  stale version 409; it now takes the ETag and answers 412. RESOLVED / CLOSED / REOPENED need a reason (400
+  `reason_required`, as the HR console already asked), and a case with an open mandatory work item cannot close
+  (409 `case_closure_blocked`, R-001 NP-10).
+- **Forms**: a DRAFT form (not yet published under maker-checker) took drafts, which could then be submitted,
+  validated and routed; the first draft now needs a PUBLISHED form (409 `form_not_published`).
+- openapi.yaml corrected: If-Match (not X-Expected-Version) on the decision/lifecycle commands, invalidate needs
+  both; `CreateWorkflowDefinition` described instance fields; escalate-to `reason_code`; next-approver shape;
+  definition state machine; work item fields.
+
+Evidence: `go vet` clean; `go test ./...` 20 packages ok (handler: `live_test_fixes_test.go`, 9 tests); store
+suite on a scratch DB 101 pass / 0 fail (new `TestPgStore_DefinitionLifecycleMovesTheStatus`,
+`..._WorkItemCompletionKeepsItsSchemaAndChecksIt`, `..._BulkCompletionOnlyClosesBulkSafeItems`,
+`..._CaseClosureWaitsForMandatoryWork`, `..._SaveDraft_RefusedOnUnpublishedForm`); 000035 down/up/up clean;
+live `workflow` DB 34/34; image from host binaries, rollback `deployments-workflow-svc:pre-28dec-lt`.
+
+Still open (decisions, not code faults): case status changes are authorized with WORKFLOW_READ (no CASE_*
+write action exists in the taxonomy; a CASE_MANAGE grant is a decision); a work item escalate records the event
+but changes nothing (R-001 §4.2 lets it change queue/priority/owner; no body is defined); an audit plan can be
+opened on an engagement not yet accepted; the local compose runs `IDENTITY_VERIFY=warn` (production must
+require); `GET /v1/cases` answers a bare array, not `{records, next_cursor}`;
+`deployments/scripts/e2e-workflow-deps.py` (made-up principals, no envelope) was deleted 28 Dec 2026; the live
+probe above replaces it until WF-S19 is rewritten.
+
+
+## Testing-phase decisions built (28 Dec 2026, evening)
+
+The user decided the five open items above; four are built, the fifth is a release blocker.
+
+- **Cases need CASE_MANAGE.** `POST /v1/cases/{id}/status` reads the case in the caller's tenant (unknown: 404
+  before any authorization question) and asks authorization-svc for `CASE_MANAGE` on the case's own legal entity
+  (resource owner = the case's opener), failing closed. Until now it asked `WORKFLOW_READ` at the platform scope,
+  so a read grant could close any case in the tenant. access-control 000086 (first numbered 000079) registers `CASE_MANAGE` and the
+  enforced-but-unregistered `CASE_OPEN`; `seed-demo-rbac.ps1` adds `CASE_MANAGE` to the `WORKFLOW_FULL` bundle
+  beside `CASE_OPEN`, so exactly the people who can open cases can move them and no role assignment is added.
+- **Work item escalate moves the item.** Body: `reason` (required) plus `queue` and/or
+  `new_assignee_principal_id` (at least one). A new owner takes the item CLAIMED; a queue move alone returns it
+  UNASSIGNED to the new queue. The reassignment row records the reason, `work_item.escalated` carries reason,
+  both queues, both owners and both states. Refused: COMPLETED/CANCELLED items and a request naming the current
+  queue and owner (409), stale If-Match (412). It never completes or waives. Reassign now stores its reason too
+  (the route required one and dropped it).
+- **Audit plan only for an accepted engagement.** `POST /v1/audit/engagements/{id}/plan` needs the engagement
+  ACCEPTED or ACTIVE (422 `engagement_not_accepted`, the module's state-error shape); the status is held FOR SHARE
+  until the plan row is written; a retry of a create that already succeeded still answers the same plan.
+- **`GET /v1/cases` answers `{records, next_cursor}`** with keyset paging on `(created_at, case_id)`, like the
+  other lists; `?offset=` is still honoured without a cursor; a forged cursor is 400 `invalid_cursor`. The HR
+  console reads the new shape (bare array kept as a fallback) and follows the cursor up to 5 pages of 200.
+- **`IDENTITY_VERIFY=require` blocks production release, not testing.** Local stays `warn`: obligations-svc opens
+  cases from deadline escalations with no signed user identity, and workflow-svc has no listener yet that admits
+  a service certificate instead (WF-S16). Switching now breaks case opening.
+
+Evidence: `go vet` clean; `go test ./...` all packages ok (handler `testing_phase_fixes_test.go`: CASE_MANAGE
+check/403/503/404, escalate body rules, case list shape and cursor); store suite on scratch DB 102 pass / 0 fail
+(new `TestPgStore_AuditPlan_OnlyForAnAcceptedEngagement`; the plan test helper now accepts the engagement first);
+000079 (now 000086) up/down/up on `access_control`; image from host binaries (rollback `deployments-workflow-svc:pre-28dec-tp`);
+live probe 236 pass / 0 fail (21 new checks), `e2e-my-work.py` 29/0, operator probe 24/0; console: Workflows tabs
+clean, HR Cases tab lists the new shape and moves a case OPEN → Triaged.

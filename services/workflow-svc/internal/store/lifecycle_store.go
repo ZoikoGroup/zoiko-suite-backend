@@ -96,6 +96,26 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 		return current, false, nil
 	}
 
+	updated, err := s.transitionInstanceStatusTx(ctx, tx, current, toState, actorPrincipalID, newCurrentStage, cmd)
+	if err != nil {
+		if errors.Is(err, errIdempotentRetry) {
+			return current, false, nil
+		}
+		return nil, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		s.log.Error("pg transitionInstanceStatus: commit failed", zap.Error(err))
+		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	return updated, true, nil
+}
+
+// transitionInstanceStatusTx is transitionInstanceStatus inside the caller's
+// transaction (an operator action executes it together with its own row, so
+// the repair and its evidence commit as one). current must be the row as read
+// in tx; a stale row_version is ErrConcurrencyConflict. errIdempotentRetry
+// means the same command was already recorded.
+func (s *PgStore) transitionInstanceStatusTx(ctx context.Context, tx pgx.Tx, current *domain.WorkflowInstance, toState, actorPrincipalID string, newCurrentStage int, cmd domain.LifecycleCommand) (*domain.WorkflowInstance, error) {
 	updated, err := scanInstance(tx.QueryRow(ctx, `
 		UPDATE workflow_instances
 		SET workflow_status = $1, current_stage = $2,
@@ -107,10 +127,10 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 		RETURNING `+instanceColumns, toState, newCurrentStage, current.WorkflowInstanceID, current.RowVersion))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, false, domain.ErrConcurrencyConflict
+			return nil, domain.ErrConcurrencyConflict
 		}
 		s.log.Error("pg transitionInstanceStatus: update failed", zap.Error(err))
-		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 
 	rationale := fmt.Sprintf("%s -> %s by %s", current.WorkflowStatus, toState, actorPrincipalID)
@@ -133,10 +153,7 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 		IdempotencyKey: cmd.Meta.IdempotencyKey, RequestHash: cmd.Meta.RequestHash,
 		Authority: cmd.Authority, DecisionID: cmd.Meta.DecisionID,
 	}); err != nil {
-		if errors.Is(err, errIdempotentRetry) {
-			return current, false, nil
-		}
-		return nil, false, err
+		return nil, err
 	}
 
 	headers := eventHeaders(updated, nil, cmd.Authority, cmd.Meta)
@@ -164,7 +181,7 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 			"workflow_status": updated.WorkflowStatus, "completed_at": updated.CompletedAt})
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 
 	// Notices. Only a reason a person typed is quoted; the default rationale
@@ -185,7 +202,7 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 	}
 	if notice.Moment != "" {
 		if err := s.enqueueNoticesTx(ctx, tx, updated, notice, approverStage, corr); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
 
@@ -201,17 +218,9 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 	if err := writeLedgerTx(ctx, tx, updated, actorPrincipalID, actionType, toState, nil, cmd.Authority, cmd.Meta,
 		map[string]any{"from_status": current.WorkflowStatus, "reason_code": cmd.ReasonCode, "rationale": rationale,
 			"review_cycle": cycle}); err != nil {
-		if errors.Is(err, errIdempotentRetry) {
-			return current, false, nil
-		}
-		return nil, false, err
+		return nil, err
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		s.log.Error("pg transitionInstanceStatus: commit failed", zap.Error(err))
-		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
-	}
-	return updated, true, nil
+	return updated, nil
 }
 
 // EscalateToWorkflow routes a PENDING or ESCALATED instance to an escalation
@@ -488,95 +497,76 @@ func (s *PgStore) ListWorkflowDefinitions(ctx context.Context, params domain.Lis
 	return definitions, nil, nil
 }
 
-// SupersedeWorkflowDefinition marks oldDefID as superseded by newDefID and
-// activates the new definition, atomically, under the caller's tenant. Both
-// must exist in that tenant with the same workflow type; oldDefID must be
-// active. It used to run with no app.tenant_id, so under FORCE RLS it found
-// neither definition.
-func (s *PgStore) SupersedeWorkflowDefinition(ctx context.Context, oldDefID, newDefID string) error {
-	if oldDefID == newDefID {
-		return domain.ErrInvalidTransition
+// SupersedeDefinition replaces a live definition with a published one of the
+// same workflow type (R-001 §3.2: PUBLISHED or SUSPENDED -> SUPERSEDED). The
+// replacement must already be PUBLISHED: superseding by a draft used to
+// "activate" the draft, so an unapproved route started work. Running
+// instances stay bound to the version they started on (R-INV-02). A replay
+// against the same replacement is an idempotent no-op.
+func (s *PgStore) SupersedeDefinition(ctx context.Context, p domain.SupersedeDefinitionParams) (*domain.WorkflowDefinition, error) {
+	if p.WorkflowDefinitionID == p.NewDefinitionID {
+		return nil, fmt.Errorf("%w: a definition cannot supersede itself", domain.ErrInvalidTransition)
 	}
-	tx, err := s.beginTenantTx(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	tenant := svcmiddleware.TenantFromContext(ctx)
-
-	var replacementActive bool
-	err = tx.QueryRow(ctx, `
-		SELECT n.is_active
-		FROM workflow_definitions n
-		JOIN workflow_definitions o ON o.workflow_definition_id = $1
-		WHERE n.workflow_definition_id = $2
-		  AND n.tenant_id = o.tenant_id AND o.tenant_id = NULLIF($3, '')::uuid
-		  AND n.workflow_type = o.workflow_type;`, oldDefID, newDefID, tenant).Scan(&replacementActive)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.ErrWorkflowNotFound
-		}
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
-	}
-	tag, err := tx.Exec(ctx, `
-		UPDATE workflow_definitions
-		SET is_active = false, superseded_by = $2, updated_at = NOW(), row_version = row_version + 1
-		WHERE workflow_definition_id = $1 AND tenant_id = NULLIF($3, '')::uuid AND is_active = true;`, oldDefID, newDefID, tenant)
-	if err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
-	}
-	if tag.RowsAffected() == 0 {
-		return domain.ErrInvalidTransition
-	}
-	if !replacementActive {
-		if _, err := tx.Exec(ctx, `
-			UPDATE workflow_definitions SET is_active = true, updated_at = NOW(), row_version = row_version + 1
-			WHERE workflow_definition_id = $1 AND tenant_id = NULLIF($2, '')::uuid AND is_active = false;`, newDefID, tenant); err != nil {
+	var updated *domain.WorkflowDefinition
+	err := s.withTenantTx(ctx, func(tx pgx.Tx, tenantID string) error {
+		lock := `SELECT ` + definitionColumns + ` FROM workflow_definitions WHERE workflow_definition_id = $1 AND tenant_id = $2 FOR UPDATE;`
+		old, err := scanDefinition(tx.QueryRow(ctx, lock, p.WorkflowDefinitionID, tenantID))
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
+				return domain.ErrWorkflowNotFound
+			}
 			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 		}
-	}
-	return tx.Commit(ctx)
-}
-
-// setDefinitionActive flips is_active under the caller's tenant. A no-op
-// (already in that state) is not an error; an id the tenant does not hold is
-// ErrWorkflowNotFound.
-func (s *PgStore) setDefinitionActive(ctx context.Context, workflowDefinitionID string, active bool) error {
-	tx, err := s.beginTenantTx(ctx)
+		repl, err := scanDefinition(tx.QueryRow(ctx, lock, p.NewDefinitionID, tenantID))
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
+				return domain.ErrWorkflowNotFound
+			}
+			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		}
+		status := func(d *domain.WorkflowDefinition) string {
+			if d.Status == nil {
+				return ""
+			}
+			return *d.Status
+		}
+		if status(old) == "SUPERSEDED" && old.SupersededBy != nil && *old.SupersededBy == p.NewDefinitionID {
+			updated = old
+			return nil
+		}
+		if repl.WorkflowType != old.WorkflowType {
+			return fmt.Errorf("%w: the replacement is a different workflow type", domain.ErrInvalidTransition)
+		}
+		if st := status(old); st != "PUBLISHED" && st != "SUSPENDED" {
+			return fmt.Errorf("%w: only a PUBLISHED or SUSPENDED definition can be superseded (this one is %s)", domain.ErrInvalidTransition, st)
+		}
+		if status(repl) != "PUBLISHED" {
+			return fmt.Errorf("%w: the replacement must be PUBLISHED first (it is %s)", domain.ErrInvalidTransition, status(repl))
+		}
+		updated, err = scanDefinition(tx.QueryRow(ctx, `
+			UPDATE workflow_definitions
+			SET definition_status = 'SUPERSEDED', is_active = false, superseded_by = $3, updated_at = NOW(), row_version = row_version + 1
+			WHERE workflow_definition_id = $1 AND tenant_id = $2
+			RETURNING `+definitionColumns+`;`, p.WorkflowDefinitionID, tenantID, p.NewDefinitionID))
+		if err != nil {
+			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		}
+		payload := map[string]any{
+			"workflow_definition_id": updated.WorkflowDefinitionID,
+			"workflow_type":          updated.WorkflowType,
+			"version":                updated.Version,
+			"previous_status":        status(old),
+			"new_status":             "SUPERSEDED",
+			"superseded_by":          p.NewDefinitionID,
+			"replacement_version":    repl.Version,
+			"actor_principal_id":     p.ActorPrincipalID,
+		}
+		return s.outboxInsertTx(ctx, tx, "workflow.definition.superseded", "workflow_definition", updated.WorkflowDefinitionID, p.CorrelationID, payload, tenantID, "", p.ActorPrincipalID)
+	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	tenant := svcmiddleware.TenantFromContext(ctx)
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_definitions WHERE workflow_definition_id = $1 AND tenant_id = NULLIF($2, '')::uuid)`,
-		workflowDefinitionID, tenant).Scan(&exists); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
-	}
-	if !exists {
-		return domain.ErrWorkflowNotFound
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE workflow_definitions SET is_active = $3, updated_at = NOW(), row_version = row_version + 1
-		WHERE workflow_definition_id = $1 AND tenant_id = NULLIF($2, '')::uuid AND is_active <> $3;`, workflowDefinitionID, tenant, active); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
-	}
-	return tx.Commit(ctx)
-}
-
-// ActivateWorkflowDefinition activates a workflow definition.
-func (s *PgStore) ActivateWorkflowDefinition(ctx context.Context, workflowDefinitionID string) error {
-	return s.setDefinitionActive(ctx, workflowDefinitionID, true)
-}
-
-// SuspendWorkflowDefinition suspends a workflow definition.
-func (s *PgStore) SuspendWorkflowDefinition(ctx context.Context, workflowDefinitionID string) error {
-	return s.setDefinitionActive(ctx, workflowDefinitionID, false)
-}
-
-// RetireWorkflowDefinition retires a workflow definition.
-func (s *PgStore) RetireWorkflowDefinition(ctx context.Context, workflowDefinitionID string) error {
-	return s.setDefinitionActive(ctx, workflowDefinitionID, false)
+	return updated, nil
 }
 
 // DefinitionStages decodes a definition's stages_json into stage inputs, in

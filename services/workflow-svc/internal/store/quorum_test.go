@@ -52,6 +52,41 @@ func TestPgStore_Quorum_CreateStage_PersistsShape(t *testing.T) {
 	}
 }
 
+// The read path behind GET /v1/workflows/{id} must carry the pool. Found
+// live 30 Dec 2026: it returned a QUORUM stage with no quorum_approvers, so
+// the console read every quorum stage as a single-approver one: its drawer
+// sent a plain approve (which a quorum stage refuses) and never pre-ticked
+// QUORUM on an emergency approval.
+func TestPgStore_FindStagesByWorkflowID_CarriesTheQuorumPool(t *testing.T) {
+	pool := getTestPool(t)
+	defer pool.Close()
+	setupTestDB(t, pool)
+
+	s := store.New(pool, zap.NewNop())
+	ctx := tenantCtx(testTenantID)
+
+	params := quorumOnlyParams(3, 2)
+	params.Stages = append(params.Stages, domain.CreateWorkflowStageInput{ApproverPrincipalID: "final-approver"})
+	instance, _, _, err := s.CreateWorkflow(ctx, params)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	stages, err := s.FindStagesByWorkflowID(ctx, instance.WorkflowInstanceID)
+	if err != nil {
+		t.Fatalf("find stages: %v", err)
+	}
+	if len(stages) != 2 {
+		t.Fatalf("expected 2 stages, got %d", len(stages))
+	}
+	got := stages[0].QuorumApprovers
+	if len(got) != 3 || got[0] != "voter-1" || got[1] != "voter-2" || got[2] != "voter-3" {
+		t.Fatalf("quorum stage read back without its pool: %v", got)
+	}
+	if len(stages[1].QuorumApprovers) != 0 {
+		t.Fatalf("a single-approver stage has no pool, got %v", stages[1].QuorumApprovers)
+	}
+}
+
 // Core happy path: 2-of-3 reached after exactly two APPROVE votes, and
 // since this is the only stage, the workflow completes.
 func TestPgStore_Quorum_ReachedAfterTwoApprovals_CompletesWorkflow(t *testing.T) {

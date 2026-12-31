@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -62,6 +63,27 @@ type Client interface {
 	// by a live delegation FROM approverPrincipalID — the approver the stage
 	// names, not any delegator. Returns the delegation id on success.
 	CheckDelegation(ctx context.Context, delegatePrincipalID, approverPrincipalID, legalEntityID string) (domain.ActionAuthority, error)
+	// CheckEmergency asks whether principalID may take actionType under the
+	// named break-glass session (ZS-IAM-001 §14). It returns authorization-svc's
+	// decision; the caller accepts it only if its basis names that session
+	// (BreakGlassBasis). Never cached: a session can end between two calls.
+	CheckEmergency(ctx context.Context, principalID, legalEntityID, actionType, resourceOwnerPrincipalID, breakGlassSessionID string, attrs map[string]string) (domain.ActionAuthority, error)
+}
+
+// BreakGlassBasis reports whether a decision basis came through the named
+// break-glass session ("break_glass:session=<id>:incident=<ref>"), the same
+// test policy-svc applies to its emergency suspension.
+func BreakGlassBasis(basis, sessionID string) bool {
+	return sessionID != "" && strings.HasPrefix(basis, "break_glass:") && strings.Contains(basis, "session="+sessionID+":")
+}
+
+// BreakGlassIncident is the incident a break-glass basis names ("" if none).
+func BreakGlassIncident(basis string) string {
+	i := strings.Index(basis, ":incident=")
+	if i < 0 {
+		return ""
+	}
+	return basis[i+len(":incident="):]
 }
 
 // HTTPClient implements Client against a real authorization-svc instance.
@@ -90,6 +112,8 @@ type authorizeRequest struct {
 	TenantID                 string            `json:"tenant_id,omitempty"`
 	ResourceOwnerPrincipalID string            `json:"resource_owner_principal_id,omitempty"`
 	Attributes               map[string]string `json:"attributes,omitempty"`
+	// BreakGlassSessionID names the emergency session the act is made under.
+	BreakGlassSessionID string `json:"break_glass_session_id,omitempty"`
 }
 
 type authorizeResponse struct {
@@ -118,6 +142,17 @@ func (c *HTTPClient) CheckAllowedWithAuthority(ctx context.Context, principalID,
 	out, err := c.authorize(ctx, authorizeRequest{
 		PrincipalID: principalID, LegalEntityID: legalEntityID, ActionType: actionType,
 		ResourceOwnerPrincipalID: resourceOwnerPrincipalID,
+	})
+	if err != nil {
+		return domain.ActionAuthority{}, err
+	}
+	return domain.ActionAuthority{AccessDecisionID: out.AccessDecisionID, Basis: out.DecisionBasis}, nil
+}
+
+func (c *HTTPClient) CheckEmergency(ctx context.Context, principalID, legalEntityID, actionType, resourceOwnerPrincipalID, breakGlassSessionID string, attrs map[string]string) (domain.ActionAuthority, error) {
+	out, err := c.authorize(ctx, authorizeRequest{
+		PrincipalID: principalID, LegalEntityID: legalEntityID, ActionType: actionType,
+		ResourceOwnerPrincipalID: resourceOwnerPrincipalID, Attributes: attrs, BreakGlassSessionID: breakGlassSessionID,
 	})
 	if err != nil {
 		return domain.ActionAuthority{}, err

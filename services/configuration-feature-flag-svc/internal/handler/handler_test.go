@@ -27,7 +27,7 @@ import (
 type stubStore struct {
 	// gotPrecondition is the API-3 precondition the handler handed the store
 	// on the request context (nil: none).
-	gotPrecondition *domain.Precondition
+	gotPrecondition    *domain.Precondition
 	configEntry        *domain.ConfigEntry
 	configEntryCreated bool
 	configEntryErr     error

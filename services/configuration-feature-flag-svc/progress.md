@@ -4,6 +4,85 @@ Status: **ESR complete — `scripts/audit.sh` 146/146 (100%) against a running
 stack, 22 Sep 2026.** See `RELEASE_CERTIFICATE.md` for what was verified,
 against what, and what was deliberately not done.
 
+## Gap-closing pass — 30 Dec 2026
+
+- **Drift tab walked live** (never opened on 29 Dec): fresh STALE / UNAUTHORIZED /
+  UNKNOWN findings made through `POST /v1/runtime/attest` (e2e section f15), then
+  the console: KPI tile → Drift tab, tab count and pager equal the DB, search by
+  runtime and by environment, status filter (toolbar and URL), each class's drawer
+  with its guidance, the six other tabs render and open a drawer. 29/0.
+- **`scripts/audit.sh` re-run live (CFG-6): 195/195**, store suite 340 tests. It first
+  read 130/52 because the run itself was broken (MSYS path conversion), then
+  183/10 on real findings, fixed here: openapi lacked `GET /v1/config/changes/{change_id}`
+  and `GET /v1/emergency-changes/{emergency_change_id}` and the two codes added
+  on 29 Dec (`key_already_registered`, `emergency_change_expiry_past`); the audit
+  read refusals as `{"error": …}` while the service answers RFC 7807 with `code`
+  (ecode now reads either); route count 25 → 27; gofmt alignment in
+  `internal/config/config.go` and `internal/handler/handler_test.go`.
+
+## Live test, fixes and console v2.0 — 29 Dec 2026 (built and verified live)
+
+Every feature was driven live on the 9-container stack (postgres redis kafka, mtls, identity,
+tenant registry, access-control, authorization, this service) signed in as admin@ (CONFIG_FULL),
+legal.counsel@ (second approver) and hr.director@ (no grant). Image rebuilt from host binaries
+(rollback `deployments-configuration-feature-flag-svc:pre-29dec`); DB `configuration_feature_flag` 14/14, no migration.
+
+**Faults found and fixed (each has a test):**
+
+| # | Fault | Fix |
+|---|---|---|
+| A | A duplicate declaration (and any governed unique-constraint loss, e.g. retiring twice) answered `503 store_unavailable, retryable: true` | `governedRefusal` maps `ErrScopeRaceConflict` to 409; declarations answer `409 key_already_registered` |
+| B | `GET /v1/config/definitions/{key}` showed `record_version: 0` and no ETag | column selected, `ETag` written; kept out of the published copy's digest |
+| C | **Security:** `POST /v1/config` / `POST /v1/flags` recorded `created_by_principal_id` from the body, so a writer could record a change in someone else's name | author = verified `X-Principal-Id`; the body field is optional and ignored |
+| D | `POST /v1/config/resolve` and `POST /v1/flags/{key}/evaluate` (documented non-writes) were refused `envelope_incomplete` without an Idempotency-Key | `handler.IsMaterialWrite` wired as the envelope policy's `MaterialWrite` |
+| E | **Critical:** `GetChange` read through the bare pool, so FORCE RLS hid every tenant change: its GET answered 404 and activation (which pre-reads it) could never run | read with ops visibility after `authorizeTarget` |
+| F | **Critical:** `GetEmergencyChange` scanned 17 targets from 16 columns: GET, activate and the retrospective flow always answered 503 | duplicate scan target removed |
+| G | An emergency change with an expiry already past was accepted | `400 emergency_change_expiry_past` |
+| H | Evaluating an unknown flag answered 503 | `404 feature_flag_not_found` |
+| I | openapi: `allowed_scopes` said optional (service requires it); `targeting_rules` said nullable (required, shape undocumented); `created_by_principal_id` listed as required | corrected |
+
+**Console reads added (CFG-FE-1, additive, never write):** `GET /v1/config/summary`, `/v1/config/definitions`,
+`/v1/config/changes`, `/v1/emergency-changes`, `/v1/config/overrides`, `/v1/kill-switches`, `/v1/release-plans`,
+`/v1/flag-retirements`, `/v1/runtime/attestations`, `/v1/runtime/drift` (`internal/store/console_reads.go`,
+`internal/handler/handler_console.go`). Visibility: own tenant + environment-wide rows. Change sets, emergency
+changes, attestations and drift need `CONFIGURATION_WRITE` (tenant half) / `CONFIGURATION_GLOBAL_WRITE` (global half),
+neither = 403, authz down = 503; the rest read like `GET /v1/flags`.
+
+**Feature matrix (live, `deployments/scripts/e2e-configuration-feature-flag-deps.py`, 201 pass / 0 fail):**
+
+| F | Feature | Live result |
+|---|---|---|
+| 1 | Register a key (definition) | ✅ incl. duplicate 409, type/scope/flag-class refusals, 403 without grant |
+| 2 | Publish / deprecate / retire; S2/S3 need an approval reference | ✅ |
+| 3 | Feature flags (201 vs 200 no-op, rollout, tenant vs global, S2 needs a change) | ✅ |
+| 4 | Config values (history kept, author = caller) | ✅ |
+| 5 | Exact-scope lookups | ✅ |
+| 6 | Lists + cursor paging (API-4) | ✅ |
+| 7 | Overrides on five layers with allowlist | ✅ |
+| 8 | Resolve with precedence + snapshots (immutable, DB refuses UPDATE) | ✅ |
+| 9 | Change sets: propose, segregated approval (C2/C3), If-Match, activate, rollback, reject | ✅ |
+| 10 | Emergency change: create, activate, sweep revert, retrospective | ✅ |
+| 11 | Evaluate (deterministic buckets, ~60% of 200 subjects at 60%) | ✅ |
+| 12 | Release plans (If-None-Match/If-Match, INV-19, plan eligibility via X-Commercial-Plan) | ✅ |
+| 13 | Kill switch (DISABLE, lifted by the sweep) | ✅ |
+| 14 | Retire + verified removal | ✅ |
+| 15 | Runtime attestation + drift (STALE / UNAUTHORIZED / UNKNOWN, replay refused) | ✅ |
+| 16 | Outbox events, health, readiness, metrics | ✅ |
+| 17 | Console reads | ✅ |
+
+**Suite:** `go test -count=1 -p 1 ./...` on scratch DB `cfg_test_29dec`: all packages pass (store suite 92 s).
+One existing test created an emergency change with a past expiry to test the OPEN-expiry sweep; it now expires 1 s
+after creation (fix G). **Console:** `/admin/settings` rebuilt as v2.0 (frontend `lib/api/configuration-console.ts`,
+`lib/configuration-console.ts` + vitest, `app/admin/settings/{page,console-actions}.ts`,
+`components/admin/settings/console/dialogs.tsx`); the original forms moved to `/admin/settings/tools`. Live UI walk
+16/0 (admin@ proposes C2, is not offered Approve, legal.counsel@ approves, admin@ activates; resolve; kill switch +
+evaluate from the drawer; hr.director@ sees change sets named as not visible).
+
+**Still open:** override PUT has no version column (If-Match needs a migration); kill switch / retire If-Match
+decision; legacy GET ETags; legacy `/v1/config` deprecation; S3-B1 break-glass session (CFG-2); snapshot signing
+(CFG-3); attestation identity from the mTLS cert (CFG-4); `secret://` resolution (CFG-5); G-11; `scripts/audit.sh`
+not re-run.
+
 ## CFG-1 · API-3 and API-4 — 24 Nov 2026 (built, not verified)
 
 Plan: `docs/audit_files/DOMAIN1-DOMAIN2-COMPLETION-TRACKER-2026-11-06.md` §D1-3, task CFG-1.

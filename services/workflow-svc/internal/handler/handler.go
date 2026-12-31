@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -71,10 +72,13 @@ type WorkflowStore interface {
 	CreateWorkflowDefinition(ctx context.Context, params domain.CreateWorkflowDefinitionParams) (*domain.WorkflowDefinition, error)
 	GetWorkflowDefinition(ctx context.Context, params domain.GetWorkflowDefinitionParams) (*domain.WorkflowDefinition, error)
 	ListWorkflowDefinitions(ctx context.Context, params domain.ListWorkflowDefinitionsParams) ([]*domain.WorkflowDefinition, *domain.PaginationCursor, error)
-	SupersedeWorkflowDefinition(ctx context.Context, oldDefID, newDefID string) error
-	ActivateWorkflowDefinition(ctx context.Context, workflowDefinitionID string) error
-	SuspendWorkflowDefinition(ctx context.Context, workflowDefinitionID string) error
-	RetireWorkflowDefinition(ctx context.Context, workflowDefinitionID string) error
+	// Definition lifecycle on definition_status (R-001 §3.2). Until 28 Dec
+	// 2026 supersede/activate/suspend/retire flipped only is_active: the row
+	// kept reading PUBLISHED (or DRAFT) and a retired route still started work.
+	SupersedeDefinition(ctx context.Context, params domain.SupersedeDefinitionParams) (*domain.WorkflowDefinition, error)
+	ResumeDefinition(ctx context.Context, params domain.SuspendDefinitionParams) (*domain.WorkflowDefinition, error)
+	SuspendDefinition(ctx context.Context, params domain.SuspendDefinitionParams) (*domain.WorkflowDefinition, error)
+	RetireDefinition(ctx context.Context, params domain.RetireDefinitionParams) (*domain.WorkflowDefinition, error)
 
 	// WFC-01 definition publication lifecycle (WF-S22)
 	ValidateDefinition(ctx context.Context, params domain.ValidateDefinitionParams) (*domain.WorkflowDefinition, error)
@@ -163,22 +167,22 @@ type WorkflowStore interface {
 	WaiveWorkItem(ctx context.Context, params domain.WaiveWorkItemParams) (*domain.WorkItem, bool, error)
 	TransferWorkItem(ctx context.Context, params domain.TransferWorkItemParams) (*domain.WorkItem, bool, error)
 	CancelWorkItem(ctx context.Context, workItemID string, expectedVersion int, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error)
-	EscalateWorkItem(ctx context.Context, workItemID string, expectedVersion int, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error)
-	ReassignWorkItem(ctx context.Context, workItemID string, expectedVersion int, newAssigneePrincipalID string, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error)
+	EscalateWorkItem(ctx context.Context, p domain.EscalateWorkItemParams) (*domain.WorkItem, bool, error)
+	ReassignWorkItem(ctx context.Context, workItemID string, expectedVersion int, newAssigneePrincipalID string, actorPrincipalID string, reason string, correlationID string) (*domain.WorkItem, bool, error)
 	BulkCompleteWorkItems(ctx context.Context, params domain.BulkCompleteWorkItemsParams) ([]*domain.WorkItem, []*domain.WorkItemResult, error)
 
-	// WF-S24: Operator Repair (F30)
-	CreateOperatorAction(ctx context.Context, params domain.CreateOperatorActionParams) (*domain.OperatorAction, error)
+	// WF-S24: Operator repair (F30) — internal/store/operator_store.go
+	CreateOperatorAction(ctx context.Context, params domain.CreateOperatorActionParams) (*domain.OperatorAction, bool, error)
 	GetOperatorAction(ctx context.Context, operatorActionID string) (*domain.OperatorAction, error)
 	ListOperatorActions(ctx context.Context, tenantID string, filter domain.ListOperatorActionsFilter) ([]*domain.OperatorAction, *domain.PaginationCursor, error)
-	ApproveOperatorAction(ctx context.Context, params domain.ApproveOperatorActionParams) (*domain.OperatorAction, error)
-	ExecuteOperatorAction(ctx context.Context, params domain.ExecuteOperatorActionParams) (*domain.OperatorAction, error)
+	ApproveOperatorAction(ctx context.Context, params domain.ApproveOperatorActionParams) (*domain.OperatorAction, bool, error)
+	RejectOperatorAction(ctx context.Context, params domain.RejectOperatorActionParams) (*domain.OperatorAction, bool, error)
+	ListParkedOutboxEvents(ctx context.Context, limit int) ([]*domain.ParkedOutboxEvent, error)
 
-	// WF-S25: Emergency Approval (F31)
-	CreateEmergencyApproval(ctx context.Context, params domain.CreateEmergencyApprovalParams) (*domain.EmergencyApproval, error)
+	// WF-S25: Emergency approval (F31)
+	CreateEmergencyApproval(ctx context.Context, params domain.CreateEmergencyApprovalParams) (*domain.EmergencyApproval, *domain.WorkflowInstance, bool, error)
 	GetEmergencyApproval(ctx context.Context, emergencyApprovalID string) (*domain.EmergencyApproval, error)
 	ListEmergencyApprovals(ctx context.Context, tenantID string, filter domain.ListEmergencyApprovalsFilter) ([]*domain.EmergencyApproval, *domain.PaginationCursor, error)
-	CheckBreakGlassSession(ctx context.Context, sessionID string) (bool, error)
 }
 
 // EventPublisher is the narrow interface the handler depends on. actorID on
@@ -404,6 +408,20 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	})
 	r.Get("/v1/workflows/{workflow_instance_id}/available-actions", h.GetAvailableActions)
 	r.Get("/v1/workflows/{workflow_instance_id}/transition-history", h.GetTransitionHistory)
+
+	// WF-S24 operator repair and WF-S25 emergency approval (28 Dec 2026):
+	// the store had both since 000026, with no route (internal/handler/operator.go).
+	r.Route("/v1/operator-actions", func(r chi.Router) {
+		r.Post("/", h.CreateOperatorAction)
+		r.Get("/", h.ListOperatorActions)
+		r.Get("/{operator_action_id}", h.GetOperatorAction)
+		r.Post("/{operator_action_id}/approve", h.ApproveOperatorAction)
+		r.Post("/{operator_action_id}/reject", h.RejectOperatorAction)
+	})
+	r.Get("/v1/outbox/parked", h.ListParkedOutboxEvents)
+	r.Post("/v1/workflows/{workflow_instance_id}/emergency-approve", h.EmergencyApprove)
+	r.Get("/v1/emergency-approvals", h.ListEmergencyApprovals)
+	r.Get("/v1/emergency-approvals/{emergency_approval_id}", h.GetEmergencyApproval)
 }
 
 // requireTenant reads the caller's verified tenant scope, set into
@@ -720,6 +738,16 @@ func (h *Handler) CreateWorkflow(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_uuid", "field": "workflow_definition_id"})
 			return
 		}
+		// A governed route is the definition's, not the caller's: stages sent
+		// alongside a definition replaced its route while the instance still
+		// recorded the definition and version it claimed to follow (R-INV-01).
+		if len(req.Stages) > 0 {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{
+				"error":   "stages_with_definition",
+				"message": "send either workflow_definition_id (the route comes from the definition) or stages, not both",
+			})
+			return
+		}
 		defID := req.WorkflowDefinitionID
 		def, defErr := h.store.GetWorkflowDefinition(r.Context(), domain.GetWorkflowDefinitionParams{
 			TenantID:             req.TenantID,
@@ -744,6 +772,30 @@ func (h *Handler) CreateWorkflow(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "workflow_definition_not_active"})
 			return
 		}
+		// Only a PUBLISHED definition inside its effective window may start
+		// work (R-001 §3.2: DRAFT through APPROVAL_PENDING are "no production
+		// use"; SUSPENDED blocks new starts). Until 28 Dec 2026 only is_active
+		// was checked, and it is true from the moment a draft is saved, so an
+		// unapproved or rejected route started live workflows.
+		if def.Status == nil || *def.Status != "PUBLISHED" {
+			status := ""
+			if def.Status != nil {
+				status = *def.Status
+			}
+			writeJSON(w, r, http.StatusConflict, map[string]string{
+				"error":             "workflow_definition_not_published",
+				"definition_status": status,
+				"message":           "only a PUBLISHED workflow definition can start a workflow",
+			})
+			return
+		}
+		if now := time.Now().UTC(); (def.EffectiveFrom != nil && now.Before(*def.EffectiveFrom)) || (def.EffectiveTo != nil && !now.Before(*def.EffectiveTo)) {
+			writeJSON(w, r, http.StatusConflict, map[string]string{
+				"error":   "workflow_definition_not_effective",
+				"message": "the workflow definition is outside its effective window",
+			})
+			return
+		}
 		if req.WorkflowDefinitionVersion != 0 && req.WorkflowDefinitionVersion != def.Version {
 			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "workflow_definition_version_mismatch"})
 			return
@@ -751,7 +803,7 @@ func (h *Handler) CreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		// Always pin the resolved version, even when the caller omitted it.
 		req.WorkflowDefinitionVersion = def.Version
 
-		if len(req.Stages) == 0 {
+		{
 			defStages, stageErr := store.DefinitionStages(def)
 			if stageErr != nil {
 				writeJSON(w, r, http.StatusBadRequest, map[string]string{
@@ -877,6 +929,16 @@ func (h *Handler) CreateWorkflow(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
+		}
+	}
+
+	// The escalation target decides an escalated stage, so it is held to the
+	// approver rules: never the initiator, and it must hold WORKFLOW_APPROVE
+	// here. Until 28 Dec 2026 it was stored unchecked, and an escalation to
+	// the requester or to someone without the grant stranded the workflow.
+	if req.EscalationTarget != nil && strings.TrimSpace(*req.EscalationTarget) != "" {
+		if !h.checkEscalationTarget(w, r, strings.TrimSpace(*req.EscalationTarget), principalID, req.LegalEntityID, req.WorkflowType, correlationID, "CreateWorkflow") {
+			return
 		}
 	}
 
@@ -2100,6 +2162,10 @@ type createWorkflowDefinitionRequest struct {
 	StagesJSON   []byte  `json:"stages_json"`
 	Name         *string `json:"name,omitempty"`
 	Description  *string `json:"description,omitempty"`
+	// Emergency approval (WF-S25): off unless the author turns it on and names
+	// what it may bypass; the route's maker-checker approval covers it.
+	EmergencyAllowed    bool     `json:"emergency_allowed,omitempty"`
+	EmergencyConditions []string `json:"emergency_conditions,omitempty"`
 }
 
 func (req createWorkflowDefinitionRequest) missingField() string {
@@ -2147,14 +2213,32 @@ func (h *Handler) CreateWorkflowDefinition(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	var conditions []string
+	for _, c := range req.EmergencyConditions {
+		c = strings.ToUpper(strings.TrimSpace(c))
+		if c != string(domain.EmergencyConditionQuorum) && c != string(domain.EmergencyConditionTiming) {
+			writeError(w, r, http.StatusBadRequest, "invalid_emergency_condition", "emergency_conditions may only name QUORUM and TIMING", correlationID, map[string]any{"field": "emergency_conditions"})
+			return
+		}
+		conditions = append(conditions, c)
+	}
+	if req.EmergencyAllowed && len(conditions) == 0 {
+		writeError(w, r, http.StatusBadRequest, "emergency_conditions_required", "a route that allows emergency approval names what it may bypass (QUORUM, TIMING)", correlationID, map[string]any{"field": "emergency_conditions"})
+		return
+	}
+	if !req.EmergencyAllowed {
+		conditions = nil
+	}
 	definition, err := h.store.CreateWorkflowDefinition(r.Context(), domain.CreateWorkflowDefinitionParams{
-		TenantID:     req.TenantID,
-		WorkflowType: req.WorkflowType,
-		Version:      req.Version,
-		StagesJSON:   req.StagesJSON,
-		Name:         req.Name,
-		Description:  req.Description,
-		CreatedBy:    principalID,
+		TenantID:            req.TenantID,
+		WorkflowType:        req.WorkflowType,
+		Version:             req.Version,
+		StagesJSON:          req.StagesJSON,
+		Name:                req.Name,
+		Description:         req.Description,
+		CreatedBy:           principalID,
+		EmergencyAllowed:    req.EmergencyAllowed,
+		EmergencyConditions: conditions,
 	})
 	if err != nil {
 		h.log.Error("CreateWorkflowDefinition: store unavailable", zap.String("correlation_id", correlationID), zap.Error(err))
@@ -2340,11 +2424,15 @@ func (h *Handler) SupersedeWorkflowDefinition(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if err := h.store.SupersedeWorkflowDefinition(r.Context(), oldDefID, req.NewDefinitionID); err != nil {
+	def, err := h.store.SupersedeDefinition(r.Context(), domain.SupersedeDefinitionParams{
+		WorkflowDefinitionID: oldDefID, NewDefinitionID: req.NewDefinitionID,
+		ActorPrincipalID: principalID, CorrelationID: correlationID,
+	})
+	if err != nil {
 		writeStoreErr(w, r, h.log, err, correlationID, "SupersedeWorkflowDefinition")
 		return
 	}
-	writeJSONWithETag(w, r, http.StatusOK, map[string]string{"status": "superseded"}, oldDef.RowVersion)
+	writeJSONWithETag(w, r, http.StatusOK, def, def.RowVersion)
 }
 
 // ActivateWorkflowDefinition handles POST /v1/workflow-definitions/{workflow_definition_id}/activate.
@@ -2387,11 +2475,15 @@ func (h *Handler) ActivateWorkflowDefinition(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if err := h.store.ActivateWorkflowDefinition(r.Context(), workflowDefinitionID); err != nil {
+	// Activate resumes a SUSPENDED route; any other state is a 409.
+	resumed, err := h.store.ResumeDefinition(r.Context(), domain.SuspendDefinitionParams{
+		WorkflowDefinitionID: workflowDefinitionID, ActorPrincipalID: principalID, CorrelationID: correlationID,
+	})
+	if err != nil {
 		writeStoreErr(w, r, h.log, err, correlationID, "ActivateWorkflowDefinition")
 		return
 	}
-	writeJSONWithETag(w, r, http.StatusOK, map[string]string{"status": "activated"}, def.RowVersion)
+	writeJSONWithETag(w, r, http.StatusOK, resumed, resumed.RowVersion)
 }
 
 // SuspendWorkflowDefinition handles POST /v1/workflow-definitions/{workflow_definition_id}/suspend.
@@ -2434,11 +2526,14 @@ func (h *Handler) SuspendWorkflowDefinition(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if err := h.store.SuspendWorkflowDefinition(r.Context(), workflowDefinitionID); err != nil {
+	suspended, err := h.store.SuspendDefinition(r.Context(), domain.SuspendDefinitionParams{
+		WorkflowDefinitionID: workflowDefinitionID, ActorPrincipalID: principalID, CorrelationID: correlationID,
+	})
+	if err != nil {
 		writeStoreErr(w, r, h.log, err, correlationID, "SuspendWorkflowDefinition")
 		return
 	}
-	writeJSONWithETag(w, r, http.StatusOK, map[string]string{"status": "suspended"}, def.RowVersion)
+	writeJSONWithETag(w, r, http.StatusOK, suspended, suspended.RowVersion)
 }
 
 // RetireWorkflowDefinition handles POST /v1/workflow-definitions/{workflow_definition_id}/retire.
@@ -2481,11 +2576,14 @@ func (h *Handler) RetireWorkflowDefinition(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if err := h.store.RetireWorkflowDefinition(r.Context(), workflowDefinitionID); err != nil {
+	retired, err := h.store.RetireDefinition(r.Context(), domain.RetireDefinitionParams{
+		WorkflowDefinitionID: workflowDefinitionID, ActorPrincipalID: principalID, CorrelationID: correlationID,
+	})
+	if err != nil {
 		writeStoreErr(w, r, h.log, err, correlationID, "RetireWorkflowDefinition")
 		return
 	}
-	writeJSONWithETag(w, r, http.StatusOK, map[string]string{"status": "retired"}, def.RowVersion)
+	writeJSONWithETag(w, r, http.StatusOK, retired, retired.RowVersion)
 }
 
 // ValidateDefinition handles POST /v1/workflow-definitions/{workflow_definition_id}/validate.
@@ -2776,7 +2874,9 @@ func (h *Handler) PublishDefinition(w http.ResponseWriter, r *http.Request) {
 		EffectiveFrom *string `json:"effective_from,omitempty"`
 		EffectiveTo   *string `json:"effective_to,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	// The body is optional (an effective window only): an empty one is not
+	// malformed JSON (it answered 400 EOF before 28 Dec 2026).
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_json", "message": err.Error()})
 		return
 	}
@@ -2864,6 +2964,11 @@ func (h *Handler) EscalateToWorkflow(w http.ResponseWriter, r *http.Request) {
 	action := actionWorkflowEscalateTo
 	authority, ok := h.authorizeLifecycleCommand(w, r, instanceForAuthzCheck, principalID, action, correlationID, "EscalateToWorkflow")
 	if !ok {
+		return
+	}
+	// The new owner must be able to decide it (ZS-STATE-001 §4.2): not the
+	// initiator, and holding WORKFLOW_APPROVE on the workflow's entity.
+	if !h.checkEscalationTarget(w, r, req.EscalationTarget, instanceForAuthzCheck.InitiatedBy, instanceForAuthzCheck.LegalEntityID, instanceForAuthzCheck.WorkflowType, correlationID, "EscalateToWorkflow") {
 		return
 	}
 
@@ -3168,6 +3273,12 @@ func (h *Handler) RequestChanges(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, r, h.log, err, correlationID, "RequestChanges")
 		return
 	}
+	// Optional If-Match (API-3): when the caller names the version it read,
+	// a stale one is 412 (the console sends it; until 28 Dec 2026 it was
+	// ignored, so a send-back could land on a workflow that had moved on).
+	if r.Header.Get("If-Match") != "" && !requireIfMatch(w, r, instance.RowVersion) {
+		return
+	}
 	if instance.TenantID != tenantScope {
 		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "workflow_not_found"})
 		return
@@ -3318,6 +3429,22 @@ func writeStoreErr(w http.ResponseWriter, r *http.Request, log *zap.Logger, err 
 		writeError(w, r, http.StatusBadRequest, "invalid_identifier", "an identifier in the request is not a valid UUID", correlationID, nil)
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, r, http.StatusForbidden, "tenant_scope_mismatch", "the request names another tenant than the caller's", correlationID, nil)
+	case errors.Is(err, domain.ErrOperatorActionNotFound):
+		writeError(w, r, http.StatusNotFound, "operator_action_not_found", "operator action not found", correlationID, nil)
+	case errors.Is(err, domain.ErrOperatorActionRequesterCannotApprove):
+		writeError(w, r, http.StatusForbidden, "requester_cannot_approve", "the person who asked for an operator action cannot approve it", correlationID, nil)
+	case errors.Is(err, domain.ErrOperatorActionNotPending):
+		writeError(w, r, http.StatusConflict, "operator_action_not_pending", "the operator action is not waiting for a decision", correlationID, nil)
+	case errors.Is(err, domain.ErrOutboxEventNotParked):
+		writeError(w, r, http.StatusConflict, "outbox_event_not_parked", "the outbox event does not exist in this tenant or is not parked", correlationID, nil)
+	case errors.Is(err, domain.ErrEmergencyApprovalNotFound):
+		writeError(w, r, http.StatusNotFound, "emergency_approval_not_found", "emergency approval not found", correlationID, nil)
+	case errors.Is(err, domain.ErrEmergencyNotAllowed):
+		writeError(w, r, http.StatusConflict, "emergency_not_allowed", err.Error(), correlationID, nil)
+	case errors.Is(err, domain.ErrActorCannotCompleteReview):
+		writeError(w, r, http.StatusForbidden, "actor_cannot_complete_review", err.Error(), correlationID, nil)
+	case errors.Is(err, domain.ErrInvalidField):
+		writeError(w, r, http.StatusBadRequest, "invalid_field", "a field in the request is missing or invalid", correlationID, nil)
 	default:
 		log.Error(op+": store unavailable", zap.String("correlation_id", correlationID), zap.Error(err))
 		writeError(w, r, http.StatusServiceUnavailable, "store_unavailable", "workflow store temporarily unavailable", correlationID, map[string]any{
@@ -3383,6 +3510,35 @@ func writeJSONWithETag(w http.ResponseWriter, r *http.Request, status int, v any
 // (428 Precondition Required or 412 Precondition Failed already written).
 func requireIfMatch(w http.ResponseWriter, r *http.Request, currentVersion int) bool {
 	return apicontract.CheckIfMatch(w, r, int64(currentVersion))
+}
+
+// checkEscalationTarget refuses an escalation owner who could not decide the
+// stage: the initiator (400 initiator_cannot_be_approver) or a principal
+// without WORKFLOW_APPROVE on the entity (403 approver_not_authorized).
+// authorization-svc unreachable fails closed (503).
+func (h *Handler) checkEscalationTarget(w http.ResponseWriter, r *http.Request, target, initiatedBy, legalEntityID, workflowType, correlationID, op string) bool {
+	if target == initiatedBy {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{
+			"error": "initiator_cannot_be_approver", "field": "escalation_target",
+			"message": "the initiator cannot be the escalation owner of their own workflow",
+		})
+		return false
+	}
+	attrs := map[string]string{authz.AttrWorkflowType: workflowType}
+	if _, err := h.authz.CheckApprovalAllowed(r.Context(), target, legalEntityID, initiatedBy, attrs); err != nil {
+		if errors.Is(err, domain.ErrAuthorizationDenied) {
+			writeJSON(w, r, http.StatusForbidden, map[string]string{
+				"error": "approver_not_authorized", "field": "escalation_target", "approver_principal_id": target,
+				"message": "the escalation target is not authorized to approve for this legal entity",
+			})
+			return false
+		}
+		h.log.Error(op+": authorization-svc unavailable for escalation target check — failing closed",
+			zap.String("correlation_id", correlationID), zap.Error(err))
+		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "authorization_service_unavailable"})
+		return false
+	}
+	return true
 }
 
 // stageApprovers lists every principal a stage names as an approver: the one

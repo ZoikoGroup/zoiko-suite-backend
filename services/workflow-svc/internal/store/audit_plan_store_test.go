@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"go.uber.org/zap"
@@ -11,8 +12,32 @@ import (
 )
 
 // newAuditEngagementForTest creates a fresh, uniquely-correlated AUD-01
-// engagement for AUD-02 tests to hang a plan off of.
+// engagement and takes it through acceptance (PROPOSED → ACCEPTANCE_REVIEW →
+// ACCEPTED), since an AUD-02 plan can only hang off an accepted engagement.
 func newAuditEngagementForTest(t *testing.T, s *store.PgStore, ctx context.Context, correlationID string) *domain.AuditEngagement {
+	t.Helper()
+	eng := newProposedAuditEngagementForTest(t, s, ctx, correlationID)
+	if _, _, err := s.SubmitAuditEngagementAcceptance(ctx, domain.SubmitAuditEngagementAcceptanceParams{
+		EngagementID: eng.EngagementID, TenantID: testTenantID,
+		EvidenceDocumentID: "00000000-0000-0000-0000-0000000000d1", EvidenceDocumentVersion: 1,
+		ActorPrincipalID: "manager-1", CorrelationID: correlationID + "-submit",
+	}); err != nil {
+		t.Fatalf("submit acceptance: %v", err)
+	}
+	accepted, _, err := s.TransitionAuditEngagement(ctx, domain.TransitionAuditEngagementParams{
+		EngagementID: eng.EngagementID, TenantID: testTenantID, ActorPrincipalID: "partner-1",
+		CorrelationID: correlationID + "-accept", ExpectedStatuses: []string{domain.AuditEngagementAcceptanceReview},
+		NextStatus: domain.AuditEngagementAccepted,
+	})
+	if err != nil {
+		t.Fatalf("accept engagement: %v", err)
+	}
+	return accepted
+}
+
+// newProposedAuditEngagementForTest creates an engagement and leaves it
+// PROPOSED (not yet accepted).
+func newProposedAuditEngagementForTest(t *testing.T, s *store.PgStore, ctx context.Context, correlationID string) *domain.AuditEngagement {
 	t.Helper()
 	p := auditEngagementParams()
 	p.CorrelationID = correlationID
@@ -21,6 +46,67 @@ func newAuditEngagementForTest(t *testing.T, s *store.PgStore, ctx context.Conte
 		t.Fatalf("create engagement: %v", err)
 	}
 	return eng
+}
+
+// TestPgStore_AuditPlan_OnlyForAnAcceptedEngagement: a plan is refused while
+// the engagement is PROPOSED or in acceptance review, opens once it is
+// ACCEPTED, and a retry of that create still answers the same plan after the
+// engagement has moved on (28 Dec 2026 live test: plans opened on any
+// engagement).
+func TestPgStore_AuditPlan_OnlyForAnAcceptedEngagement(t *testing.T) {
+	pool := getTestPool(t)
+	defer pool.Close()
+	setupTestDB(t, pool)
+
+	s := store.New(pool, zap.NewNop())
+	ctx := tenantCtx(testTenantID)
+
+	eng := newProposedAuditEngagementForTest(t, s, ctx, "eng-plan-gate")
+	create := func(correlationID string) (*domain.AuditPlan, bool, error) {
+		return s.CreateAuditPlan(ctx, domain.CreateAuditPlanParams{
+			EngagementID: eng.EngagementID, TenantID: testTenantID, CreatedByPrincipalID: "preparer-1", CorrelationID: correlationID,
+		})
+	}
+	if _, _, err := create("plan-gate-proposed"); !errors.Is(err, domain.ErrAuditPlanEngagementNotAccepted) {
+		t.Fatalf("PROPOSED engagement: want ErrAuditPlanEngagementNotAccepted, got %v", err)
+	}
+	if _, _, err := s.SubmitAuditEngagementAcceptance(ctx, domain.SubmitAuditEngagementAcceptanceParams{
+		EngagementID: eng.EngagementID, TenantID: testTenantID,
+		EvidenceDocumentID: "00000000-0000-0000-0000-0000000000d1", EvidenceDocumentVersion: 1,
+		ActorPrincipalID: "manager-1", CorrelationID: "eng-plan-gate-submit",
+	}); err != nil {
+		t.Fatalf("submit acceptance: %v", err)
+	}
+	if _, _, err := create("plan-gate-review"); !errors.Is(err, domain.ErrAuditPlanEngagementNotAccepted) {
+		t.Fatalf("ACCEPTANCE_REVIEW engagement: want ErrAuditPlanEngagementNotAccepted, got %v", err)
+	}
+	transition := func(from, to, correlationID string) {
+		t.Helper()
+		if _, _, err := s.TransitionAuditEngagement(ctx, domain.TransitionAuditEngagementParams{
+			EngagementID: eng.EngagementID, TenantID: testTenantID, ActorPrincipalID: "partner-1",
+			CorrelationID: correlationID, ExpectedStatuses: []string{from}, NextStatus: to,
+		}); err != nil {
+			t.Fatalf("%s -> %s: %v", from, to, err)
+		}
+	}
+	transition(domain.AuditEngagementAcceptanceReview, domain.AuditEngagementAccepted, "eng-plan-gate-accept")
+
+	plan, created, err := create("plan-gate-ok")
+	if err != nil || !created {
+		t.Fatalf("ACCEPTED engagement: want a new plan, created=%v err=%v", created, err)
+	}
+
+	transition(domain.AuditEngagementAccepted, domain.AuditEngagementWithdrawn, "eng-plan-gate-withdraw")
+	replay, created, err := create("plan-gate-ok")
+	if err != nil || created || replay.PlanID != plan.PlanID {
+		t.Fatalf("retry after withdrawal must answer the same plan: created=%v plan=%+v err=%v", created, replay, err)
+	}
+
+	if _, _, err := s.CreateAuditPlan(ctx, domain.CreateAuditPlanParams{
+		EngagementID: "00000000-0000-0000-0000-00000000dead", TenantID: testTenantID, CreatedByPrincipalID: "preparer-1", CorrelationID: "plan-gate-missing",
+	}); !errors.Is(err, domain.ErrAuditEngagementNotFound) {
+		t.Fatalf("unknown engagement: want ErrAuditEngagementNotFound, got %v", err)
+	}
 }
 
 func TestPgStore_AuditPlan_ApprovalAndSelfApprovalRefused(t *testing.T) {

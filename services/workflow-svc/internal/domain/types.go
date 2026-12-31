@@ -347,6 +347,12 @@ type WorkflowDefinition struct {
 	PublishedAt   *time.Time `json:"published_at,omitempty"`
 	Checksum      *string    `json:"checksum,omitempty"` // sha256 of canonical stages+settings
 
+	// Emergency approval (WF-S25): whether an instance of this route may be
+	// decided under break-glass, and which conditions it may bypass
+	// (QUORUM, TIMING). Set when the draft is created; fixed once published.
+	EmergencyAllowed    bool     `json:"emergency_allowed"`
+	EmergencyConditions []string `json:"emergency_conditions"`
+
 	// Parsed stages (not stored in DB)
 	Stages []CreateWorkflowStageInput `json:"stages,omitempty"`
 }
@@ -362,6 +368,9 @@ type CreateWorkflowDefinitionParams struct {
 	CreatedBy        string
 	ExpiryHours      *int
 	EscalationTarget *string
+	// Emergency approval settings (WF-S25).
+	EmergencyAllowed    bool
+	EmergencyConditions []string
 }
 
 // GetWorkflowDefinitionParams holds input for retrieving a workflow definition.
@@ -497,6 +506,15 @@ type SuspendDefinitionParams struct {
 }
 
 // RetireDefinitionParams holds input for retiring a definition.
+// SupersedeDefinitionParams replaces a live definition (PUBLISHED or
+// SUSPENDED) with a PUBLISHED one of the same workflow type (R-001 §3.2).
+type SupersedeDefinitionParams struct {
+	WorkflowDefinitionID string
+	NewDefinitionID      string
+	ActorPrincipalID     string
+	CorrelationID        string
+}
+
 type RetireDefinitionParams struct {
 	WorkflowDefinitionID string
 	ActorPrincipalID     string
@@ -505,19 +523,6 @@ type RetireDefinitionParams struct {
 	Narrative            *string
 	Authority            ActionAuthority
 	Meta                 CommandMeta
-}
-
-// EmergencyApproveParams holds input for emergency approval (WF-S25).
-type EmergencyApproveParams struct {
-	WorkflowInstanceID  string
-	ActorPrincipalID    string
-	CorrelationID       string
-	BreakGlassSessionID string
-	ReasonCode          string
-	IncidentRef         *string
-	Scope               *string
-	MaxImpact           *string
-	Meta                CommandMeta
 }
 
 // InstanceSummary holds a summary view of a workflow instance.
@@ -790,7 +795,11 @@ type ListCasesFilter struct {
 var ErrCaseNotFound = errorString("case not found")
 var ErrWorkItemNotFound = errorString("work item not found")
 var ErrInvalidWorkItemTransition = errorString("invalid work item state transition")
+var ErrWorkItemNotBulkSafe = errorString("this work item is not bulk-safe: complete it on its own")
+var ErrWorkItemCompletionIncomplete = errorString("completion_data does not satisfy the work item's completion schema")
+var ErrNotWorkItemAssignee = errorString("the work item is claimed by someone else")
 var ErrInvalidCaseTransition = errorString("invalid case state transition")
+var ErrCaseClosureBlocked = errorString("the case still has open mandatory work items")
 
 // Case state transitions per R-001 §6.3
 var CaseStateTransitions = map[CaseState][]CaseState{
@@ -1024,6 +1033,7 @@ type CreateWorkItemParams struct {
 	Role                *string
 	AssigneePrincipalID *string
 	Mandatory           bool
+	BulkSafe            bool
 	CompletionSchema    map[string]any
 	DueAt               *time.Time
 	ActorPrincipalID    string
@@ -1039,6 +1049,22 @@ type SatisfyWorkItemParams struct {
 	CompletionData   map[string]any
 	CorrelationID    string
 	Meta             CommandMeta
+	// Bulk: the completion is one item of a bulk completion, which only a
+	// bulk-safe item accepts.
+	Bulk bool
+}
+
+// EscalateWorkItemParams moves an open work item to another queue and/or
+// another owner. Reason is required and at least one of Queue / NewAssignee
+// must be given. An escalation never completes or waives the item.
+type EscalateWorkItemParams struct {
+	WorkItemID       string
+	ExpectedVersion  int
+	Queue            *string // new queue; nil keeps the current one
+	NewAssignee      *string // new owner; nil leaves the item unassigned in its (new) queue
+	Reason           string
+	ActorPrincipalID string
+	CorrelationID    string
 }
 
 // WaiveWorkItemParams holds input for waiving a mandatory work item.
@@ -1096,6 +1122,13 @@ type WorkItem struct {
 	CreatedAt           time.Time      `json:"created_at"`
 	UpdatedAt           time.Time      `json:"updated_at"`
 	RowVersion          int            `json:"row_version"`
+	// BulkSafe: only a bulk-safe item may be closed by bulk completion
+	// (R-001 4.2). CompletionData is what the completer recorded, kept apart
+	// from the schema it was checked against (000035).
+	BulkSafe       bool           `json:"bulk_safe"`
+	CompletionData map[string]any `json:"completion_data,omitempty"`
+	CompletedBy    *string        `json:"completed_by,omitempty"`
+	CompletedAt    *time.Time     `json:"completed_at,omitempty"`
 }
 
 // WorkItemAssignment represents the assignment history of a work item.
@@ -1220,152 +1253,3 @@ type TransitionHistoryEntry struct {
 
 // ErrNoStateMachine is returned when no state machine is registered for a workflow type.
 var ErrNoStateMachine = errorString("no state machine registered for workflow type")
-
-// =============================================================================
-// WF-S24: Operator Repair (F30)
-// =============================================================================
-
-// OperatorActionKind represents the type of operator repair action.
-type OperatorActionKind string
-
-const (
-	OperatorActionRetryTimer          OperatorActionKind = "RETRY_TIMER"
-	OperatorActionRecomputeNextAction OperatorActionKind = "RECOMPUTE_NEXT_ACTION"
-	OperatorActionForceEscalate       OperatorActionKind = "FORCE_ESCALATE"
-	OperatorActionForceExpire         OperatorActionKind = "FORCE_EXPIRE"
-	OperatorActionRequeueParkedEvent  OperatorActionKind = "REQUEUE_PARKED_EVENT"
-	OperatorActionReleaseClaim        OperatorActionKind = "RELEASE_CLAIM"
-)
-
-// OperatorActionStatus represents the status of an operator action.
-type OperatorActionStatus string
-
-const (
-	OperatorActionStatusPending  OperatorActionStatus = "PENDING"
-	OperatorActionStatusApproved OperatorActionStatus = "APPROVED"
-	OperatorActionStatusRejected OperatorActionStatus = "REJECTED"
-	OperatorActionStatusExecuted OperatorActionStatus = "EXECUTED"
-	OperatorActionStatusExpired  OperatorActionStatus = "EXPIRED"
-)
-
-// OperatorAction represents an operator repair action.
-type OperatorAction struct {
-	OperatorActionID   string               `json:"operator_action_id"`
-	TenantID           string               `json:"tenant_id"`
-	WorkflowInstanceID string               `json:"workflow_instance_id"`
-	Kind               OperatorActionKind   `json:"kind"`
-	Status             OperatorActionStatus `json:"status"`
-	Reason             string               `json:"reason"`
-	Scope              *string              `json:"scope,omitempty"`
-	EvidenceRefs       []string             `json:"evidence_refs"`
-	RequestedBy        string               `json:"requested_by"`
-	RequestedAt        time.Time            `json:"requested_at"`
-	ApprovedBy         *string              `json:"approved_by,omitempty"`
-	ApprovedAt         *time.Time           `json:"approved_at,omitempty"`
-	ExecutedAt         *time.Time           `json:"executed_at,omitempty"`
-	ExecutionResult    *string              `json:"execution_result,omitempty"`
-	CreatedAt          time.Time            `json:"created_at"`
-	UpdatedAt          time.Time            `json:"updated_at"`
-	RowVersion         int                  `json:"row_version"`
-}
-
-type CreateOperatorActionParams struct {
-	WorkflowInstanceID string
-	Kind               OperatorActionKind
-	Reason             string
-	Scope              *string
-	EvidenceRefs       []string
-	ActorPrincipalID   string
-	CorrelationID      string
-	Meta               CommandMeta
-}
-
-type ApproveOperatorActionParams struct {
-	OperatorActionID string
-	ActorPrincipalID string
-	CorrelationID    string
-	Meta             CommandMeta
-}
-
-type ExecuteOperatorActionParams struct {
-	OperatorActionID string
-	ActorPrincipalID string
-	CorrelationID    string
-	ExecutionResult  string
-	Meta             CommandMeta
-}
-
-type ListOperatorActionsFilter struct {
-	TenantID           string
-	WorkflowInstanceID *string
-	Status             OperatorActionStatus
-	Kind               OperatorActionKind
-	Limit              int
-	Cursor             *PaginationCursor
-}
-
-var ErrOperatorActionNotFound = errorString("operator action not found")
-var ErrOperatorActionRequiresApproval = errorString("operator action requires second-person approval")
-var ErrOperatorActionRequesterCannotApprove = errorString("requester cannot approve their own operator action")
-
-// =============================================================================
-// WF-S25: Emergency Approval (F31)
-// =============================================================================
-
-// EmergencyCondition represents the condition an emergency approval bypasses.
-type EmergencyCondition string
-
-const (
-	EmergencyConditionQuorum EmergencyCondition = "QUORUM"
-	EmergencyConditionTiming EmergencyCondition = "TIMING"
-)
-
-// EmergencyApproval represents an emergency approval.
-type EmergencyApproval struct {
-	EmergencyApprovalID string               `json:"emergency_approval_id"`
-	TenantID            string               `json:"tenant_id"`
-	LegalEntityID       string               `json:"legal_entity_id"`
-	WorkflowInstanceID  string               `json:"workflow_instance_id"`
-	BreakGlassSessionID string               `json:"break_glass_session_id"`
-	WindowStart         time.Time            `json:"window_start"`
-	WindowEnd           time.Time            `json:"window_end"`
-	ReasonCode          string               `json:"reason_code"`
-	IncidentRef         *string              `json:"incident_ref,omitempty"`
-	Scope               *string              `json:"scope,omitempty"`
-	MaxImpact           *string              `json:"max_impact,omitempty"`
-	Conditions          []EmergencyCondition `json:"conditions"`
-	ApprovedBy          string               `json:"approved_by"`
-	ApprovedAt          time.Time            `json:"approved_at"`
-	ReviewWorkItemID    *string              `json:"review_work_item_id,omitempty"`
-	CreatedAt           time.Time            `json:"created_at"`
-	UpdatedAt           time.Time            `json:"updated_at"`
-	RowVersion          int                  `json:"row_version"`
-}
-
-type CreateEmergencyApprovalParams struct {
-	WorkflowInstanceID  string
-	BreakGlassSessionID string
-	WindowStart         time.Time
-	WindowEnd           time.Time
-	ReasonCode          string
-	IncidentRef         *string
-	Scope               *string
-	MaxImpact           *string
-	Conditions          []EmergencyCondition
-	ActorPrincipalID    string
-	CorrelationID       string
-	Meta                CommandMeta
-}
-
-type ListEmergencyApprovalsFilter struct {
-	TenantID            string
-	WorkflowInstanceID  *string
-	BreakGlassSessionID *string
-	Limit               int
-	Cursor              *PaginationCursor
-}
-
-var ErrEmergencyApprovalNotFound = errorString("emergency approval not found")
-var ErrBreakGlassSessionInvalid = errorString("break-glass session invalid or expired")
-var ErrProtectedTypeRefused = errorString("protected type refused emergency approval")
-var ErrActorCannotCompleteReview = errorString("actor cannot complete their own review work item")

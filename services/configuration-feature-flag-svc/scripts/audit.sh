@@ -42,7 +42,9 @@ nohasf() { if echo "$2" | grep -qF "$3"; then bad "$1 (found $3)"; else ok "$1";
 
 code() { curl -s -m 25 -o /dev/null -w '%{http_code}' "$@"; }
 body() { curl -s -m 25 "$@"; }
-ecode() { python -c "import sys,json;print(json.load(sys.stdin).get('error',''))" 2>/dev/null | tr -d '\015'; }
+# Refusals are RFC 7807 problems naming the code in `code`; older builds used
+# {"error": "<code>"}. Read either, so the audit pins the code, not the dialect.
+ecode() { python -c "import sys,json;d=json.load(sys.stdin);print(d.get('code') or d.get('error',''))" 2>/dev/null | tr -d '\015'; }
 jfield() { python -c "import sys,json;print(json.load(sys.stdin).get('$1',''))" 2>/dev/null | tr -d '\015'; }
 psqlq() { docker exec -i "$PGCONTAINER" psql -U postgres -d configuration_feature_flag -tAc "$1" 2>/dev/null | tr -d '\015'; }
 authzq() { docker exec -i "$PGCONTAINER" psql -U postgres -d authorization_svc -tAc "$1" 2>/dev/null | tr -d '\015'; }
@@ -164,6 +166,7 @@ for o in \
   "POST /v1/config/changes/{change_id}/rollback" "POST /v1/flags/{key}/kill-switch" \
   "POST /v1/emergency-changes/{emergency_change_id}/retrospective" \
   "POST /v1/flags/{key}/retire" "POST /v1/flags/{key}/removal" \
+  "GET /v1/config/changes/{change_id}" "GET /v1/emergency-changes/{emergency_change_id}" \
   "GET /healthz" "GET /readyz" "GET /metrics"; do
   hasf "openapi documents $o" "$SPEC_OPS" "$o"
 done
@@ -171,7 +174,7 @@ done
 # r.Header.Get("X-Principal-Id") — "Heade" + "r.Get(" — and would report routes
 # that do not exist. Put included since ?v1/config/overrides/{scope} is a PUT.
 CODE_ROUTES=$(grep -cE '^[[:space:]]*r\.(Get|Post|Patch|Put|Delete)\("' internal/handler/handler.go)
-chk "handler registers 25 routes" "$CODE_ROUTES" "25"
+chk "handler registers 27 routes" "$CODE_ROUTES" "27"
 # Every error code the handler can emit must appear in the spec, or a client
 # branching on the code meets one the contract never mentioned. Two sources:
 # literal "error": "<code>" payloads, and the governedCodeStatus map whose keys

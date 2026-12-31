@@ -524,10 +524,20 @@ func (s *PgStore) ActivateVersion(ctx context.Context, secretPolicyVersionID, ac
 // and FindApplicableVersionByPath (by path) — same scope-precedence
 // ordering, different WHERE predicate on which column identifies the
 // policy.
+//
+// The rotation schedule rides along through a LEFT JOIN: a version without
+// one answers NULLs. The schedule table has no tenant column of its own, but it
+// is reached only through a version the caller's RLS scope already admits.
 const applicableVersionColumns = `
 	spv.secret_policy_version_id, spv.secret_policy_id, spv.tenant_id, spv.legal_entity_id,
 	spv.allowed_workload_ids, spv.max_lease_duration_seconds, spv.effective_from, spv.effective_to,
-	spv.version_status, spv.created_at, spv.created_by_principal_id, sp.secret_class, sp.secret_path`
+	spv.version_status, spv.created_at, spv.created_by_principal_id, sp.secret_class, sp.secret_path,
+	rs.interval_seconds, rs.next_rotation_at`
+
+const applicableVersionFrom = `
+		FROM secret_policy_versions spv
+		JOIN secret_policies sp ON sp.secret_policy_id = spv.secret_policy_id
+		LEFT JOIN secret_rotation_schedules rs ON rs.secret_policy_version_id = spv.secret_policy_version_id`
 
 func scanApplicableVersion(row pgx.Row) (*domain.ApplicableSecretPolicyVersion, error) {
 	v := &domain.ApplicableSecretPolicyVersion{}
@@ -535,6 +545,7 @@ func scanApplicableVersion(row pgx.Row) (*domain.ApplicableSecretPolicyVersion, 
 		&v.SecretPolicyVersionID, &v.SecretPolicyID, &v.TenantID, &v.LegalEntityID,
 		&v.AllowedWorkloadIDs, &v.MaxLeaseDurationSeconds, &v.EffectiveFrom, &v.EffectiveTo,
 		&v.VersionStatus, &v.CreatedAt, &v.CreatedByPrincipalID, &v.SecretClass, &v.SecretPath,
+		&v.RotationIntervalSeconds, &v.NextRotationAt,
 	)
 	return v, err
 }
@@ -545,9 +556,7 @@ func scanApplicableVersion(row pgx.Row) (*domain.ApplicableSecretPolicyVersion, 
 // FindApplicableVersions.
 func (s *PgStore) FindApplicableVersions(ctx context.Context, secretClass string, tenantID, legalEntityID *string) ([]*domain.ApplicableSecretPolicyVersion, error) {
 	const query = `
-		SELECT ` + applicableVersionColumns + `
-		FROM secret_policy_versions spv
-		JOIN secret_policies sp ON sp.secret_policy_id = spv.secret_policy_id
+		SELECT ` + applicableVersionColumns + applicableVersionFrom + `
 		WHERE sp.secret_class = $1
 		  AND spv.version_status = 'ACTIVE'
 		  AND (spv.tenant_id IS NULL OR spv.tenant_id = $2::uuid)
@@ -595,9 +604,7 @@ func (s *PgStore) FindApplicableVersionByPath(ctx context.Context, secretPath st
 	}
 
 	const query = `
-		SELECT ` + applicableVersionColumns + `
-		FROM secret_policy_versions spv
-		JOIN secret_policies sp ON sp.secret_policy_id = spv.secret_policy_id
+		SELECT ` + applicableVersionColumns + applicableVersionFrom + `
 		WHERE sp.secret_path = $1
 		  AND spv.version_status = 'ACTIVE'
 		  AND (spv.tenant_id IS NULL OR spv.tenant_id = $2::uuid)

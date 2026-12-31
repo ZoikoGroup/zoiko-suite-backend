@@ -656,7 +656,8 @@ const definitionColumns = `
 	updated_by_principal_id,
 	created_at,
 	updated_at,
-	allowed_regions`
+	allowed_regions,
+	record_version`
 
 func scanDefinition(row pgx.Row) (*domain.ConfigDefinition, error) {
 	d := &domain.ConfigDefinition{}
@@ -667,7 +668,7 @@ func scanDefinition(row pgx.Row) (*domain.ConfigDefinition, error) {
 		&validation, &d.EffectiveModel, &d.Lifecycle, &deprecation,
 		&d.FlagClass, &d.RetirementDeadline,
 		&d.CreatedByPrincipalID, &d.UpdatedByPrincipalID, &d.CreatedAt, &d.UpdatedAt,
-		&regions,
+		&regions, &d.RecordVersion,
 	)
 	if err != nil {
 		return nil, err
@@ -820,10 +821,14 @@ func (s *PgStore) CreateDefinition(ctx context.Context, params domain.CreateDefi
 			&created.Validation, &created.EffectiveModel, &created.Lifecycle, &created.Deprecation,
 			&created.FlagClass, &created.RetirementDeadline,
 			&created.CreatedByPrincipalID, &created.UpdatedByPrincipalID, &created.CreatedAt, &created.UpdatedAt,
-			&regions,
+			&regions, &created.RecordVersion,
 		)
 		if err != nil {
-			return mapWriteInsertError(err, "config_definitions")
+			if mapped := mapWriteInsertError(err, "config_definitions"); errors.Is(mapped, domain.ErrScopeRaceConflict) {
+				return domain.ErrKeyAlreadyRegistered
+			} else {
+				return mapped
+			}
 		}
 		if err := json.Unmarshal(allowed, &created.AllowedScopes); err != nil {
 			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
@@ -906,6 +911,9 @@ func (s *PgStore) PublishDefinition(ctx context.Context, params domain.PublishDe
 		// complete and self-describing (Table 11), never a pointer back to the
 		// editable working row.
 		working.Lifecycle = target
+		// The concurrency token is row bookkeeping, not part of the
+		// declaration: keep it out of the immutable copy and its digest.
+		working.RecordVersion = 0
 		decl, err := json.Marshal(working)
 		if err != nil {
 			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
@@ -2056,9 +2064,19 @@ func (s *PgStore) doCreateChange(ctx context.Context, callerTenantID string, cha
 // GetChange returns a change by ID (INV-27). Used for ETag/If-Match optimistic
 // concurrency on change mutations.
 func (s *PgStore) GetChange(ctx context.Context, changeID string) (*domain.ConfigChange, error) {
-	c, err := scanChange(s.pool.QueryRow(ctx, `
-		SELECT `+changeColumns+` FROM config_changes
-		WHERE change_id = $1`, changeID))
+	// Read with the ops visibility TargetScope uses. A bare pool read runs
+	// with no app.tenant_id, so FORCE RLS hid every tenant-scoped change: its
+	// GET answered 404 and activation (whose pre-check reads it here) could
+	// never run. The handler has already authorized the caller against the
+	// change's own scope (authorizeTarget) before this read.
+	var c *domain.ConfigChange
+	err := s.withOps(ctx, func(tx pgx.Tx) error {
+		var scanErr error
+		c, scanErr = scanChange(tx.QueryRow(ctx, `
+			SELECT `+changeColumns+` FROM config_changes
+			WHERE change_id = $1`, changeID))
+		return scanErr
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrChangeNotFound
 	}
@@ -2344,6 +2362,9 @@ func (s *PgStore) CreateEmergencyChange(ctx context.Context, params domain.Creat
 	if params.ExpiresAt.IsZero() {
 		return nil, domain.ErrEmergencyChangeNoExpiry
 	}
+	if !params.ExpiresAt.After(time.Now()) {
+		return nil, domain.ErrEmergencyExpiryPast
+	}
 
 	var out *domain.EmergencyChange
 	err := s.withTenantTx(ctx, params.CallerTenantID, func(tx pgx.Tx) error {
@@ -2536,7 +2557,7 @@ func (s *PgStore) GetEmergencyChange(ctx context.Context, emergencyChangeID stri
 			FROM emergency_changes
 			WHERE emergency_change_id = $1`, emergencyChangeID).
 			Scan(&e.EmergencyChangeID, &e.Key, &e.NewValue, &e.Environment, &e.TenantID,
-				&e.NewValue, &e.Reason, &e.IncidentID, &e.ActorPrincipalID,
+				&e.Reason, &e.IncidentID, &e.ActorPrincipalID,
 				&e.ExpiresAt, &e.ActivatedConfigEntryID, &e.PriorConfigEntryID,
 				&e.Status, &e.RetrospectiveDueAt, &e.RetrospectiveClosedAt,
 				&e.CreatedAt, &e.RecordVersion); err != nil {

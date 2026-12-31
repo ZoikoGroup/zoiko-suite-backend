@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,6 +23,35 @@ func newFormForTest(t *testing.T, s *store.PgStore, ctx context.Context, correla
 		t.Fatalf("create form: %v", err)
 	}
 	return form
+}
+
+// publishedFormForTest is newFormForTest followed by a publish by a second
+// person: only a PUBLISHED form takes submissions (28 Dec 2026).
+func publishedFormForTest(t *testing.T, s *store.PgStore, ctx context.Context, correlationID string, schema []string) *domain.FormDefinition {
+	t.Helper()
+	form := newFormForTest(t, s, ctx, correlationID, schema)
+	published, err := s.PublishForm(ctx, domain.PublishFormParams{FormID: form.FormID, TenantID: form.TenantID, ActorPrincipalID: "approver-1", CorrelationID: correlationID + "-publish"})
+	if err != nil {
+		t.Fatalf("publish form: %v", err)
+	}
+	return published
+}
+
+// TestPgStore_SaveDraft_RefusedOnUnpublishedForm: a DRAFT form (not yet
+// through maker-checker publish) takes no submissions.
+func TestPgStore_SaveDraft_RefusedOnUnpublishedForm(t *testing.T) {
+	pool := getTestPool(t)
+	defer pool.Close()
+	setupTestDB(t, pool)
+	s := store.New(pool, zap.NewNop())
+	ctx := tenantCtx(testTenantID)
+	form := newFormForTest(t, s, ctx, "form-unpublished-1", []string{"amount"})
+	if _, err := s.SaveDraft(ctx, domain.SaveDraftParams{
+		FormID: form.FormID, TenantID: testTenantID, SubmitterPrincipalID: "submitter-1", CorrelationID: "draft-unpub-1",
+		SubmittedValues: map[string]string{"amount": "5"},
+	}); !errors.Is(err, domain.ErrFormNotPublished) {
+		t.Fatalf("draft on a DRAFT form: want ErrFormNotPublished, got %v", err)
+	}
 }
 
 // TestPgStore_CreateForm_IdempotentOnCorrelationID proves a retried
@@ -151,7 +181,7 @@ func TestPgStore_SaveDraft_ThenSubmit_ValuesBecomeImmutable(t *testing.T) {
 	setupTestDB(t, pool)
 	s := store.New(pool, zap.NewNop())
 	ctx := tenantCtx(testTenantID)
-	form := newFormForTest(t, s, ctx, "form-immutable-1", []string{"amount"})
+	form := publishedFormForTest(t, s, ctx, "form-immutable-1", []string{"amount"})
 
 	draft, err := s.SaveDraft(ctx, domain.SaveDraftParams{
 		FormID: form.FormID, TenantID: testTenantID, SubmitterPrincipalID: "submitter-1", CorrelationID: "draft-1",
@@ -196,7 +226,7 @@ func TestPgStore_ValidateSubmission_AcceptsCompleteRejectsIncomplete(t *testing.
 	setupTestDB(t, pool)
 	s := store.New(pool, zap.NewNop())
 	ctx := tenantCtx(testTenantID)
-	form := newFormForTest(t, s, ctx, "form-validate-1", []string{"amount", "employee_id"})
+	form := publishedFormForTest(t, s, ctx, "form-validate-1", []string{"amount", "employee_id"})
 
 	incomplete, err := s.SaveDraft(ctx, domain.SaveDraftParams{
 		FormID: form.FormID, TenantID: testTenantID, SubmitterPrincipalID: "submitter-1", CorrelationID: "draft-incomplete",
@@ -250,7 +280,7 @@ func TestPgStore_ValidateSubmission_RejectsNonSubmitted(t *testing.T) {
 	setupTestDB(t, pool)
 	s := store.New(pool, zap.NewNop())
 	ctx := tenantCtx(testTenantID)
-	form := newFormForTest(t, s, ctx, "form-validate-draft", []string{"amount"})
+	form := publishedFormForTest(t, s, ctx, "form-validate-draft", []string{"amount"})
 
 	draft, err := s.SaveDraft(ctx, domain.SaveDraftParams{
 		FormID: form.FormID, TenantID: testTenantID, SubmitterPrincipalID: "submitter-1", CorrelationID: "draft-only",
@@ -318,7 +348,7 @@ func TestPgStore_SupersedeSubmission_ForwardLinksThenRejectsDoubleSupersede(t *t
 	setupTestDB(t, pool)
 	s := store.New(pool, zap.NewNop())
 	ctx := tenantCtx(testTenantID)
-	form := newFormForTest(t, s, ctx, "form-supersede-1", []string{"amount"})
+	form := publishedFormForTest(t, s, ctx, "form-supersede-1", []string{"amount"})
 
 	original := acceptedSubmissionForTest(t, s, ctx, form.FormID, "submitter-1", "orig", map[string]string{"amount": "50"})
 	replacement := acceptedSubmissionForTest(t, s, ctx, form.FormID, "submitter-1", "repl", map[string]string{"amount": "75"})
@@ -369,8 +399,8 @@ func TestPgStore_SupersedeSubmission_RejectsDifferentFormsAndNotAccepted(t *test
 	setupTestDB(t, pool)
 	s := store.New(pool, zap.NewNop())
 	ctx := tenantCtx(testTenantID)
-	formA := newFormForTest(t, s, ctx, "form-supersede-a", []string{"amount"})
-	formB := newFormForTest(t, s, ctx, "form-supersede-b", []string{"amount"})
+	formA := publishedFormForTest(t, s, ctx, "form-supersede-a", []string{"amount"})
+	formB := publishedFormForTest(t, s, ctx, "form-supersede-b", []string{"amount"})
 
 	original := acceptedSubmissionForTest(t, s, ctx, formA.FormID, "submitter-1", "a-orig", map[string]string{"amount": "50"})
 	otherFormReplacement := acceptedSubmissionForTest(t, s, ctx, formB.FormID, "submitter-1", "b-repl", map[string]string{"amount": "50"})
@@ -407,7 +437,7 @@ func TestPgStore_RouteToDomain_RequiresAcceptedAndUsesFormsTargetDomain(t *testi
 	setupTestDB(t, pool)
 	s := store.New(pool, zap.NewNop())
 	ctx := tenantCtx(testTenantID)
-	form := newFormForTest(t, s, ctx, "form-route-1", []string{"amount"})
+	form := publishedFormForTest(t, s, ctx, "form-route-1", []string{"amount"})
 
 	draft, err := s.SaveDraft(ctx, domain.SaveDraftParams{
 		FormID: form.FormID, TenantID: testTenantID, SubmitterPrincipalID: "submitter-1", CorrelationID: "route-draft",
@@ -461,7 +491,7 @@ func TestPgStore_GetSubmissionVersion_ReturnsFormVersionSnapshot(t *testing.T) {
 	setupTestDB(t, pool)
 	s := store.New(pool, zap.NewNop())
 	ctx := tenantCtx(testTenantID)
-	form := newFormForTest(t, s, ctx, "form-version-1", nil)
+	form := publishedFormForTest(t, s, ctx, "form-version-1", nil)
 	draft, err := s.SaveDraft(ctx, domain.SaveDraftParams{
 		FormID: form.FormID, TenantID: testTenantID, SubmitterPrincipalID: "submitter-1", CorrelationID: "version-draft",
 	})
@@ -484,7 +514,7 @@ func TestPgStore_GetValidationResult_NotYetValidated_ThenPopulated(t *testing.T)
 	setupTestDB(t, pool)
 	s := store.New(pool, zap.NewNop())
 	ctx := tenantCtx(testTenantID)
-	form := newFormForTest(t, s, ctx, "form-valresult-1", []string{"amount"})
+	form := publishedFormForTest(t, s, ctx, "form-valresult-1", []string{"amount"})
 	draft, err := s.SaveDraft(ctx, domain.SaveDraftParams{
 		FormID: form.FormID, TenantID: testTenantID, SubmitterPrincipalID: "submitter-1", CorrelationID: "valresult-draft",
 		SubmittedValues: map[string]string{"amount": "50"},
@@ -522,7 +552,7 @@ func TestPgStore_ListPendingSubmissions_OnlySubmittedOrValidating(t *testing.T) 
 	setupTestDB(t, pool)
 	s := store.New(pool, zap.NewNop())
 	ctx := tenantCtx(testTenantID)
-	form := newFormForTest(t, s, ctx, "form-pending-1", []string{"amount"})
+	form := publishedFormForTest(t, s, ctx, "form-pending-1", []string{"amount"})
 
 	draft, err := s.SaveDraft(ctx, domain.SaveDraftParams{
 		FormID: form.FormID, TenantID: testTenantID, SubmitterPrincipalID: "submitter-1", CorrelationID: "pending-draft",

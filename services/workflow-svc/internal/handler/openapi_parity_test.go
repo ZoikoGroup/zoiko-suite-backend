@@ -51,7 +51,8 @@ func TestOpenAPIMatchesTheRouter(t *testing.T) {
 	routed := map[string]bool{}
 	_ = chi.Walk(r, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		route = strings.TrimSuffix(route, "/")
-		if strings.HasPrefix(route, "/v1/workflows") || strings.HasPrefix(route, "/v1/workflow-definitions") || strings.HasPrefix(route, "/v1/work-items") {
+		if strings.HasPrefix(route, "/v1/workflows") || strings.HasPrefix(route, "/v1/workflow-definitions") || strings.HasPrefix(route, "/v1/work-items") ||
+			strings.HasPrefix(route, "/v1/operator-actions") || strings.HasPrefix(route, "/v1/outbox") || strings.HasPrefix(route, "/v1/emergency-approvals") {
 			routed[method+" "+route] = true
 		}
 		return nil

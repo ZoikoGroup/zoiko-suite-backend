@@ -213,16 +213,23 @@ type stubStore struct {
 	// WFC-02: Work Items (WF-S23)
 	workItem    *domain.WorkItem
 	workItemErr error
+	// claimExpected / caseTransition record what a command passed the store.
+	claimExpected  int
+	caseTransition domain.TransitionCaseParams
+	lastEscalate   domain.EscalateWorkItemParams
 
 	// WF-S24: Operator Repair
-	operatorAction    *domain.OperatorAction
-	operatorActionErr error
+	operatorAction       *domain.OperatorAction
+	operatorActionErr    error
+	operatorCreateParams *domain.CreateOperatorActionParams
+	operatorApproveErr   error
+	parkedEvents         []*domain.ParkedOutboxEvent
 
 	// WF-S25: Emergency Approval
-	emergencyApproval      *domain.EmergencyApproval
-	emergencyApprovalErr   error
-	breakGlassSessionValid bool
-	breakGlassSessionErr   error
+	emergencyApproval     *domain.EmergencyApproval
+	emergencyApprovalErr  error
+	emergencyInstance     *domain.WorkflowInstance
+	emergencyCreateParams *domain.CreateEmergencyApprovalParams
 }
 
 func (s *stubStore) CreateForm(_ context.Context, _ domain.CreateFormParams) (*domain.FormDefinition, bool, error) {
@@ -411,17 +418,17 @@ func (s *stubStore) ListWorkflowDefinitions(_ context.Context, p domain.ListWork
 	}
 	return defs[start:end], nextCursor, s.definitionErr
 }
-func (s *stubStore) SupersedeWorkflowDefinition(_ context.Context, _, _ string) error {
-	return s.definitionErr
+func (s *stubStore) SupersedeDefinition(_ context.Context, _ domain.SupersedeDefinitionParams) (*domain.WorkflowDefinition, error) {
+	return s.workflowDefinition, s.definitionErr
 }
-func (s *stubStore) ActivateWorkflowDefinition(_ context.Context, _ string) error {
-	return s.definitionErr
+func (s *stubStore) ResumeDefinition(_ context.Context, _ domain.SuspendDefinitionParams) (*domain.WorkflowDefinition, error) {
+	return s.workflowDefinition, s.definitionErr
 }
-func (s *stubStore) SuspendWorkflowDefinition(_ context.Context, _ string) error {
-	return s.definitionErr
+func (s *stubStore) SuspendDefinition(_ context.Context, _ domain.SuspendDefinitionParams) (*domain.WorkflowDefinition, error) {
+	return s.workflowDefinition, s.definitionErr
 }
-func (s *stubStore) RetireWorkflowDefinition(_ context.Context, _ string) error {
-	return s.definitionErr
+func (s *stubStore) RetireDefinition(_ context.Context, _ domain.RetireDefinitionParams) (*domain.WorkflowDefinition, error) {
+	return s.workflowDefinition, s.definitionErr
 }
 func (s *stubStore) ValidateDefinition(_ context.Context, p domain.ValidateDefinitionParams) (*domain.WorkflowDefinition, error) {
 	return s.workflowDefinition, s.definitionErr
@@ -447,7 +454,8 @@ func (s *stubStore) GetWorkItem(_ context.Context, _ string) (*domain.WorkItem, 
 func (s *stubStore) ListWorkItems(_ context.Context, _ string, _ domain.ListWorkItemsFilter) ([]*domain.WorkItem, *domain.PaginationCursor, error) {
 	return []*domain.WorkItem{s.workItem}, nil, s.workItemErr
 }
-func (s *stubStore) ClaimWorkItem(_ context.Context, _ string, _ int, _ string, _ string, _ string) (*domain.WorkItem, bool, error) {
+func (s *stubStore) ClaimWorkItem(_ context.Context, _ string, expected int, _ string, _ string, _ string) (*domain.WorkItem, bool, error) {
+	s.claimExpected = expected
 	return s.workItem, true, s.workItemErr
 }
 func (s *stubStore) ReleaseWorkItem(_ context.Context, _ string, _ int, _ string, _ string) (*domain.WorkItem, bool, error) {
@@ -465,10 +473,11 @@ func (s *stubStore) TransferWorkItem(_ context.Context, _ domain.TransferWorkIte
 func (s *stubStore) CancelWorkItem(_ context.Context, _ string, _ int, _ string, _ string) (*domain.WorkItem, bool, error) {
 	return s.workItem, true, s.workItemErr
 }
-func (s *stubStore) EscalateWorkItem(_ context.Context, _ string, _ int, _ string, _ string) (*domain.WorkItem, bool, error) {
+func (s *stubStore) EscalateWorkItem(_ context.Context, p domain.EscalateWorkItemParams) (*domain.WorkItem, bool, error) {
+	s.lastEscalate = p
 	return s.workItem, true, s.workItemErr
 }
-func (s *stubStore) ReassignWorkItem(_ context.Context, _ string, _ int, _ string, _ string, _ string) (*domain.WorkItem, bool, error) {
+func (s *stubStore) ReassignWorkItem(_ context.Context, _ string, _ int, _ string, _ string, _ string, _ string) (*domain.WorkItem, bool, error) {
 	return s.workItem, true, s.workItemErr
 }
 func (s *stubStore) BulkCompleteWorkItems(_ context.Context, _ domain.BulkCompleteWorkItemsParams) ([]*domain.WorkItem, []*domain.WorkItemResult, error) {
@@ -492,7 +501,8 @@ func (s *stubStore) ListCases(_ context.Context, f domain.ListCasesFilter) ([]*d
 	s.listCasesCalls++
 	return s.caseList, s.caseFindErr
 }
-func (s *stubStore) TransitionCase(_ context.Context, _ domain.TransitionCaseParams) (*domain.Case, bool, error) {
+func (s *stubStore) TransitionCase(_ context.Context, p domain.TransitionCaseParams) (*domain.Case, bool, error) {
+	s.caseTransition = p
 	return s.caseTransitioned, true, s.caseTransitionErr
 }
 func (s *stubStore) FindCasesByWorkflowInstance(_ context.Context, _ string) ([]*domain.Case, error) {
@@ -554,8 +564,9 @@ func (s *stubStore) InvalidateWorkflow(_ context.Context, _ domain.InvalidateWor
 func (s *stubStore) VerifyRelease(_ context.Context, _ domain.VerifyReleaseParams) (*domain.ReleaseVerificationResult, error) {
 	return s.verifyReleaseResult, s.verifyReleaseErr
 }
-func (s *stubStore) CreateOperatorAction(_ context.Context, _ domain.CreateOperatorActionParams) (*domain.OperatorAction, error) {
-	return s.operatorAction, s.operatorActionErr
+func (s *stubStore) CreateOperatorAction(_ context.Context, p domain.CreateOperatorActionParams) (*domain.OperatorAction, bool, error) {
+	s.operatorCreateParams = &p
+	return s.operatorAction, s.operatorAction != nil, s.operatorActionErr
 }
 func (s *stubStore) GetOperatorAction(_ context.Context, _ string) (*domain.OperatorAction, error) {
 	return s.operatorAction, s.operatorActionErr
@@ -563,23 +574,27 @@ func (s *stubStore) GetOperatorAction(_ context.Context, _ string) (*domain.Oper
 func (s *stubStore) ListOperatorActions(_ context.Context, _ string, _ domain.ListOperatorActionsFilter) ([]*domain.OperatorAction, *domain.PaginationCursor, error) {
 	return []*domain.OperatorAction{s.operatorAction}, nil, s.operatorActionErr
 }
-func (s *stubStore) ApproveOperatorAction(_ context.Context, _ domain.ApproveOperatorActionParams) (*domain.OperatorAction, error) {
-	return s.operatorAction, s.operatorActionErr
+func (s *stubStore) ApproveOperatorAction(_ context.Context, _ domain.ApproveOperatorActionParams) (*domain.OperatorAction, bool, error) {
+	if s.operatorApproveErr != nil {
+		return nil, false, s.operatorApproveErr
+	}
+	return s.operatorAction, true, s.operatorActionErr
 }
-func (s *stubStore) ExecuteOperatorAction(_ context.Context, _ domain.ExecuteOperatorActionParams) (*domain.OperatorAction, error) {
-	return s.operatorAction, s.operatorActionErr
+func (s *stubStore) RejectOperatorAction(_ context.Context, _ domain.RejectOperatorActionParams) (*domain.OperatorAction, bool, error) {
+	return s.operatorAction, true, s.operatorActionErr
 }
-func (s *stubStore) CreateEmergencyApproval(_ context.Context, _ domain.CreateEmergencyApprovalParams) (*domain.EmergencyApproval, error) {
-	return s.emergencyApproval, s.emergencyApprovalErr
+func (s *stubStore) ListParkedOutboxEvents(_ context.Context, _ int) ([]*domain.ParkedOutboxEvent, error) {
+	return s.parkedEvents, s.operatorActionErr
+}
+func (s *stubStore) CreateEmergencyApproval(_ context.Context, p domain.CreateEmergencyApprovalParams) (*domain.EmergencyApproval, *domain.WorkflowInstance, bool, error) {
+	s.emergencyCreateParams = &p
+	return s.emergencyApproval, s.emergencyInstance, s.emergencyApproval != nil, s.emergencyApprovalErr
 }
 func (s *stubStore) GetEmergencyApproval(_ context.Context, _ string) (*domain.EmergencyApproval, error) {
 	return s.emergencyApproval, s.emergencyApprovalErr
 }
 func (s *stubStore) ListEmergencyApprovals(_ context.Context, _ string, _ domain.ListEmergencyApprovalsFilter) ([]*domain.EmergencyApproval, *domain.PaginationCursor, error) {
 	return []*domain.EmergencyApproval{s.emergencyApproval}, nil, s.emergencyApprovalErr
-}
-func (s *stubStore) CheckBreakGlassSession(_ context.Context, _ string) (bool, error) {
-	return s.breakGlassSessionValid, s.breakGlassSessionErr
 }
 func (s *stubStore) CreateAuditEngagement(_ context.Context, _ domain.CreateAuditEngagementParams) (*domain.AuditEngagement, bool, error) {
 	return s.auditEngagement, s.auditCreateCreated, s.auditCreateErr
@@ -765,11 +780,20 @@ type stubAuthz struct {
 	entities []string
 	// approvals counts CheckApprovalAllowed calls (WORKFLOW_APPROVE).
 	approvals int
+	// emergencySessions records the break-glass session of every
+	// CheckEmergency; emergencyBasis overrides the granted basis.
+	emergencySessions []string
+	emergencyBasis    string
+	// denyApprover: CheckApprovalAllowed refuses this one principal.
+	denyApprover string
 }
 
-func (a *stubAuthz) CheckApprovalAllowed(_ context.Context, _, legalEntityID, _ string, _ map[string]string) (domain.ActionAuthority, error) {
+func (a *stubAuthz) CheckApprovalAllowed(_ context.Context, approver, legalEntityID, _ string, _ map[string]string) (domain.ActionAuthority, error) {
 	a.entities = append(a.entities, legalEntityID)
 	a.approvals++
+	if a.denyApprover != "" && approver == a.denyApprover {
+		return domain.ActionAuthority{}, domain.ErrAuthorizationDenied
+	}
 	return domain.ActionAuthority{AccessDecisionID: "ad-1", Basis: "role"}, a.err
 }
 func (a *stubAuthz) CheckAllowed(_ context.Context, _, legalEntityID, action, owner string) error {
@@ -786,6 +810,19 @@ func (a *stubAuthz) CheckAllowedWithAuthority(ctx context.Context, principalID, 
 }
 func (a *stubAuthz) CheckDelegation(_ context.Context, _, _, _ string) (domain.ActionAuthority, error) {
 	return domain.ActionAuthority{Basis: "delegated:from=approver", DelegationID: "del-1"}, a.err
+}
+func (a *stubAuthz) CheckEmergency(_ context.Context, _, legalEntityID, action, _, sessionID string, _ map[string]string) (domain.ActionAuthority, error) {
+	a.asked = append(a.asked, action)
+	a.entities = append(a.entities, legalEntityID)
+	a.emergencySessions = append(a.emergencySessions, sessionID)
+	if a.err != nil {
+		return domain.ActionAuthority{}, a.err
+	}
+	basis := a.emergencyBasis
+	if basis == "" {
+		basis = "break_glass:session=" + sessionID + ":incident=INC-1"
+	}
+	return domain.ActionAuthority{AccessDecisionID: "ad-emergency", Basis: basis}, nil
 }
 
 type stubDocuments struct {

@@ -90,6 +90,15 @@ type DelegationGrant struct {
 	SuspendedAt            *time.Time `json:"suspended_at,omitempty"`
 	SuspensionReason       *string    `json:"suspension_reason,omitempty"`
 	RevocationReason       *string    `json:"revocation_reason,omitempty"`
+
+	// Approval-bound (Doc 03 §9.3; migration 000014). WorkflowBound is set at
+	// creation when the action type is one the deployment names in
+	// APPROVAL_BOUND_ACTIONS: the grant is then PROPOSED until a workflow-svc
+	// approval for it is APPROVED. ApprovalWorkflowID is that workflow,
+	// ApprovalWorkflowApproverID the person it was sent to.
+	WorkflowBound              bool    `json:"workflow_bound"`
+	ApprovalWorkflowID         *string `json:"approval_workflow_id,omitempty"`
+	ApprovalWorkflowApproverID *string `json:"approval_workflow_approver_id,omitempty"`
 }
 
 // Approval methods recorded on activation (migration 000010).
@@ -102,17 +111,23 @@ const (
 	// ApprovalAdministrator: a second administrator — neither the maker nor
 	// the delegate — approved the proposal.
 	ApprovalAdministrator = "ADMINISTRATOR_APPROVAL"
+	// ApprovalWorkflow: an approval-bound grant, approved in workflow-svc by a
+	// person independent of its maker, delegator and delegate (000014).
+	ApprovalWorkflow = "WORKFLOW_APPROVAL"
 )
 
 // Transition names recorded in delegation_history.
 const (
-	TransitionProposed  = "PROPOSED"
-	TransitionActivated = "ACTIVATED"
-	TransitionSuspended = "SUSPENDED"
-	TransitionResumed   = "RESUMED"
-	TransitionExtended  = "EXTENDED"
-	TransitionRevoked   = "REVOKED"
-	TransitionExpired   = "EXPIRED"
+	TransitionProposed = "PROPOSED"
+	// TransitionApprovalRequested: a workflow-svc approval was opened for an
+	// approval-bound grant (000014). The grant stays PROPOSED.
+	TransitionApprovalRequested = "APPROVAL_REQUESTED"
+	TransitionActivated         = "ACTIVATED"
+	TransitionSuspended         = "SUSPENDED"
+	TransitionResumed           = "RESUMED"
+	TransitionExtended          = "EXTENDED"
+	TransitionRevoked           = "REVOKED"
+	TransitionExpired           = "EXPIRED"
 )
 
 // TransitionInput is what every protected state change carries: the version
@@ -124,6 +139,13 @@ type TransitionInput struct {
 	Reason           string
 	// ApprovalMethod is set on activation only.
 	ApprovalMethod string
+	// ApprovedByPrincipalID overrides the recorded approver on activation:
+	// for a workflow approval it is the workflow's decider, not the caller
+	// who asked for the activation.
+	ApprovedByPrincipalID string
+	// WorkflowID and WorkflowApproverID are set by RequestApproval.
+	WorkflowID         string
+	WorkflowApproverID string
 	// NewEffectiveTo is set on extension only.
 	NewEffectiveTo time.Time
 }
@@ -227,6 +249,33 @@ type TransitionRequest struct {
 	Reason string `json:"reason"`
 }
 
+// RequestApprovalRequest is the body of POST /{id}/request-approval: who the
+// workflow-svc approval of an approval-bound grant goes to, and why.
+type RequestApprovalRequest struct {
+	ApproverPrincipalID string `json:"approver_principal_id"`
+	Reason              string `json:"reason"`
+}
+
+// WorkflowApproval is what this service reads of a workflow-svc approval:
+// its status, the subject it is bound to, and who decided its stages.
+type WorkflowApproval struct {
+	WorkflowID  string
+	Status      string
+	SubjectType string
+	SubjectID   string
+	InitiatedBy string
+	Deciders    []string
+}
+
+// ApprovalPolicy answers GET /approval-policy: the action types this
+// deployment binds to a workflow approval, and the rule the approver meets.
+type ApprovalPolicy struct {
+	ApprovalBoundActions []string `json:"approval_bound_actions"`
+	ApproverRule         string   `json:"approver_rule"`
+	WorkflowType         string   `json:"workflow_type"`
+	WorkflowAvailable    bool     `json:"workflow_available"`
+}
+
 // ExtendDelegationRequest extends an ACTIVE delegation's effective_to.
 type ExtendDelegationRequest struct {
 	DelegationID   string    `json:"delegation_id"`
@@ -265,6 +314,113 @@ type RefusedEscalationFilter struct {
 	RefusalReason        string
 	Limit                int
 	Offset               int
+
+	// SelfPrincipalID, when non-empty, restricts the answer to refusals this
+	// principal made (caller) or that named them as the delegator — the
+	// attempts to give away or route their own authority. Set only for reads
+	// not authorized against a legal entity.
+	SelfPrincipalID string
+
+	// AfterRefusedAt / AfterID continue a keyset page in (refused_at,
+	// refused_id) DESC order.
+	AfterRefusedAt *time.Time
+	AfterID        string
+}
+
+// RefusalReasons is the vocabulary of refused_escalations.refusal_reason
+// (the CHECK constraint of migration 000011). A filter outside it is refused
+// rather than answered with an empty list.
+var RefusalReasons = []string{
+	"self_dealing", "delegator_mismatch", "delegator_lacks_authority", "sod_conflict", "overlap_conflict",
+	"invalid_window", "no_create_grant", "delegate_is_delegator", "delegator_exceeds_limit", "invalid_limit",
+	"approval_not_segregated", "delegator_authority_delegated", "workflow_approval_required", "approval_not_valid",
+}
+
+// HistoryEntry is one row of delegation_history (append-only, migration
+// 000010): the grant as it stood after one transition, who made it and why.
+// The grant's scope is carried beside it so a register-wide event log reads
+// without a second lookup per row.
+type HistoryEntry struct {
+	HistoryID            int64            `json:"history_id"`
+	DelegationID         string           `json:"delegation_id"`
+	Version              int64            `json:"version"`
+	Transition           string           `json:"transition"`
+	Status               DelegationStatus `json:"status"`
+	EffectiveFrom        time.Time        `json:"effective_from"`
+	EffectiveTo          time.Time        `json:"effective_to"`
+	ActorPrincipalID     string           `json:"actor_principal_id"`
+	Reason               *string          `json:"reason,omitempty"`
+	RecordedAt           time.Time        `json:"recorded_at"`
+	LegalEntityID        string           `json:"legal_entity_id"`
+	DelegatorPrincipalID string           `json:"delegator_principal_id"`
+	DelegatePrincipalID  string           `json:"delegate_principal_id"`
+	ActionType           string           `json:"action_type"`
+}
+
+// HistoryFilter selects history rows: one grant (DelegationID, oldest
+// first), or a register's event log (newest first) scoped by entity or by
+// the caller's own grants.
+type HistoryFilter struct {
+	DelegationID    string
+	LegalEntityID   string
+	SelfPrincipalID string
+	Transition      string
+	Limit           int
+	// AfterHistoryID continues a keyset page of the event log (history_id
+	// DESC). Not used for one grant's history, which is short and complete.
+	AfterHistoryID int64
+}
+
+// HistoryTransitions is the vocabulary of delegation_history.transition.
+var HistoryTransitions = []string{
+	TransitionProposed, TransitionApprovalRequested, TransitionActivated, TransitionSuspended, TransitionResumed,
+	TransitionExtended, TransitionRevoked, TransitionExpired,
+}
+
+// SummaryFilter scopes a summary: one entity's register (DELEGATION_VIEW)
+// or the caller's own delegations.
+type SummaryFilter struct {
+	LegalEntityID   string
+	SelfPrincipalID string
+	// ExpiringWithin is the "expiring soon" horizon; 7 days by default.
+	ExpiringWithin time.Duration
+}
+
+// DelegationSummary is the register in figures, counted by the database from
+// the same rows GET /v1/delegations lists, so a console never has to page the
+// whole register to count it.
+type DelegationSummary struct {
+	Scope         string    `json:"scope"` // entity | self
+	LegalEntityID string    `json:"legal_entity_id,omitempty"`
+	AsAt          time.Time `json:"as_at"`
+	Total         int64     `json:"total"`
+	// ByStatus is the stored status of every grant in scope.
+	ByStatus map[string]int64 `json:"by_status"`
+	// InForce: ACTIVE and inside its window now.
+	InForce int64 `json:"in_force"`
+	// Scheduled: ACTIVE, window not started yet.
+	Scheduled int64 `json:"scheduled"`
+	// ExpiringSoon: in force and ending within ExpiringWithinDays.
+	ExpiringSoon       int64 `json:"expiring_soon"`
+	ExpiringWithinDays int   `json:"expiring_within_days"`
+	// AwaitingApproval: PROPOSED.
+	AwaitingApproval int64 `json:"awaiting_approval"`
+	// OnBehalfLive: live grants (PROPOSED, ACTIVE, SUSPENDED) made by someone
+	// other than their delegator.
+	OnBehalfLive int64 `json:"on_behalf_live"`
+	// CappedLive: live grants carrying a monetary or quantity ceiling.
+	CappedLive int64 `json:"capped_live"`
+	// Refusals30d: refused attempts in scope over the last 30 days.
+	Refusals30d int64 `json:"refusals_30d"`
+	// ByAction: live grants per action type.
+	ByAction []ActionCount `json:"by_action"`
+}
+
+// ActionCount is one action type's live grants in a summary.
+type ActionCount struct {
+	ActionType string `json:"action_type"`
+	InForce    int64  `json:"in_force"`
+	Live       int64  `json:"live"`
 }
 
 // DelegationChainStep represents one step in a delegation chain.
@@ -394,6 +550,13 @@ var (
 	ErrDelegatorExceedsLimit = errorString("the delegated limit exceeds the delegator's own authority limit")
 	// ErrApprovalNotSegregated: the approver is the maker or the delegate.
 	ErrApprovalNotSegregated = errorString("a proposal is approved by its delegator, or by an administrator who is neither its maker nor its delegate")
+	// ErrWorkflowApprovalRequired: the action type is approval-bound, so the
+	// grant becomes ACTIVE only through an APPROVED workflow-svc approval.
+	ErrWorkflowApprovalRequired = errorString("this action type is approval-bound: the delegation becomes ACTIVE only through an approved workflow")
+	// ErrApprovalNotValid: the workflow the grant cites is not an approval of it.
+	ErrApprovalNotValid = errorString("the cited workflow is not a valid approval of this delegation")
+	// ErrWorkflowUnavailable: workflow-svc could not answer; fail closed.
+	ErrWorkflowUnavailable = errorString("workflow-svc unavailable")
 	// ErrLapsed: the delegation's window has already ended.
 	ErrLapsed = errorString("the delegation's window has already ended; no grace extension")
 )

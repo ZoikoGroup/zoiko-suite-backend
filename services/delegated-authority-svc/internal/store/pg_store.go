@@ -73,7 +73,8 @@ const delegationColumns = `
 	idempotency_key, created_at, updated_at, revoked_by_principal_id, revoked_at, expired_at,
 	authority_limit_cents, authority_limit_currency, authority_limit_quantity,
 	version, reason, approved_by_principal_id, approved_at, approval_method,
-	suspended_by_principal_id, suspended_at, suspension_reason, revocation_reason
+	suspended_by_principal_id, suspended_at, suspension_reason, revocation_reason,
+	workflow_bound, approval_workflow_id, approval_workflow_approver_id
 `
 
 // prefixedDelegationColumns qualifies every column with a table alias.
@@ -110,6 +111,7 @@ func scanDelegationPlus(row pgx.Row, d *domain.DelegationGrant, extra ...any) er
 		&d.AuthorityLimitCents, &d.AuthorityLimitCurrency, &d.AuthorityLimitQuantity,
 		&d.Version, &reason, &d.ApprovedByPrincipalID, &d.ApprovedAt, &d.ApprovalMethod,
 		&d.SuspendedByPrincipalID, &d.SuspendedAt, &d.SuspensionReason, &d.RevocationReason,
+		&d.WorkflowBound, &d.ApprovalWorkflowID, &d.ApprovalWorkflowApproverID,
 	}
 	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return err
@@ -138,14 +140,14 @@ func (s *PgStore) CreateDelegation(ctx context.Context, d *domain.DelegationGran
 				action_type, effective_from, effective_to, status, created_by_principal_id, correlation_id,
 				idempotency_key, created_at, updated_at, revoked_by_principal_id, revoked_at, expired_at,
 				authority_limit_cents, authority_limit_currency, authority_limit_quantity,
-				version, reason, approved_by_principal_id, approved_at, approval_method
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+				version, reason, approved_by_principal_id, approved_at, approval_method, workflow_bound
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
 			ON CONFLICT (tenant_id, correlation_id, created_by_principal_id, action_type, legal_entity_id, effective_from, effective_to) DO NOTHING
 		`, d.DelegationID, tenantID, d.LegalEntityID, d.DelegatorPrincipalID, d.DelegatePrincipalID,
 			d.ActionType, d.EffectiveFrom, d.EffectiveTo, string(d.Status), d.CreatedByPrincipalID, d.CorrelationID,
 			d.IdempotencyKey, d.CreatedAt, d.UpdatedAt, d.RevokedByPrincipalID, d.RevokedAt, d.ExpiredAt,
 			d.AuthorityLimitCents, d.AuthorityLimitCurrency, d.AuthorityLimitQuantity, 1,
-			d.Reason, d.ApprovedByPrincipalID, d.ApprovedAt, d.ApprovalMethod)
+			d.Reason, d.ApprovedByPrincipalID, d.ApprovedAt, d.ApprovalMethod, d.WorkflowBound)
 		if err != nil {
 			return err
 		}

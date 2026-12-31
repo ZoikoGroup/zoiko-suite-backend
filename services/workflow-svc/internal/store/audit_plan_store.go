@@ -31,10 +31,34 @@ func (s *PgStore) CreateAuditPlan(ctx context.Context, p domain.CreateAuditPlanP
 	var out *domain.AuditPlan
 	created := false
 	err := s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
+		// A retry of a create that already succeeded answers the same plan,
+		// whatever the engagement's status is now.
+		replay, err := scanAuditPlan(tx.QueryRow(ctx, `SELECT `+auditPlanColumns+` FROM audit_plans WHERE tenant_id=$1 AND correlation_id=$2`, p.TenantID, p.CorrelationID))
+		if err == nil {
+			out = replay
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		// The engagement must have passed acceptance. FOR SHARE holds its
+		// status until the plan row is written, so a concurrent withdrawal
+		// cannot slip between the check and the insert.
+		var engagementStatus string
+		if err := tx.QueryRow(ctx, `SELECT status FROM audit_engagements
+			WHERE engagement_id=$1 AND tenant_id=$2 AND effective_to IS NULL FOR SHARE`,
+			p.EngagementID, p.TenantID).Scan(&engagementStatus); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrAuditEngagementNotFound
+			}
+			return err
+		}
+		if engagementStatus != domain.AuditEngagementAccepted && engagementStatus != domain.AuditEngagementActive {
+			return domain.ErrAuditPlanEngagementNotAccepted
+		}
 		row := tx.QueryRow(ctx, `INSERT INTO audit_plans (plan_id, engagement_id, tenant_id, created_by_principal_id, correlation_id)
 			VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING `+auditPlanColumns,
 			uuid.NewString(), p.EngagementID, p.TenantID, p.CreatedByPrincipalID, p.CorrelationID)
-		var err error
 		out, err = scanAuditPlan(row)
 		if err == nil {
 			created = true
@@ -50,7 +74,8 @@ func (s *PgStore) CreateAuditPlan(ctx context.Context, p domain.CreateAuditPlanP
 		return err
 	})
 	if err != nil {
-		if errors.Is(err, domain.ErrAuditPlanAlreadyExists) {
+		if errors.Is(err, domain.ErrAuditPlanAlreadyExists) || errors.Is(err, domain.ErrAuditPlanEngagementNotAccepted) ||
+			errors.Is(err, domain.ErrAuditEngagementNotFound) {
 			return nil, false, err
 		}
 		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)

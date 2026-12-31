@@ -254,6 +254,12 @@ func (s *PgStore) SaveDraft(ctx context.Context, p domain.SaveDraftParams) (*dom
 			if status == "RETIRED" {
 				return domain.ErrFormRetired
 			}
+			// Publish is maker-checker: a form nobody has published yet takes
+			// no submissions (until 28 Dec 2026 a DRAFT form did, so its
+			// submissions could be validated and routed with no approval).
+			if status != "PUBLISHED" {
+				return domain.ErrFormNotPublished
+			}
 			row := tx.QueryRow(ctx, `INSERT INTO form_submissions (
 					submission_id, form_id, tenant_id, legal_entity_id, form_version, submitted_values, submitter_principal_id, consent_attestation, correlation_id
 				) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9)
@@ -290,7 +296,7 @@ func (s *PgStore) SaveDraft(ctx context.Context, p domain.SaveDraftParams) (*dom
 		return err
 	})
 	if txErr != nil {
-		if errors.Is(txErr, domain.ErrFormNotFound) || errors.Is(txErr, domain.ErrFormRetired) ||
+		if errors.Is(txErr, domain.ErrFormNotFound) || errors.Is(txErr, domain.ErrFormRetired) || errors.Is(txErr, domain.ErrFormNotPublished) ||
 			errors.Is(txErr, domain.ErrFormSubmissionNotFound) || errors.Is(txErr, domain.ErrFormSubmissionNotDraft) {
 			return nil, txErr
 		}

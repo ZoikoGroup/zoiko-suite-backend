@@ -258,8 +258,9 @@ func TestCreate_RegistryDecidesTheEntity(t *testing.T) {
 // definition and then ignore its stages).
 func TestCreate_DefinitionSuppliesTheRoute(t *testing.T) {
 	expiry, target := 48, "head-of-finance"
+	published := "PUBLISHED"
 	def := &domain.WorkflowDefinition{WorkflowDefinitionID: "33333333-3333-4333-8333-333333333333", WorkflowType: "PURCHASE_APPROVAL",
-		Version: 2, IsActive: true, ExpiryHours: &expiry, EscalationTarget: &target,
+		Version: 2, IsActive: true, ExpiryHours: &expiry, EscalationTarget: &target, Status: &published,
 		StagesJSON: []byte(`[{"order":1,"stage_type":"SINGLE","approver_principal_id":"approver-1","due_at_hours":24},{"order":2,"stage_type":"ROLE","approver_role":"FINANCE_CONTROLLER"}]`)}
 	s := &stubStore{instance: readInstance(), workflowDefinition: def}
 	a := &stubAuthz{}
@@ -276,9 +277,10 @@ func TestCreate_DefinitionSuppliesTheRoute(t *testing.T) {
 	if p.WorkflowDefinitionVersion != 2 || p.EscalationTarget == nil || *p.EscalationTarget != target || p.DueAt == nil {
 		t.Fatalf("pinning: version %d target %v due %v", p.WorkflowDefinitionVersion, p.EscalationTarget, p.DueAt)
 	}
-	// Only the named approver is checked at create; a ROLE stage names no one.
-	if len(a.entities) != 1 {
-		t.Fatalf("approver checks = %d, want 1", len(a.entities))
+	// The named approver and the definition's escalation target are checked
+	// at create (the target since 28 Dec 2026); a ROLE stage names no one.
+	if len(a.entities) != 2 {
+		t.Fatalf("approver checks = %d, want 2", len(a.entities))
 	}
 }
 

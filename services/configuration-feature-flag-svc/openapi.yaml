@@ -301,12 +301,44 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
 
   /v1/config/definitions:
+    get:
+      tags: [config]
+      operationId: listConfigDefinitions
+      summary: List key declarations with their latest published version
+      description: |
+        Console list (29 Dec 2026, CFG-FE-1): the caller's tenant rows plus the environment-wide rows, no action grant (like `GET /v1/flags`).
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/ConsoleLimit'
+        - name: q
+          in: query
+          required: false
+          description: 'Key or owner contains (case ignored).'
+          schema: { type: string }
+        - name: status
+          in: query
+          required: false
+          description: 'Lifecycle: DRAFT, PUBLISHED, DEPRECATED, RETIRED.'
+          schema: { type: string }
+      responses:
+        '200':
+          description: A JSON array, newest first; never `null`.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ConfigDefinitionListItem' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
     post:
       tags: [config]
       operationId: createConfigDefinition
       summary: Register a configuration key declaration
       description: |
         Records a *working* declaration for a key (ZS-SVC-AA-001 Table 11).
+        A key already declared is `409 key_already_registered` (29 Dec 2026; it used to answer a retryable 503).
         The declaration is editable while unpublished; publishing copies it,
         immutably, into a `ConfigDefinitionVersion` and every write and read is
         gated against the published versions from then on (INV-04/05/06).
@@ -555,6 +587,37 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
 
   /v1/config/changes:
+    get:
+      tags: [config]
+      operationId: listConfigChanges
+      summary: List governed change sets
+      description: |
+        Governed list (29 Dec 2026, CFG-FE-1): tenant rows need `CONFIGURATION_WRITE`, environment-wide rows `CONFIGURATION_GLOBAL_WRITE`; a caller holding neither is `403`, an unobtainable decision `503`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/ConsoleLimit'
+        - name: status
+          in: query
+          required: false
+          description: 'PROPOSED, APPROVED, APPLYING, VERIFIED, ROLLED_BACK, FAILED.'
+          schema: { type: string }
+        - name: environment
+          in: query
+          required: false
+          description: 'Exact environment.'
+          schema: { type: string }
+      responses:
+        '200':
+          description: A JSON array, newest first; never `null`.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ConfigChange' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
     post:
       tags: [config]
       operationId: createChange
@@ -591,6 +654,44 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/GovernedConflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/config/changes/{change_id}:
+    get:
+      tags: [config]
+      operationId: getChange
+      summary: Read one change set with its ETag
+      description: |
+        Returns a change with `ETag: "<record_version>"`, which approve,
+        activate and rollback take back as `If-Match` (API-3). Authorized by
+        the change's own scope, as the writes on it are: a tenant writer
+        cannot read a global change, and another tenant's change answers 403.
+      parameters:
+        - name: change_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/SourceChannel'
+      responses:
+        '200':
+          description: The change.
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigChange' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`change_not_found` — no such change id.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
   /v1/config/changes/{change_id}/approve:
@@ -735,6 +836,32 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
 
   /v1/emergency-changes:
+    get:
+      tags: [config]
+      operationId: listEmergencyChanges
+      summary: List break-glass emergency changes
+      description: |
+        Governed list (29 Dec 2026, CFG-FE-1): tenant rows need `CONFIGURATION_WRITE`, environment-wide rows `CONFIGURATION_GLOBAL_WRITE`; a caller holding neither is `403`, an unobtainable decision `503`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/ConsoleLimit'
+        - name: status
+          in: query
+          required: false
+          description: 'OPEN, ACTIVE, EXPIRED, CLOSED.'
+          schema: { type: string }
+      responses:
+        '200':
+          description: A JSON array, newest first; never `null`.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/EmergencyChange' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
     post:
       tags: [config]
       operationId: createEmergencyChange
@@ -743,7 +870,8 @@ paths:
         Records a time-boxed break-glass mutation (INV-15, NP-42/43). Break-glass
         still records an approval and a quarantine until the emergent value is
         attested inside its own window. Expiry is mandatory — a permanent
-        break-glass override is not break-glass (`emergency_change_no_expiry`).
+        break-glass override is not break-glass (`emergency_change_no_expiry`),
+        and it must be in the future (`400 emergency_change_expiry_past`, 29 Dec 2026).
         The key must be in the break-glass allowlist (`emergency_scope_denied`).
       parameters:
         - $ref: '#/components/parameters/TenantId'
@@ -767,6 +895,45 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/GovernedConflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/emergency-changes/{emergency_change_id}:
+    get:
+      tags: [config]
+      operationId: getEmergencyChange
+      summary: Read one emergency change with its ETag
+      description: |
+        Returns an emergency change with `ETag: "<record_version>"`, which
+        activate takes back as `If-Match` (API-3). Authorized by the emergency
+        change's scope, as GET /v1/config/changes/{change_id} is. (Until
+        29 Dec 2026 this answered 503 for every row: its scan named 17 targets
+        for 16 columns.)
+      parameters:
+        - name: emergency_change_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/SourceChannel'
+      responses:
+        '200':
+          description: The emergency change.
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EmergencyChange' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`change_not_found` — no such emergency change id.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
   /v1/emergency-changes/{emergency_change_id}/activate:
@@ -1087,7 +1254,9 @@ paths:
         reproducible from the response alone.
 
         A body-carrying read — classified as a **non-write** by the envelope
-        policy, so no `Idempotency-Key` is demanded.
+        policy, so no `Idempotency-Key` is demanded (wired 29 Dec 2026 in
+        `handler.IsMaterialWrite`; before that it was refused `envelope_incomplete`
+        without one). A flag with no row at the scope is `404 feature_flag_not_found`.
       parameters:
         - name: key
           in: path
@@ -1111,6 +1280,185 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/StaleSnapshot' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/config/summary:
+    get:
+      tags: [config]
+      operationId: getConfigSummary
+      summary: Console header counts
+      description: |
+        Counts over the caller's view (own tenant + environment-wide rows): declarations by lifecycle, change sets and emergency changes by status, overdue retrospectives, active kill switches, open drift, overrides by layer, current flags and values, snapshots per environment (29 Dec 2026, CFG-FE-1). No action grant.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: The counts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConsoleSummary' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/config/overrides:
+    get:
+      tags: [config]
+      operationId: listLayerOverrides
+      summary: List current service, org-unit and user-preference overrides
+      description: |
+        Console list (29 Dec 2026, CFG-FE-1): the caller's tenant rows plus the environment-wide rows, no action grant (like `GET /v1/flags`).
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/ConsoleLimit'
+        - name: key
+          in: query
+          required: false
+          description: 'Exact key.'
+          schema: { type: string }
+        - name: environment
+          in: query
+          required: false
+          description: 'Exact environment.'
+          schema: { type: string }
+      responses:
+        '200':
+          description: A JSON array, newest first; never `null`.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/LayerOverride' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/kill-switches:
+    get:
+      tags: [config]
+      operationId: listKillSwitches
+      summary: List kill switches
+      description: |
+        Console list (29 Dec 2026, CFG-FE-1): the caller's tenant rows plus the environment-wide rows, no action grant (like `GET /v1/flags`).
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/ConsoleLimit'
+        - name: active
+          in: query
+          required: false
+          description: '`true` keeps those not lifted and not past expiry.'
+          schema: { type: string }
+        - name: key
+          in: query
+          required: false
+          description: 'Exact flag key.'
+          schema: { type: string }
+      responses:
+        '200':
+          description: A JSON array, newest first; never `null`.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/KillSwitch' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/release-plans:
+    get:
+      tags: [config]
+      operationId: listReleasePlans
+      summary: List published release plans
+      description: |
+        Console list (29 Dec 2026, CFG-FE-1): the caller's tenant rows plus the environment-wide rows, no action grant (like `GET /v1/flags`).
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/ConsoleLimit'
+        - name: key
+          in: query
+          required: false
+          description: 'Exact flag key.'
+          schema: { type: string }
+      responses:
+        '200':
+          description: A JSON array, newest first; never `null`.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ReleasePlan' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/flag-retirements:
+    get:
+      tags: [config]
+      operationId: listFlagRetirements
+      summary: List flag retirements (retired and removed)
+      description: |
+        Console list (29 Dec 2026, CFG-FE-1): the caller's tenant rows plus the environment-wide rows, no action grant (like `GET /v1/flags`).
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/ConsoleLimit'
+      responses:
+        '200':
+          description: A JSON array, newest first; never `null`.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/FlagRetirement' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/runtime/attestations:
+    get:
+      tags: [config]
+      operationId: listAttestations
+      summary: List runtime snapshot claims
+      description: |
+        Governed list (29 Dec 2026, CFG-FE-1): tenant rows need `CONFIGURATION_WRITE`, environment-wide rows `CONFIGURATION_GLOBAL_WRITE`; a caller holding neither is `403`, an unobtainable decision `503`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/ConsoleLimit'
+      responses:
+        '200':
+          description: A JSON array, newest first; never `null`.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/RuntimeAttestation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/runtime/drift:
+    get:
+      tags: [config]
+      operationId: listDrift
+      summary: List drift findings
+      description: |
+        Governed list (29 Dec 2026, CFG-FE-1): tenant rows need `CONFIGURATION_WRITE`, environment-wide rows `CONFIGURATION_GLOBAL_WRITE`; a caller holding neither is `403`, an unobtainable decision `503`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PrincipalId'
+        - $ref: '#/components/parameters/ConsoleLimit'
+        - name: status
+          in: query
+          required: false
+          description: 'Remediation: OPEN, REMEDIATED, ESCALATED.'
+          schema: { type: string }
+      responses:
+        '200':
+          description: A JSON array, newest first; never `null`.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/DriftEvent' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
   /healthz:
@@ -1242,6 +1590,12 @@ components:
       required: false
       description: API-4. Rows per page, 1–500 (default 100). Out of range is `400 invalid_limit`.
       schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+    ConsoleLimit:
+      name: limit
+      in: query
+      required: false
+      description: Rows to return, 1 to 500 (default 200). Out of range is `400 invalid_limit`.
+      schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
     ListCursor:
       name: cursor
       in: query
@@ -1307,7 +1661,7 @@ components:
 
     UpsertConfigRequest:
       type: object
-      required: [key, value, environment, created_by_principal_id]
+      required: [key, value, environment]
       properties:
         key: { type: string }
         value:
@@ -1320,11 +1674,13 @@ components:
           description: |
             Omit for the environment-wide default. If present it must equal the
             caller's verified tenant; naming another is `403`.
-        created_by_principal_id: { type: string }
+        created_by_principal_id:
+          type: string
+          description: Accepted and ignored (29 Dec 2026). The author recorded is the verified caller (X-Principal-Id), never a body field.
 
     UpsertFlagRequest:
       type: object
-      required: [key, enabled, environment, created_by_principal_id]
+      required: [key, enabled, environment]
       properties:
         key: { type: string }
         enabled:
@@ -1388,7 +1744,7 @@ components:
 
     CreateDefinitionRequest:
       type: object
-      required: [key, owner, value_type, safety_class, fallback_policy, sensitivity]
+      required: [key, owner, value_type, safety_class, allowed_scopes, fallback_policy, sensitivity]
       properties:
         key: { type: string }
         owner: { type: string }
@@ -1397,7 +1753,7 @@ components:
         allowed_scopes:
           type: array
           items: { type: string }
-          description: Optional; defaults to the safety class' inherent scope set.
+          description: Required and non-empty (`400 missing_field`). ENVIRONMENT, SERVICE, TENANT, ORG_UNIT, USER_PREFERENCE; USER_PREFERENCE is refused for S2/S3 (`403 scope_not_allowed`).
         default_value: { type: object, nullable: true }
         fallback_policy: { type: string }
         sensitivity: { type: string }
@@ -1437,6 +1793,48 @@ components:
           type: array
           items: { type: string }
       additionalProperties: false
+
+    ConfigDefinitionListItem:
+      allOf:
+        - $ref: '#/components/schemas/ConfigDefinition'
+        - type: object
+          properties:
+            record_version: { type: integer, format: int64 }
+            latest_version: { type: integer, nullable: true }
+            latest_published_at: { type: string, format: date-time, nullable: true }
+            latest_approval_reference: { type: string, nullable: true }
+
+    LayerOverride:
+      type: object
+      properties:
+        override_id: { type: string, format: uuid }
+        key: { type: string }
+        environment: { type: string }
+        tenant_id: { type: string, format: uuid, nullable: true }
+        layer: { type: string, enum: [SERVICE, ORG_UNIT, USER_PREFERENCE] }
+        scope_id: { type: string, nullable: true }
+        value: { description: Any JSON value. }
+        effective_from: { type: string, format: date-time }
+        created_by_principal_id: { type: string }
+
+    ConsoleSummary:
+      type: object
+      properties:
+        definitions_published: { type: integer }
+        definitions_draft: { type: integer }
+        definitions_retired: { type: integer }
+        changes_by_status: { type: object, additionalProperties: { type: integer } }
+        emergency_by_status: { type: object, additionalProperties: { type: integer } }
+        retrospectives_overdue: { type: integer }
+        kill_switches_active: { type: integer }
+        drift_open: { type: integer }
+        overrides_by_layer: { type: object, additionalProperties: { type: integer } }
+        flags_current: { type: integer }
+        config_entries_current: { type: integer }
+        flags_retired: { type: integer }
+        snapshots_by_environment: { type: object, additionalProperties: { type: integer } }
+        environments: { type: array, items: { type: string } }
+        generated_at: { type: string, format: date-time }
 
     ConfigSnapshot:
       type: object
@@ -1745,7 +2143,7 @@ components:
 
     CreateReleasePlanRequest:
       type: object
-      required: [environment, strategy]
+      required: [environment, strategy, targeting_rules]
       properties:
         environment: { type: string }
         tenant_id: { type: string, format: uuid, nullable: true }
@@ -1756,7 +2154,12 @@ components:
             regulated/rights-affecting outcomes (INV-19).
         salt: { type: string }
         bucket_count: { type: integer, minimum: 2, maximum: 10000, default: 20 }
-        targeting_rules: { type: object, nullable: true }
+        targeting_rules:
+          type: object
+          description: |
+            Required (`400 value_constraint_failed` when absent). Shape:
+            `{"percentage": 0-100, "eligibility": {"plans": [], "regions": [], "tenant_ids": [], "subjects_allow": [], "subjects_deny": []}, "schedule": [{"at": "...", "percentage": 0}], "variants": []}`.
+            A plan list is matched against the gateway's `X-Commercial-Plan` (never the body); with no header the evaluation answers `400 context_incomplete`.
       additionalProperties: false
 
     ReleasePlan:
@@ -1910,6 +2313,7 @@ components:
         `invalid_snapshot_id` — the snapshot id is not a UUID.
         `environment_boundary_violation` — the value crosses its environment's boundary rule.
         `emergency_change_no_expiry` — a break-glass change must carry `expires_at`.
+        `emergency_change_expiry_past` — `expires_at` is already in the past (29 Dec 2026; it used to be accepted).
         `context_incomplete` — the evaluation context lacked a required attribute.
       content:
         application/problem+json:
@@ -1972,6 +2376,7 @@ components:
         `drift_detected` — the expected-before hash does not match the pinned snapshot.
         `consumer_incompatible` — a consumer pinned to an older version blocks this.
         `flag_key_retired` — the flag was retired.
+        `key_already_registered` — the key is already declared (29 Dec 2026; it used to answer a retryable 503).
         `change_not_found` — no such change or emergency change id (404).
         `emergency_change_not_activatable` — the emergency change is not `OPEN` or its window has passed.
         `change_not_yet_effective` — the change's `planned_effective_at` has not arrived.

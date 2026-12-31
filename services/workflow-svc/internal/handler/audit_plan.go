@@ -437,6 +437,10 @@ func (h *Handler) writeAuditPlanErr(w http.ResponseWriter, r *http.Request, err 
 		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "risk_assessment_not_found"})
 	case errors.Is(err, domain.ErrAuditPlanAlreadyExists):
 		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "audit_plan_already_exists"})
+	case errors.Is(err, domain.ErrAuditPlanEngagementNotAccepted):
+		writeJSON(w, r, http.StatusUnprocessableEntity, map[string]string{"error": "engagement_not_accepted", "message": err.Error()})
+	case errors.Is(err, domain.ErrAuditEngagementNotFound):
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "audit_engagement_not_found"})
 	case errors.Is(err, domain.ErrAuditPlanInvalidState):
 		writeJSON(w, r, http.StatusUnprocessableEntity, map[string]string{"error": "invalid_plan_state"})
 	case errors.Is(err, domain.ErrAuditRiskInvalidState):

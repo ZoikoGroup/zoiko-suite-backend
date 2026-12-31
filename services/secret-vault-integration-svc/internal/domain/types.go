@@ -83,6 +83,13 @@ type ApplicableSecretPolicyVersion struct {
 	SecretPolicyVersion
 	SecretClass string `json:"secret_class"`
 	SecretPath  string `json:"secret_path"`
+	// RotationIntervalSeconds and NextRotationAt are the version's automated
+	// rotation schedule (secret_rotation_schedules), absent when the version is
+	// not scheduled. Read-only: set when the version is created
+	// (rotation_interval_seconds) and moved by each rotation. Exposed 28 Dec
+	// 2026 so the console shows the real due date instead of a guessed target.
+	RotationIntervalSeconds *int       `json:"rotation_interval_seconds,omitempty"`
+	NextRotationAt          *time.Time `json:"next_rotation_at,omitempty"`
 }
 
 // SecretLease is a durable grant record — effective-dated and revocable,

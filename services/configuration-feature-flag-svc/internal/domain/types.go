@@ -270,6 +270,14 @@ var (
 	// INV-16: a kill switch applies to a declared feature flag only.
 	ErrNotAFeatureFlag = newCodedError("not_a_feature_flag",
 		"this key is not declared as a feature flag")
+	// INV-06: a key is declared once; a second declaration of the same key is
+	// a conflict, not an outage (it used to surface as a retryable 503).
+	ErrKeyAlreadyRegistered = newCodedError("key_already_registered",
+		"this key is already declared — read it, or publish its working declaration")
+	// INV-15: a break-glass window must lie in the future. An expiry already
+	// past would record an emergency change that can never be activated.
+	ErrEmergencyExpiryPast = newCodedError("emergency_change_expiry_past",
+		"expires_at must be in the future")
 	// INV-12: fail closed — no snapshot, no resolution.
 	ErrNoAttestedSnapshot = newCodedError("no_attested_snapshot",
 		"no snapshot exists for this environment — refusing rather than guessing")

@@ -167,12 +167,15 @@ func TestAA_EmergencyChange_OpenExpiredChangeIsSwept(t *testing.T) {
 		Reason:           "latent change, never activated",
 		IncidentID:       "INC-99",
 		ActorPrincipalID: "oncall-1",
-		ExpiresAt:        time.Now().Add(-10 * time.Minute),
-		CallerTenantID:   testCallerTenant,
+		// Created inside its window (a past expiry is refused at create since
+		// 29 Dec 2026), then left OPEN until the window has passed.
+		ExpiresAt:      time.Now().Add(1 * time.Second),
+		CallerTenantID: testCallerTenant,
 	})
 	if err != nil {
 		t.Fatalf("create emergency change: %v", err)
 	}
+	time.Sleep(1500 * time.Millisecond)
 
 	res, err := s.SweepExpired(ctx, "staging")
 	if err != nil {
@@ -429,5 +432,22 @@ func TestAA_INV29_PastEvaluationReproducibleAfterChange(t *testing.T) {
 
 	if _, err := s.GetSnapshot(ctx, "00000000-0000-0000-0000-00000000dead"); !errors.Is(err, domain.ErrSnapshotNotFound) {
 		t.Errorf("unknown id: expected ErrSnapshotNotFound, got %v", err)
+	}
+}
+
+// A break-glass window must lie in the future (29 Dec 2026 live test: a past
+// expiry was accepted and recorded an emergency change that could never activate).
+func TestWalk29Dec_EmergencyChangePastExpiryRefused(t *testing.T) {
+	ctx := context.Background()
+	pool := openTestPool(t)
+	s := store.New(pool, zap.NewNop())
+	seedMaterial(t, pool, "payroll.batch_size")
+	_, err := s.CreateEmergencyChange(ctx, domain.CreateEmergencyChangeParams{
+		Key: "payroll.batch_size", Environment: "staging", NewValue: []byte(`500`),
+		Reason: "r", IncidentID: "INC-1", ActorPrincipalID: "oncall-1",
+		ExpiresAt: time.Now().Add(-time.Minute), CallerTenantID: testCallerTenant,
+	})
+	if !errors.Is(err, domain.ErrEmergencyExpiryPast) {
+		t.Fatalf("want ErrEmergencyExpiryPast, got %v", err)
 	}
 }
