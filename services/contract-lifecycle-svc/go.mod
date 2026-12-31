@@ -6,12 +6,10 @@ require (
 	github.com/go-chi/chi/v5 v5.0.12
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/segmentio/kafka-go v0.4.47
+	github.com/segmentio/kafka-go v0.4.51
 	github.com/stretchr/testify v1.11.1
 	go.uber.org/zap v1.27.0
 )
-
-require golang.org/x/net v0.21.0 // indirect
 
 require (
 	github.com/davecgh/go-spew v1.1.1 // indirect
@@ -25,7 +23,10 @@ require (
 	golang.org/x/sync v0.17.0 // indirect
 	golang.org/x/text v0.29.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
+	zoiko.io/eventing v0.0.0-00010101000000-000000000000
 	zoiko.io/identity-envelope v0.0.0
 )
 
 replace zoiko.io/identity-envelope => ../identity-envelope
+
+replace zoiko.io/eventing => ../eventing

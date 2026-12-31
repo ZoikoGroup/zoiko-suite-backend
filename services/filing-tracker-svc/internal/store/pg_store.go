@@ -42,7 +42,7 @@ const requirementCols = `filing_id, tenant_id, legal_entity_id, jurisdiction_id,
 	       submitted_at, submitted_by, confirmation_reference, confirmed_at,
 	       rejection_reason, notes, created_by, created_at, updated_at,
 	       source_type, source_ref, submission_evidence_ref, confirmed_by,
-	       confirmation_evidence_ref, rejected_at, rejected_by, rejection_evidence_ref`
+	       confirmation_evidence_ref, rejected_at, rejected_by, rejection_evidence_ref, row_version`
 
 func scanRequirement(row pgx.Row) (*domain.FilingRequirement, error) {
 	var f domain.FilingRequirement
@@ -53,7 +53,7 @@ func scanRequirement(row pgx.Row) (*domain.FilingRequirement, error) {
 		&f.SubmittedAt, &f.SubmittedBy, &f.ConfirmationReference, &f.ConfirmedAt,
 		&f.RejectionReason, &f.Notes, &f.CreatedBy, &f.CreatedAt, &f.UpdatedAt,
 		&f.SourceType, &f.SourceRef, &f.SubmissionEvidenceRef, &f.ConfirmedBy,
-		&f.ConfirmationEvidenceRef, &f.RejectedAt, &f.RejectedBy, &f.RejectionEvidenceRef,
+		&f.ConfirmationEvidenceRef, &f.RejectedAt, &f.RejectedBy, &f.RejectionEvidenceRef, &f.RowVersion,
 	); err != nil {
 		return nil, err
 	}
@@ -87,10 +87,19 @@ type Store interface {
 
 type PgStore struct {
 	pool *pgxpool.Pool
+	// verifier fetches the vault object behind evidence and recomputes its digest. Nil means NOT_CONNECTED: evidence
+	// can then never be marked VERIFIED (ZS-LEG-DEC-055 S8).
+	verifier domain.ObjectVerifier
 }
 
 func NewPgStore(pool *pgxpool.Pool) *PgStore {
 	return &PgStore{pool: pool}
+}
+
+// WithObjectVerifier wires the vault object verifier. Only a real vault client belongs here.
+func (s *PgStore) WithObjectVerifier(v domain.ObjectVerifier) *PgStore {
+	s.verifier = v
+	return s
 }
 
 func (s *PgStore) setRLS(ctx context.Context, tx pgx.Tx) error {
@@ -106,15 +115,30 @@ func (s *PgStore) setRLS(ctx context.Context, tx pgx.Tx) error {
 // caller's transaction.
 func enqueue(ctx context.Context, tx pgx.Tx, eventType string, f *domain.FilingRequirement, meta EventMeta) error {
 	id := uuid.NewString()
+	// A10: the version is read back inside the transaction, after the write, so it is the one this event describes.
+	var rv *int64
+	var v int64
+	if err := tx.QueryRow(ctx, `SELECT row_version FROM filing_requirements WHERE filing_id=$1`, f.FilingID).Scan(&v); err == nil {
+		rv = &v
+	}
+	var evidence string
+	switch {
+	case f.RejectionEvidenceRef != nil && *f.RejectionEvidenceRef != "" && eventType == "filing.rejected":
+		evidence = *f.RejectionEvidenceRef
+	case f.ConfirmationEvidenceRef != nil && *f.ConfirmationEvidenceRef != "" && eventType == "filing.confirmed":
+		evidence = *f.ConfirmationEvidenceRef
+	case f.SubmissionEvidenceRef != nil && *f.SubmissionEvidenceRef != "" && eventType == "filing.submitted":
+		evidence = *f.SubmissionEvidenceRef
+	}
 	envelope := events.BuildEvent(events.PublishParams{
 		EventType: eventType, FilingID: f.FilingID, TenantID: f.TenantID,
 		LegalEntityID: f.LegalEntityID, Jurisdiction: f.JurisdictionID, ActorID: meta.ActorID,
 		CorrelationID: meta.CorrelationID, Payload: f,
-	}, id, time.Now())
+	}, id, time.Now()).WithLegal(events.NewLegalFacts(rv, evidence))
 	return outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "filing_requirement", AggregateID: f.FilingID,
 		EventType: eventType, TenantID: f.TenantID, LegalEntityID: f.LegalEntityID,
-		ActorID: meta.ActorID, CorrelationID: meta.CorrelationID, Payload: envelope,
+		ActorID: meta.ActorID, CorrelationID: meta.CorrelationID, Payload: events.Canonical(envelope),
 	})
 }
 
@@ -238,12 +262,15 @@ func (s *PgStore) Update(ctx context.Context, f *domain.FilingRequirement, meta 
 	}
 	f.UpdatedAt = time.Now().UTC()
 
-	_, err = tx.Exec(ctx, `
+	if _, err := lockFilingVersion(ctx, tx, f.FilingID); err != nil {
+		return err
+	}
+	err = tx.QueryRow(ctx, `
 		UPDATE filing_requirements
 		SET status=$1, notes=$2, updated_at=$3
-		WHERE filing_id=$4`,
+		WHERE filing_id=$4 RETURNING row_version`,
 		string(f.Status), f.Notes, f.UpdatedAt, f.FilingID,
-	)
+	).Scan(&f.RowVersion)
 	if err != nil {
 		return fmt.Errorf("update filing requirement: %w", err)
 	}
@@ -272,6 +299,9 @@ func (s *PgStore) Submit(ctx context.Context, id string, req *domain.SubmitFilin
 		}
 		return nil, err
 	}
+	if err := checkExpectedVersion(ctx, f.RowVersion); err != nil {
+		return nil, err
+	}
 	if f.Status == domain.StatusSubmitted || f.Status == domain.StatusConfirmed {
 		return nil, domain.ErrAlreadySubmitted
 	}
@@ -290,14 +320,14 @@ func (s *PgStore) Submit(ctx context.Context, id string, req *domain.SubmitFilin
 	}
 	f.UpdatedAt = now
 
-	_, err = tx.Exec(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE filing_requirements
 		SET status=$1, submission_reference=$2, submitted_at=$3, submitted_by=$4, notes=$5, updated_at=$6,
 		    submission_evidence_ref=$8, rejection_reason='', rejected_at=NULL, rejected_by=NULL, rejection_evidence_ref=NULL
-		WHERE filing_id=$7`,
+		WHERE filing_id=$7 RETURNING row_version`,
 		string(f.Status), f.SubmissionReference, f.SubmittedAt, f.SubmittedBy, f.Notes, f.UpdatedAt, id,
 		f.SubmissionEvidenceRef,
-	)
+	).Scan(&f.RowVersion)
 	if err != nil {
 		return nil, fmt.Errorf("submit filing requirement: %w", err)
 	}
@@ -335,10 +365,14 @@ func (s *PgStore) Confirm(ctx context.Context, id string, req *domain.ConfirmFil
 	// principal submits and confirms concurrently.
 	var current string
 	var submittedBy *string
-	if err := tx.QueryRow(ctx, `SELECT status, submitted_by FROM filing_requirements WHERE filing_id=$1 FOR UPDATE`, id).Scan(&current, &submittedBy); err != nil {
+	var version int64
+	if err := tx.QueryRow(ctx, `SELECT status, submitted_by, row_version FROM filing_requirements WHERE filing_id=$1 FOR UPDATE`, id).Scan(&current, &submittedBy, &version); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrRequirementNotFound
 		}
+		return nil, err
+	}
+	if err := checkExpectedVersion(ctx, version); err != nil {
 		return nil, err
 	}
 	switch domain.FilingStatus(current) {
@@ -367,14 +401,14 @@ func (s *PgStore) Confirm(ctx context.Context, id string, req *domain.ConfirmFil
 	}
 	f.UpdatedAt = now
 
-	_, err = tx.Exec(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE filing_requirements
 		SET status=$1, confirmation_reference=$2, confirmed_at=$3, notes=$4, updated_at=$5,
 		    confirmed_by=$7, confirmation_evidence_ref=$8
-		WHERE filing_id=$6`,
+		WHERE filing_id=$6 RETURNING row_version`,
 		string(f.Status), f.ConfirmationReference, f.ConfirmedAt, f.Notes, f.UpdatedAt, id,
 		f.ConfirmedBy, f.ConfirmationEvidenceRef,
-	)
+	).Scan(&f.RowVersion)
 	if err != nil {
 		return nil, fmt.Errorf("confirm filing requirement: %w", err)
 	}
@@ -407,6 +441,9 @@ func (s *PgStore) Reject(ctx context.Context, id string, req *domain.RejectFilin
 		}
 		return nil, err
 	}
+	if err := checkExpectedVersion(ctx, f.RowVersion); err != nil {
+		return nil, err
+	}
 	if f.Status != domain.StatusSubmitted {
 		return nil, domain.ErrNotSubmittedForRejection
 	}
@@ -426,14 +463,14 @@ func (s *PgStore) Reject(ctx context.Context, id string, req *domain.RejectFilin
 	}
 	f.UpdatedAt = now
 
-	_, err = tx.Exec(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE filing_requirements
 		SET status=$1, rejection_reason=$2, rejected_at=$3, rejected_by=$4, rejection_evidence_ref=$5,
 		    notes=$6, updated_at=$7
-		WHERE filing_id=$8`,
+		WHERE filing_id=$8 RETURNING row_version`,
 		string(f.Status), f.RejectionReason, f.RejectedAt, f.RejectedBy, f.RejectionEvidenceRef,
 		f.Notes, f.UpdatedAt, id,
-	)
+	).Scan(&f.RowVersion)
 	if err != nil {
 		return nil, fmt.Errorf("reject filing requirement: %w", err)
 	}
@@ -470,12 +507,15 @@ func (s *PgStore) MarkOverdue(ctx context.Context, id, todayStr string, meta Eve
 		return nil, err
 	}
 
-	_, err = tx.Exec(ctx, `
+	if _, err := lockFilingVersion(ctx, tx, id); err != nil {
+		return nil, err
+	}
+	err = tx.QueryRow(ctx, `
 		UPDATE filing_requirements
 		SET status=$1, updated_at=$2
-		WHERE filing_id=$3`,
+		WHERE filing_id=$3 RETURNING row_version`,
 		string(f.Status), f.UpdatedAt, id,
-	)
+	).Scan(&f.RowVersion)
 	if err != nil {
 		return nil, fmt.Errorf("mark filing overdue: %w", err)
 	}

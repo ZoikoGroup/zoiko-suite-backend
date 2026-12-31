@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/events"
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 )
 
@@ -25,6 +26,7 @@ type dueContract struct{ tenantID, contractID string }
 // contract's tenant, re-checks the row under FOR UPDATE (so a renewal or
 // termination that landed in between wins), and enqueues contract.expired there.
 func (s *PgStore) ExpireDueContracts(ctx context.Context, now time.Time, limit int) (int, error) {
+	ctx = events.WithSweepRun(ctx) // one system-originated correlation id for every event of this run
 	today := now.UTC().Format("2006-01-02")
 	var due []dueContract
 	if err := func() error {
@@ -40,6 +42,8 @@ func (s *PgStore) ExpireDueContracts(ctx context.Context, now time.Time, limit i
 			SELECT tenant_id, contract_id FROM contracts
 			 WHERE status = 'EFFECTIVE' AND auto_renew = false
 			   AND effective_to IS NOT NULL AND effective_to < $1::date
+			   AND NOT EXISTS (SELECT 1 FROM legal_matters m WHERE m.tenant_id = contracts.tenant_id AND m.contract_id = contracts.contract_id
+			                    AND m.status NOT IN ('CLOSED','ARCHIVED'))
 			 ORDER BY effective_to LIMIT $2`, today, limit)
 		if err != nil {
 			return err
@@ -91,6 +95,12 @@ func (s *PgStore) expireOne(ctx context.Context, contractID, today string) (bool
 	if c.Status != domain.ContractStatusEffective || c.AutoRenew || c.EffectiveTo == nil || *c.EffectiveTo >= today {
 		return false, nil // renewed, terminated or changed since the scan
 	}
+	// A contract named by a live legal matter is under dispute or hold: its status is left as it is.
+	if open, err := hasOpenMatter(ctx, tx, c.TenantID, contractID); err != nil {
+		return false, err
+	} else if open {
+		return false, nil
+	}
 
 	now := time.Now().UTC()
 	c.Status = domain.ContractStatusExpired
@@ -103,7 +113,7 @@ func (s *PgStore) expireOne(ctx context.Context, contractID, today string) (bool
 	); err != nil {
 		return false, err
 	}
-	a := Audit{ActorID: ExpirySystemActor}
+	a := Audit{ActorID: ExpirySystemActor, CorrelationID: events.SweepCorrelationFrom(ctx)}
 	if err := s.snapshotVersion(ctx, tx, c, "Contract expired: end date "+*c.EffectiveTo+" passed"); err != nil {
 		return false, err
 	}

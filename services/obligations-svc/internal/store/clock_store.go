@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"zoiko.io/obligations-svc/internal/domain"
+	"zoiko.io/obligations-svc/internal/events"
 )
 
 // System actors.
@@ -158,6 +159,13 @@ func storeErr(err error) error {
 // insertClockEventTx writes a clock event with the R-001 s10.3 envelope
 // fields to the outbox, in the caller's transaction.
 func insertClockEventTx(ctx context.Context, tx pgx.Tx, c *domain.Clock, eventType, actor, correlationID, causationID string, payload map[string]any) error {
+	v := int64(c.RowVersion)
+	return insertClockEventAtVersionTx(ctx, tx, c, &v, eventType, actor, correlationID, causationID, payload)
+}
+
+// insertClockEventAtVersionTx is insertClockEventTx with the clock row_version the event describes (A10): nil when
+// the clock value passed was read before the write that this event follows, so no version is stated rather than a stale one.
+func insertClockEventAtVersionTx(ctx context.Context, tx pgx.Tx, c *domain.Clock, rowVersion *int64, eventType, actor, correlationID, causationID string, payload map[string]any) error {
 	if payload == nil {
 		payload = map[string]any{}
 	}
@@ -210,7 +218,7 @@ func insertClockEventTx(ctx context.Context, tx pgx.Tx, c *domain.Clock, eventTy
 		"payload_hash":           "sha256:" + hex.EncodeToString(sum[:]),
 		"payload":                json.RawMessage(rawPayload),
 	}
-	raw, err := json.Marshal(env)
+	raw, err := json.Marshal(events.Canonical(events.WithLegal(env, events.LegalFacts{AggregateID: c.ClockID, RowVersion: rowVersion})))
 	if err != nil {
 		return fmt.Errorf("event %q: marshal envelope: %w", eventType, err)
 	}
@@ -1024,7 +1032,7 @@ func (s *PgStore) FireMilestone(ctx context.Context, item WorkItem, now time.Tim
 			detail["milestone_id"] = m.MilestoneID
 			detail["kind"] = m.Kind
 			detail["clock_state"] = string(c.StoredState)
-			return insertClockEventTx(ctx, tx, c, "obligation.escalated", ActorEscalation, corr, "", detail)
+			return insertClockEventAtVersionTx(ctx, tx, c, nil, "obligation.escalated", ActorEscalation, corr, "", detail)
 		}
 		switch m.Action {
 		case domain.ActionMarkDueSoon:

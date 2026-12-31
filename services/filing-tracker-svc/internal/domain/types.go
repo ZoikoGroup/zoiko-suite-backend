@@ -71,6 +71,8 @@ type FilingRequirement struct {
 	CreatedBy             string       `json:"created_by"`
 	CreatedAt             time.Time    `json:"created_at"`
 	UpdatedAt             time.Time    `json:"updated_at"`
+	// RowVersion is raised by one on every change; see Permit.RowVersion.
+	RowVersion int64 `json:"row_version"`
 
 	// SourceType and SourceRef name the business object the filing reports
 	// on (PAYROLL_RUN + run id). Both or neither.

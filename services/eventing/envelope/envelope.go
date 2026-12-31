@@ -136,6 +136,9 @@ type Spec struct {
 	// OmitLegacyFields drops the pre-standard field names. Leave false until
 	// every consumer of the producer's topic reads the canonical names.
 	OmitLegacyFields bool
+
+	// Legal is the optional A10 legal-event context (see legal.go). Nil renders exactly as before.
+	Legal *LegalContext
 }
 
 // Envelope is a validated, immutable event ready for the outbox.
@@ -164,6 +167,7 @@ type Envelope struct {
 	PayloadHash      string
 	TraceParent      string
 	Data             json.RawMessage
+	Legal            *LegalContext
 
 	service    string
 	legacyType string
@@ -224,6 +228,11 @@ func New(s Spec) (*Envelope, error) {
 	if s.Data == nil {
 		return nil, invalid("data is required")
 	}
+	if s.Legal != nil {
+		if err := s.Legal.validate(s); err != nil {
+			return nil, err
+		}
+	}
 
 	data, err := json.Marshal(s.Data)
 	if err != nil {
@@ -282,6 +291,7 @@ func New(s Spec) (*Envelope, error) {
 		PayloadHash:      PayloadHash(data),
 		TraceParent:      s.TraceParent,
 		Data:             data,
+		Legal:            s.Legal,
 		service:          s.Service,
 		legacyType:       legacyType,
 		legacy:           !s.OmitLegacyFields,
@@ -337,6 +347,9 @@ type wire struct {
 	PayloadHash      string     `json:"payloadhash"`
 	TraceParent      string     `json:"traceparent,omitempty"`
 
+	// A10 legal context: nil (and so absent) unless the producer sets Spec.Legal.
+	*legalWire
+
 	// Legacy names, present only while Spec.OmitLegacyFields is false. These
 	// are the names the estate's consumers parse today (audit-event-store,
 	// workflow-history, search-indexer, financial-close, bank-reconciliation,
@@ -385,6 +398,14 @@ func (e *Envelope) MarshalJSON() ([]byte, error) {
 		PayloadHash:      e.PayloadHash,
 		TraceParent:      e.TraceParent,
 		Data:             e.Data,
+	}
+	if l := e.Legal; l != nil {
+		w.legalWire = &legalWire{
+			AggregateRowVersion: l.AggregateRowVersion, EffectiveAtState: l.EffectiveAtState,
+			JurisdictionState: l.JurisdictionState, ProfileVersion: l.ProfileVersion, PackVersion: l.PackVersion,
+			ProfileState: l.ProfileState, EvidenceRef: l.EvidenceRef, EvidenceState: l.EvidenceState,
+			NonEvidentiaryReason: l.NonEvidentiaryReason,
+		}
 	}
 	if e.legacy {
 		w.LegacyEventID = e.ID

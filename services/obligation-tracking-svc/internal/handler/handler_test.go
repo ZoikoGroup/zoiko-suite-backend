@@ -236,7 +236,8 @@ func (s *stubAuthzClient) CheckAllowed(_ context.Context, _, _, _ string) error 
 
 func newTestHandler() *Handler {
 	logger, _ := zap.NewDevelopment()
-	return New(newStubStore(), &stubAuthzClient{}, logger)
+	// Production wires the PostgreSQL containment store and a nil guard refuses (default deny); the legacy tests assume nothing is contained.
+	return New(newStubStore(), &stubAuthzClient{}, logger).WithContainmentGuard(allowGuard{})
 }
 
 func buildRequest(method, path string, body interface{}) *http.Request {

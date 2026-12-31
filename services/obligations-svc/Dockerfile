@@ -3,6 +3,7 @@
 #
 #   docker build -f services/obligations-svc/Dockerfile .
 #
+# go.mod also replaces zoiko.io/eventing with ../eventing (the shared event envelope).
 # go.mod replaces zoiko.io/identity-envelope with the sibling module
 # ../identity-envelope, so the build must see both. Until 21 Oct 2026 this
 # Dockerfile copied prebuilt, gitignored `server` and `healthcheck` binaries
@@ -18,6 +19,7 @@ WORKDIR /src/services/obligations-svc
 
 COPY services/obligations-svc/go.mod services/obligations-svc/go.sum ./
 COPY services/identity-envelope/ /src/services/identity-envelope/
+COPY services/eventing/ /src/services/eventing/
 RUN go mod download
 
 COPY services/obligations-svc/ ./

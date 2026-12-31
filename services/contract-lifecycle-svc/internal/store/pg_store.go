@@ -23,6 +23,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -142,6 +143,10 @@ func (s *PgStore) emit(ctx context.Context, tx pgx.Tx, eventType string, c *doma
 		return fmt.Errorf("emit %s: actor is required", eventType)
 	}
 	id := uuid.NewString()
+	rv, rvErr := eventRowVersion(ctx, tx, "contracts", "contract_id", c.ContractID, c.TenantID)
+	if rvErr != nil {
+		return fmt.Errorf("emit event row version: %w", rvErr)
+	}
 	_, err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id,
 		AggregateType: "contract",
@@ -151,11 +156,11 @@ func (s *PgStore) emit(ctx context.Context, tx pgx.Tx, eventType string, c *doma
 		LegalEntityID: c.LegalEntityID,
 		ActorID:       a.ActorID,
 		CorrelationID: a.CorrelationID,
-		Payload: events.NewEvent(id, events.PublishParams{
-			EventType: eventType, ContractID: c.ContractID, TenantID: c.TenantID,
+		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
+			AggregateRowVersion: rv, EventType: eventType, ContractID: c.ContractID, TenantID: c.TenantID,
 			LegalEntityID: c.LegalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 			Payload: c,
-		}),
+		})),
 	})
 	if err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)
@@ -182,10 +187,12 @@ func (s *PgStore) snapshotVersion(ctx context.Context, tx pgx.Tx, c *domain.Cont
 	_, err := tx.Exec(ctx, `
 		INSERT INTO contract_versions
 			(version_id, contract_id, tenant_id, version_number, status, title, description,
-			 effective_from, effective_to, change_summary, created_by, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+			 effective_from, effective_to, change_summary, created_by, created_at,
+			 counterparty_name, currency, total_value, jurisdiction, template_id, document_hash, content_captured)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NULLIF($16,''),NULLIF($17,''),$18,true)`,
 		v.VersionID, v.ContractID, v.TenantID, v.VersionNumber, string(v.Status), v.Title,
 		v.Description, v.EffectiveFrom, v.EffectiveTo, v.ChangeSummary, v.CreatedBy, v.CreatedAt,
+		c.CounterpartyName, c.Currency, c.TotalValue, c.Jurisdiction, c.TemplateID, c.DocumentHash,
 	)
 	return err
 }
@@ -212,6 +219,7 @@ func (s *PgStore) CreateContract(ctx context.Context, c *domain.Contract, a Audi
 		c.Status = domain.ContractStatusDraft
 	}
 	c.Version = 1
+	c.RowVersion = 1
 
 	if c.SignatureStatus == "" {
 		c.SignatureStatus = domain.SignatureStatusNotRequested
@@ -232,6 +240,9 @@ func (s *PgStore) CreateContract(ctx context.Context, c *domain.Contract, a Audi
 	)
 	if err != nil {
 		return fmt.Errorf("insert contract: %w", err)
+	}
+	if err := insertProfileTx(ctx, tx, c); err != nil {
+		return fmt.Errorf("insert jurisdiction profile: %w", err)
 	}
 
 	if err := s.snapshotVersion(ctx, tx, c, "Initial draft"); err != nil {
@@ -266,7 +277,7 @@ func (s *PgStore) GetContract(ctx context.Context, id string) (*domain.Contract,
 		       terminated_at, terminated_by, termination_note,
 		       currency, total_value, document_vault_id, governance_decision_id, created_by, created_at, updated_at,
 		       execution_recorded_by,
-		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days
+		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days, row_version
 		FROM contracts WHERE contract_id = $1 AND tenant_id = $2`,
 		id, middleware.GetTenantID(ctx),
 	).Scan(
@@ -278,7 +289,7 @@ func (s *PgStore) GetContract(ctx context.Context, id string) (*domain.Contract,
 		&c.TerminatedAt, &c.TerminatedBy, &c.TerminationNote,
 		&c.Currency, &c.TotalValue, &c.DocumentVaultID, &c.GovernanceDecisionID, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
 		&c.ExecutionRecordedBy,
-		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays,
+		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays, &c.RowVersion,
 	)
 	if err != nil {
 		if errorsIs(err, pgx.ErrNoRows) {
@@ -333,7 +344,7 @@ func (s *PgStore) ListContracts(ctx context.Context, f domain.ContractFilter) ([
 		       terminated_at, terminated_by, termination_note,
 		       currency, total_value, document_vault_id, governance_decision_id, created_by, created_at, updated_at,
 		       execution_recorded_by,
-		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days
+		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days, row_version
 		FROM contracts c
 		WHERE `+where+fmt.Sprintf(`
 		ORDER BY c.created_at DESC, c.contract_id
@@ -358,7 +369,7 @@ func (s *PgStore) ListContracts(ctx context.Context, f domain.ContractFilter) ([
 			&c.TerminatedAt, &c.TerminatedBy, &c.TerminationNote,
 			&c.Currency, &c.TotalValue, &c.DocumentVaultID, &c.GovernanceDecisionID, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
 			&c.ExecutionRecordedBy,
-		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays,
+		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays, &c.RowVersion,
 		); err != nil {
 			return nil, 0, err
 		}
@@ -391,13 +402,17 @@ func (s *PgStore) UpdateContract(ctx context.Context, c *domain.Contract, change
 	}
 
 	var currentStatus string
+	var currentRowVersion int64
 	if err := tx.QueryRow(ctx,
-		`SELECT status FROM contracts WHERE contract_id=$1 AND tenant_id=$2 FOR UPDATE`,
+		`SELECT status, row_version FROM contracts WHERE contract_id=$1 AND tenant_id=$2 FOR UPDATE`,
 		c.ContractID, middleware.GetTenantID(ctx),
-	).Scan(&currentStatus); err != nil {
+	).Scan(&currentStatus, &currentRowVersion); err != nil {
 		if errorsIs(err, pgx.ErrNoRows) {
 			return domain.ErrContractNotFound
 		}
+		return err
+	}
+	if err := checkExpectedVersion(ctx, currentRowVersion); err != nil {
 		return err
 	}
 	if domain.ContractStatus(currentStatus) != domain.ContractStatusDraft && domain.ContractStatus(currentStatus) != domain.ContractStatusReview {
@@ -422,6 +437,9 @@ func (s *PgStore) UpdateContract(ctx context.Context, c *domain.Contract, change
 	if err != nil {
 		return fmt.Errorf("update contract: %w", err)
 	}
+	if err := updateProfileTx(ctx, tx, c); err != nil {
+		return fmt.Errorf("update jurisdiction profile: %w", err)
+	}
 
 	if err := s.snapshotVersion(ctx, tx, c, changeSummary); err != nil {
 		return fmt.Errorf("snapshot version: %w", err)
@@ -430,7 +448,7 @@ func (s *PgStore) UpdateContract(ctx context.Context, c *domain.Contract, change
 		return err
 	}
 
-	return tx.Commit(ctx)
+	return s.commitContract(ctx, tx, c)
 }
 
 // lockContract reads a contract FOR UPDATE inside an open transaction — the
@@ -448,7 +466,7 @@ func (s *PgStore) lockContract(ctx context.Context, tx pgx.Tx, id string) (*doma
 		       terminated_at, terminated_by, termination_note,
 		       currency, total_value, document_vault_id, governance_decision_id, created_by, created_at, updated_at,
 		       execution_recorded_by,
-		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days
+		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days, row_version
 		FROM contracts WHERE contract_id = $1 AND tenant_id = $2 FOR UPDATE`,
 		id, middleware.GetTenantID(ctx),
 	).Scan(
@@ -460,12 +478,15 @@ func (s *PgStore) lockContract(ctx context.Context, tx pgx.Tx, id string) (*doma
 		&c.TerminatedAt, &c.TerminatedBy, &c.TerminationNote,
 		&c.Currency, &c.TotalValue, &c.DocumentVaultID, &c.GovernanceDecisionID, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
 		&c.ExecutionRecordedBy,
-		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays,
+		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays, &c.RowVersion,
 	)
 	if err != nil {
 		if errorsIs(err, pgx.ErrNoRows) {
 			return nil, domain.ErrContractNotFound
 		}
+		return nil, err
+	}
+	if err := checkExpectedVersion(ctx, c.RowVersion); err != nil {
 		return nil, err
 	}
 	c.ContractType = domain.ContractType(ctype)
@@ -510,7 +531,10 @@ func (s *PgStore) SubmitReview(ctx context.Context, id string, a Audit) (*domain
 	if err := s.emit(ctx, tx, "contract.submitted_for_review", c, a); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.trail(ctx, tx, c, domain.TrailSubmitted, a, "", "", ""); err != nil {
+		return nil, err
+	}
+	if err := s.commitContract(ctx, tx, c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -522,6 +546,16 @@ func (s *PgStore) SubmitReview(ctx context.Context, id string, a Audit) (*domain
 // principal who submitted the contract for review may not be the one who
 // approves it.
 func (s *PgStore) ApproveContract(ctx context.Context, id, governanceDecisionID string, a Audit) (*domain.Contract, error) {
+	return s.ApproveContractSealed(ctx, id, governanceDecisionID, "", "", a)
+}
+
+// ApproveContractSealed is ApproveContract that also seals the digest of the final document (and where it is
+// held) at approval. Execution later must present the same digest, or the approval is invalidated. An empty
+// digest seals nothing, which leaves the contract with no digest to compare against.
+//
+// Approval is also refused while a policy-required review is not approved for this version, or while a linked
+// clause is not active or not found.
+func (s *PgStore) ApproveContractSealed(ctx context.Context, id, governanceDecisionID, vaultID, docHash string, a Audit) (*domain.Contract, error) {
 	approvedBy := a.ActorID
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -542,6 +576,19 @@ func (s *PgStore) ApproveContract(ctx context.Context, id, governanceDecisionID 
 	if c.SubmittedBy != nil && *c.SubmittedBy == approvedBy {
 		return nil, domain.ErrSelfApprovalNotAllowed
 	}
+	if err := jurisdictionGateTx(ctx, tx, c, domain.ActionApprove); err != nil {
+		return nil, err
+	}
+	if out, err := outstandingReviews(ctx, tx, c); err != nil {
+		return nil, err
+	} else if len(out) > 0 {
+		return nil, fmt.Errorf("%w: %s", domain.ErrReviewsOutstanding, strings.Join(out, ", "))
+	}
+	if n, err := unusableClauseLinks(ctx, tx, c); err != nil {
+		return nil, err
+	} else if n > 0 {
+		return nil, domain.ErrClauseNotUsable
+	}
 
 	now := time.Now().UTC()
 	c.Status = domain.ContractStatusApproved
@@ -560,13 +607,21 @@ func (s *PgStore) ApproveContract(ctx context.Context, id, governanceDecisionID 
 	); err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE contracts SET approved_document_hash=NULLIF($1,''), approved_document_vault_id=NULLIF($2,'')
+		WHERE contract_id=$3 AND tenant_id=$4`, docHash, vaultID, id, middleware.GetTenantID(ctx)); err != nil {
+		return nil, err
+	}
+	if err := s.trail(ctx, tx, c, domain.TrailApproved, a, governanceDecisionID, docHash, ""); err != nil {
+		return nil, err
+	}
 	if err := s.snapshotVersion(ctx, tx, c, "Contract approved"); err != nil {
 		return nil, err
 	}
 	if err := s.emit(ctx, tx, "contract.approved", c, a); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitContract(ctx, tx, c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -592,6 +647,9 @@ func (s *PgStore) SendForSignature(ctx context.Context, id string, a Audit) (*do
 	if c.Status != domain.ContractStatusApproved {
 		return nil, domain.ErrWrongLifecycleStatus
 	}
+	if err := jurisdictionGateTx(ctx, tx, c, domain.ActionSendForSignature); err != nil {
+		return nil, err
+	}
 
 	now := time.Now().UTC()
 	c.SignatureStatus = domain.SignatureStatusSent
@@ -608,7 +666,10 @@ func (s *PgStore) SendForSignature(ctx context.Context, id string, a Audit) (*do
 	if err := s.emit(ctx, tx, "contract.sent_for_signature", c, a); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.trail(ctx, tx, c, domain.TrailSentForSignature, a, "", "", ""); err != nil {
+		return nil, err
+	}
+	if err := s.commitContract(ctx, tx, c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -646,6 +707,15 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	if c.SignatureStatus != domain.SignatureStatusSent && c.SignatureStatus != domain.SignatureStatusPartiallySigned {
 		return nil, domain.ErrSignatureNotSent
 	}
+	if err := jurisdictionGateTx(ctx, tx, c, domain.ActionExecute); err != nil {
+		return nil, err
+	}
+	// Q11: no APPROVED execution policy for this contract type x jurisdiction x PROVIDER_ESIGN blocks verified
+	// execution, and a mandatory formality the provider path cannot evidence is never waived.
+	policy, err := providerPolicyGateTx(ctx, tx, c)
+	if err != nil {
+		return nil, err
+	}
 	// The execution gate's deviation check, repeated here under the contract row
 	// lock. The handler checks it too, to tell the caller why; this is the check
 	// that cannot be raced, because CreateDeviation and DecideDeviation lock the
@@ -656,6 +726,30 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	}
 	if blocking > 0 {
 		return nil, domain.ErrDeviationsUncleared
+	}
+
+	// The digest sealed at approval is what was approved for signature. If a document is presented that differs, the
+	// approval no longer covers it: invalidate it (and commit that) rather than execute something else.
+	var approvedHash *string
+	if err := tx.QueryRow(ctx, `SELECT approved_document_hash FROM contracts WHERE contract_id=$1 AND tenant_id=$2`,
+		id, middleware.GetTenantID(ctx)).Scan(&approvedHash); err != nil {
+		return nil, err
+	}
+	if approvedHash != nil {
+		presented := strings.ToLower(strings.TrimSpace(req.DocumentHash))
+		if presented == "" {
+			return nil, domain.ErrDocumentDigestRequired
+		}
+		if presented != *approvedHash {
+			reason := "document digest at execution (" + presented + ") differs from the approved digest (" + *approvedHash + ")"
+			if err := s.invalidateApprovalTx(ctx, tx, c, a, reason); err != nil {
+				return nil, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return nil, err
+			}
+			return nil, domain.ErrDocumentDigestChanged
+		}
 	}
 
 	now := time.Now().UTC()
@@ -687,6 +781,16 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	); err != nil {
 		return nil, err
 	}
+	provArts := []domain.EvidenceArtefact{}
+	if c.DocumentVaultID != nil && c.DocumentHash != nil {
+		provArts = append(provArts, domain.EvidenceArtefact{Ref: *c.DocumentVaultID, SHA256: *c.DocumentHash})
+	}
+	if err := insertExecutionRecordTx(ctx, tx, c, &domain.ExecutionRecord{
+		ExecutionMethod: domain.FormProviderESign, PolicyID: policy.PolicyID, PolicyKey: policy.PolicyKey, PolicyVersion: policy.PolicyVersion,
+		EvidenceArtefacts: provArts, RecordedBy: a.ActorID, RecordedAt: now,
+	}); err != nil {
+		return nil, fmt.Errorf("insert execution record: %w", err)
+	}
 	summary := "Contract executed and effective"
 	if req.SignatoryPrincipalID != "" {
 		summary += "; signatory " + req.SignatoryPrincipalID + " validated for CONTRACT_SIGN"
@@ -697,7 +801,14 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	if err := s.emit(ctx, tx, "contract.executed", c, a); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	docHash := ""
+	if c.DocumentHash != nil {
+		docHash = *c.DocumentHash
+	}
+	if err := s.trail(ctx, tx, c, domain.TrailExecuted, a, "", docHash, ""); err != nil {
+		return nil, err
+	}
+	if err := s.commitContract(ctx, tx, c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -768,7 +879,7 @@ func (s *PgStore) AmendContract(ctx context.Context, id string, req *domain.Amen
 	if err := s.emit(ctx, tx, eventType, c, a); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitContract(ctx, tx, c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -825,7 +936,7 @@ func (s *PgStore) RenewContract(ctx context.Context, id string, req *domain.Rene
 	if err := s.emit(ctx, tx, eventType, c, a); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitContract(ctx, tx, c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -889,7 +1000,7 @@ func (s *PgStore) TerminateContract(ctx context.Context, id string, req *domain.
 		return nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitContract(ctx, tx, c); err != nil {
 		return nil, err
 	}
 	return c, nil

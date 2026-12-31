@@ -116,6 +116,64 @@ func (r *Registry) Resolve(name string) (Adapter, error) {
 	return a, nil
 }
 
+// ErrOutcomeUnknown is what an adapter returns when it cannot tell whether the
+// provider acted (timeout, connection dropped after the request left). The caller
+// records the attempt UNKNOWN; it is never treated as a failure and never retried.
+var ErrOutcomeUnknown = errors.New("esignature provider outcome unknown")
+
+// ErrUnsupported means the adapter does not implement an optional operation.
+var ErrUnsupported = errors.New("esignature provider adapter does not support this operation")
+
+// Voider is implemented by adapters that can void an envelope at the provider.
+type Voider interface {
+	Void(ctx context.Context, req VoidRequest) error
+}
+
+// StateReporter is implemented by adapters that can report the provider's own
+// state of an envelope, including each signer's progress. It is separate from
+// StatusChecker, which answers only the envelope status string.
+type StateReporter interface {
+	ReportState(ctx context.Context, req StatusRequest) (StatusResult, error)
+}
+
+type VoidRequest struct {
+	TenantID    string
+	EnvelopeID  string
+	ExternalRef string
+	Reason      string
+}
+
+type StatusRequest struct {
+	TenantID    string
+	EnvelopeID  string
+	ExternalRef string
+}
+
+// SignerState is one signer's progress as the provider reports it.
+type SignerState struct {
+	Email string
+	State string // VIEWED | SIGNED | DECLINED
+}
+
+// StatusResult is the provider's own view. EnvelopeStatus is one of SENT, DELIVERED,
+// SIGNED, DECLINED, EXPIRED, VOIDED.
+type StatusResult struct {
+	EnvelopeStatus string
+	Signers        []SignerState
+}
+
+// IsUnknownOutcome classifies a provider error as "we cannot know what happened".
+func IsUnknownOutcome(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne interface{ Timeout() bool }
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // StatusChecker is implemented by adapters that can report an envelope's
 // current state at the provider. It returns one of the envelope statuses
 // (SENT, DELIVERED, SIGNED, VOIDED, or DECLINED), so a caller-supplied

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,6 +17,8 @@ import (
 
 	"zoiko.io/board-resolutions-svc/internal/authz"
 	"zoiko.io/board-resolutions-svc/internal/config"
+	"zoiko.io/board-resolutions-svc/internal/containment"
+	"zoiko.io/board-resolutions-svc/internal/domain"
 	svcenvelope "zoiko.io/board-resolutions-svc/internal/envelope"
 	"zoiko.io/board-resolutions-svc/internal/events"
 	"zoiko.io/board-resolutions-svc/internal/evidencereq"
@@ -24,6 +27,8 @@ import (
 	"zoiko.io/board-resolutions-svc/internal/idempotency"
 	"zoiko.io/board-resolutions-svc/internal/middleware"
 	"zoiko.io/board-resolutions-svc/internal/mtls"
+	"zoiko.io/board-resolutions-svc/internal/outbox"
+	"zoiko.io/board-resolutions-svc/internal/registerclient"
 	"zoiko.io/board-resolutions-svc/internal/store"
 	"zoiko.io/board-resolutions-svc/internal/telemetry"
 )
@@ -44,6 +49,12 @@ func main() {
 	if err != nil {
 		logger.Fatal("failed to load config", zap.Error(err))
 	}
+	events.SetResidencyRegion(cfg.EventResidencyRegion)
+	domain.SetRequireExpectedVersion(cfg.RequireExpectedVersion)
+	domain.SetRequireRegisterReferencedEntitlement(cfg.RequireRegisterReferencedEntitlement)
+	events.SetStrictPayload(cfg.EventStrictPayload)
+	logger.Info("legal event payload validation", zap.Bool("event_strict_payload", cfg.EventStrictPayload))
+	logger.Info("optimistic concurrency", zap.Bool("require_expected_version", cfg.RequireExpectedVersion))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -76,6 +87,34 @@ func main() {
 	publisher := events.NewKafkaPublisher(cfg.KafkaBrokers, cfg.KafkaEventsTopic, logger)
 	defer func() { _ = publisher.Close() }()
 
+	// Transactional outbox relay (P6): delivers the events each store write committed into outbox_events, retrying
+	// until Kafka accepts them (at-least-once; consumers de-duplicate on event_id / X-Event-ID). With no broker
+	// configured it is not started, so events wait in the table rather than being marked published and lost.
+	relayCtx, stopRelay := context.WithCancel(context.Background())
+	defer stopRelay()
+	if len(cfg.KafkaBrokers) > 0 {
+		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
+	} else {
+		logger.Warn("KAFKA_BROKERS is empty: the outbox relay is NOT running; events accumulate in outbox_events until a broker is configured")
+	}
+
+	// F6 (directive 083): alert, never release, when an ENGAGED containment switch passes its review deadline. Events go to
+	// the outbox, so the sweep runs even with no broker (they wait in the table). CONTAINMENT_OVERDUE_SWEEP_INTERVAL: Go
+	// duration, default 5m, "0" disables.
+	sweepEvery, err := overdueSweepInterval(os.Getenv("CONTAINMENT_OVERDUE_SWEEP_INTERVAL"))
+	if err != nil {
+		logger.Fatal("invalid CONTAINMENT_OVERDUE_SWEEP_INTERVAL", zap.Error(err))
+	}
+	// Q7: CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL (Go duration, 1h to 30d) repeats the overdue alert once per elapsed interval while
+	// a switch stays overdue. Unset (no default) announces once. It never releases or changes a switch.
+	repeatEvery, err := containment.ParseOverdueRepeatInterval(os.Getenv("CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL"))
+	if err != nil {
+		logger.Fatal("invalid CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL", zap.Error(err))
+	}
+	if sweepEvery > 0 {
+		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool).WithOverdueRepeatInterval(repeatEvery), sweepEvery, logger)
+	}
+
 	var authzClient *authz.Client
 	if cfg.AuthzMTLSEnabled {
 		mtlsHTTPClient, err := mtls.NewClientHTTPClient(ctx, cfg.MTLSManagementServiceURL, "board-resolutions-svc", platformScopeID)
@@ -89,7 +128,16 @@ func main() {
 	}
 	evidenceReqClient := evidencereq.NewClient(cfg.EvidenceReqURL).WithLogger(logger)
 
-	h := handler.New(pgStore, publisher, authzClient, evidenceReqClient, logger)
+	h := handler.New(pgStore, publisher, authzClient, evidenceReqClient, logger).
+		WithContainment(containment.NewStore(pool))
+
+	// Optional: the director/shareholder registers. Unset leaves roster-sync answering NOT_CONFIGURED.
+	if cfg.CorporateActionsURL != "" {
+		h.WithRegister(registerclient.NewClient(cfg.CorporateActionsURL))
+		logger.Info("roster-sync enabled against corporate-actions-svc", zap.String("corporate_actions_url", cfg.CorporateActionsURL))
+	} else {
+		logger.Info("CORPORATE_ACTIONS_URL not set — roster-sync is NOT_CONFIGURED; asserted rosters stay UNVERIFIED")
+	}
 
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
@@ -103,7 +151,7 @@ func main() {
 	// handler so no request reaches business logic without a resolved tenant,
 	// actor, correlation and — on material writes — an idempotency key.
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
-	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
+	r.Use(envelopeMiddleware(svcenvelope.DefaultReporter()))
 
 	// Replay protection for material writes: a retried POST/PUT with the same
 	// Idempotency-Key gets the first answer instead of running twice. Placed after
@@ -114,6 +162,13 @@ func main() {
 	r.Get("/readyz", health.ReadyzHandler(pool))
 
 	handler.RegisterRoutes(r, h)
+
+	// Governed redrive of quarantined outbox events (S7): list, single requeue, scoped redrive, maker-checker for bulk.
+	redriveCfg, err := handler.RedriveConfigFromEnv()
+	if err != nil {
+		logger.Fatal("invalid outbox redrive configuration", zap.Error(err))
+	}
+	handler.RegisterOutboxRedriveRoutes(r, handler.NewOutboxRedriveHandler(authzClient, pgStore, logger, redriveCfg))
 
 	// ReadHeaderTimeout is the one that is easy to miss, and the reason all four
 	// are stated together. ReadTimeout bounds a whole request, so a client that
@@ -148,6 +203,7 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("server shutdown forced", zap.Error(err))
 	}
+	stopRelay()
 	pool.Close()
 	logger.Info("server stopped cleanly")
 }
@@ -168,4 +224,48 @@ func correlationIDMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Correlation-ID", r.Header.Get("X-Correlation-ID"))
 		next.ServeHTTP(w, r)
 	})
+}
+
+// overdueSweepInterval parses CONTAINMENT_OVERDUE_SWEEP_INTERVAL: empty is the 5 minute default, "0" disables the sweep,
+// anything else must be a positive Go duration.
+func overdueSweepInterval(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 5 * time.Minute, nil
+	}
+	if raw == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("want a positive duration such as 5m, or 0 to disable; got %q", raw)
+	}
+	return d, nil
+}
+
+// runContainmentOverdueSweep emits a review-overdue event for every ENGAGED containment switch (per-entity and tenant-wide)
+// past its review deadline, once at start and then every interval. It only alerts: an overdue switch keeps blocking until an
+// evidenced restore (D13). A failed pass is logged and retried on the next tick.
+func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, every time.Duration, logger *zap.Logger) {
+	pass := func() {
+		n, err := st.SweepOverdueReviews(ctx, time.Now(), 500)
+		if err != nil {
+			logger.Error("containment review-overdue sweep failed", zap.Error(err))
+			return
+		}
+		if n > 0 {
+			logger.Warn("containment switches past their review deadline (still blocking)", zap.Int("count", n))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
 }

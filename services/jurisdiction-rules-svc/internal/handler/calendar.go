@@ -31,6 +31,8 @@ func registerCalendarRoutes(r chi.Router, h *Handler) {
 	r.Get("/v1/calendars/{calendar_code}/versions/{version}", h.GetCalendarVersion)
 	r.Get("/v1/obligation-rules", h.ListObligationRules)
 	r.Get("/v1/obligation-rules/{obligation_rule_id}", h.GetObligationRule)
+	r.Post("/v1/obligation-rules/{obligation_rule_id}/deadline-evaluation", h.EvaluateDeadline)
+	r.Post("/v1/obligation-rules:resolve", h.ResolveObligationRule)
 
 	r.Post("/v1/admin/calendars", h.CreateCalendar)
 	r.Post("/v1/admin/calendars/{calendar_code}/versions", h.CreateCalendarVersion)
@@ -270,6 +272,13 @@ type CreateObligationRuleRequest struct {
 	CutoffApplies             bool    `json:"cutoff_applies"`
 	EscalationOwner           *string `json:"escalation_owner"`
 	EscalationSLAHours        *int    `json:"escalation_sla_hours"`
+	// DeadlineSpec, when present, makes this a schema-v2 rule: explicit BEFORE/AFTER
+	// direction, non-negative magnitude and every mandatory field (ADR-0001). The
+	// legacy offset, period_basis, anchor and adjustment fields must then be absent.
+	DeadlineSpec *domain.DeadlineSpec `json:"deadline_spec"`
+	// AnchorPrecision (DATE or DATETIME) states what kind of instant the anchor is; schema-v2 rules only, never defaulted.
+	// A v2 rule without it resolves as NOT_CONFIGURED for that field (POST /v1/obligation-rules:resolve).
+	AnchorPrecision string `json:"anchor_precision"`
 }
 
 // CreateObligationRule drafts the next version of an obligation rule.
@@ -282,9 +291,12 @@ func (h *Handler) CreateObligationRule(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if field := firstBlank(requiredField{"jurisdiction_id", req.JurisdictionID}, requiredField{"obligation_code", req.ObligationCode},
-		requiredField{"name", req.Name}, requiredField{"period_basis", req.PeriodBasis}, requiredField{"anchor", req.Anchor},
-		requiredField{"effective_from", req.EffectiveFrom}); field != "" {
+	required := []requiredField{{"jurisdiction_id", req.JurisdictionID}, {"obligation_code", req.ObligationCode},
+		{"name", req.Name}, {"effective_from", req.EffectiveFrom}}
+	if req.DeadlineSpec == nil {
+		required = append(required, requiredField{"period_basis", req.PeriodBasis}, requiredField{"anchor", req.Anchor})
+	}
+	if field := firstBlank(required...); field != "" {
 		writeMissingField(w, r, field)
 		return
 	}
@@ -298,7 +310,7 @@ func (h *Handler) CreateObligationRule(w http.ResponseWriter, r *http.Request) {
 		OffsetMonths: req.OffsetMonths, OffsetDays: req.OffsetDays, OffsetToMonthEnd: req.OffsetToMonthEnd, CalendarCode: req.CalendarCode,
 		EffectiveFrom: req.EffectiveFrom, EffectiveTo: req.EffectiveTo, ExtensionAllowed: req.ExtensionAllowed, MaxExtensionDays: req.MaxExtensionDays,
 		ExtensionRequiresEvidence: req.ExtensionRequiresEvidence, CutoffApplies: req.CutoffApplies, EscalationOwner: req.EscalationOwner,
-		EscalationSLAHours: req.EscalationSLAHours, CreatedBy: actor})
+		EscalationSLAHours: req.EscalationSLAHours, CreatedBy: actor, DeadlineSpec: req.DeadlineSpec, AnchorPrecision: req.AnchorPrecision})
 	if err != nil {
 		h.writeCalendarError(w, r, err, r.Header.Get("X-Correlation-ID"))
 		return

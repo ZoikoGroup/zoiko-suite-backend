@@ -13,7 +13,9 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/filing-tracker-svc/internal/authz"
+	"zoiko.io/filing-tracker-svc/internal/containment"
 	"zoiko.io/filing-tracker-svc/internal/domain"
+	"zoiko.io/filing-tracker-svc/internal/jurisdictions"
 	"zoiko.io/filing-tracker-svc/internal/middleware"
 	"zoiko.io/filing-tracker-svc/internal/store"
 )
@@ -61,6 +63,12 @@ type Handler struct {
 	// is country configuration, never decided here; empty accepts any type.
 	filingTypes map[string]bool
 	today       func() string
+	// contain and containGuard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
+	contain      *containment.API
+	tenantContain *containment.TenantAPI
+	containGuard containment.Guard
+	// jurisdictions answers jurisdiction code checks; nil leaves codes NOT_CHECKED.
+	jurisdictions jurisdictions.Checker
 }
 
 func New(st store.Store, az AuthzClient, logger *zap.Logger) *Handler {
@@ -143,15 +151,17 @@ func (h *Handler) checkAllowed(w http.ResponseWriter, r *http.Request, principal
 }
 
 func RegisterRoutes(r chi.Router, h *Handler) {
+	containment.Routes(r, h.contain)
+	containment.TenantRoutes(r, h.tenantContain)
 	r.Route("/v1/filing-tracker/requirements", func(r chi.Router) {
 		r.Post("/", h.Create)
 		r.Get("/", h.List)
 		r.Get("/{id}", h.GetByID)
-		r.Put("/{id}", h.Update)
-		r.Post("/{id}/submit", h.Submit)
-		r.Post("/{id}/confirm", h.Confirm)
-		r.Post("/{id}/reject", h.Reject)
-		r.Post("/{id}/mark-overdue", h.MarkOverdue)
+		r.Put("/{id}", withExpectedVersion(h.Update))
+		r.Post("/{id}/submit", withExpectedVersion(h.Submit))
+		r.Post("/{id}/confirm", withExpectedVersion(h.Confirm))
+		r.Post("/{id}/reject", withExpectedVersion(h.Reject))
+		r.Post("/{id}/mark-overdue", withExpectedVersion(h.MarkOverdue))
 	})
 }
 
@@ -324,6 +334,13 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.store.Update(r.Context(), existing, eventMeta(r, principalID)); err != nil {
+		if writeVersionConflict(w, err) {
+			return
+		}
+		if errors.Is(err, domain.ErrRequirementNotFound) {
+			writeError(w, http.StatusNotFound, "filing requirement not found")
+			return
+		}
 		h.logger.Error("update filing requirement failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "failed to update filing requirement")
 		return
@@ -378,6 +395,7 @@ func (h *Handler) Submit(w http.ResponseWriter, r *http.Request) {
 	f, err := h.store.Submit(r.Context(), id, &req, eventMeta(r, principalID))
 	if err != nil {
 		switch {
+		case writeVersionConflict(w, err):
 		case errors.Is(err, domain.ErrRequirementNotFound):
 			writeError(w, http.StatusNotFound, "filing requirement not found")
 		case errors.Is(err, domain.ErrAlreadySubmitted):
@@ -437,6 +455,7 @@ func (h *Handler) Confirm(w http.ResponseWriter, r *http.Request) {
 	f, err := h.store.Confirm(r.Context(), id, &req, eventMeta(r, principalID))
 	if err != nil {
 		switch {
+		case writeVersionConflict(w, err):
 		case errors.Is(err, domain.ErrRequirementNotFound):
 			writeError(w, http.StatusNotFound, "filing requirement not found")
 		case errors.Is(err, domain.ErrAlreadyConfirmed):
@@ -497,6 +516,7 @@ func (h *Handler) Reject(w http.ResponseWriter, r *http.Request) {
 	f, err := h.store.Reject(r.Context(), id, &req, eventMeta(r, principalID))
 	if err != nil {
 		switch {
+		case writeVersionConflict(w, err):
 		case errors.Is(err, domain.ErrRequirementNotFound):
 			writeError(w, http.StatusNotFound, "filing requirement not found")
 		case errors.Is(err, domain.ErrNotSubmittedForRejection):
@@ -544,6 +564,9 @@ func (h *Handler) MarkOverdue(w http.ResponseWriter, r *http.Request) {
 	todayStr := time.Now().Format("2006-01-02")
 	f, err := h.store.MarkOverdue(r.Context(), id, todayStr, eventMeta(r, principalID))
 	if err != nil {
+		if writeVersionConflict(w, err) {
+			return
+		}
 		if errors.Is(err, domain.ErrRequirementNotFound) {
 			writeError(w, http.StatusNotFound, "filing requirement not found")
 			return

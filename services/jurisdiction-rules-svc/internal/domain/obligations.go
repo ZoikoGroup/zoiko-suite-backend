@@ -150,6 +150,9 @@ type DueResult struct {
 	EscalationOwner       *string  `json:"escalation_owner,omitempty"`
 	EscalationSLAHrs      *int     `json:"escalation_sla_hours,omitempty"`
 	Explanation           []string `json:"explanation"`
+	// LegacyNegativeOffset flags a schema-v1 rule whose stored offset is negative.
+	// It is evaluated exactly as before (ADR-0001); the flag only makes it visible.
+	LegacyNegativeOffset bool `json:"legacy_negative_offset,omitempty"`
 }
 
 // OverdueAt reports whether the due instant has passed at now.
@@ -427,6 +430,10 @@ func CalculateDueDate(r ObligationRule, cals []CalendarVersion, f DueFacts) DueR
 	}
 	res.AnchorDate = anchor.Format(dateLayout)
 	step("anchor %s = %s", r.Anchor, res.AnchorDate)
+	if r.OffsetMonths < 0 || r.OffsetDays < 0 {
+		res.LegacyNegativeOffset = true
+		step("LEGACY: this schema-v1 rule has a negative offset; it is evaluated as stored and should be re-authored as a v2 BEFORE rule")
+	}
 
 	shifted := addMonths(anchor, r.OffsetMonths)
 	if r.OffsetToMonthEnd {

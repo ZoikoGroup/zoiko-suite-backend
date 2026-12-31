@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -20,8 +21,22 @@ import (
 // write surface on a statutory compliance register: anything that could reach
 // the port could raise an obligation, close one, or file against one.
 type Config struct {
-	Env  string
+	// EventResidencyRegion (EVENT_RESIDENCY_REGION) is the authoritative regional data-bearing context stamped on
+	// every event (ZS-EVENT-001 section 4). Required.
+	EventResidencyRegion string
+	// Tier is the kind of environment the allow-listed ENVIRONMENT (or ENV) names (see tier.go).
+	Tier Tier
 	Port int
+
+	// SplitActionsEnforced is LEGAL_SPLIT_ACTIONS_ENFORCED (ZS-LEG-DEC-083 E5). Unset or false: each split route enforces its
+	// legacy action as before. true: it enforces the distinct action instead (never both, never either). Any other value
+	// refuses startup.
+	SplitActionsEnforced bool
+
+	// EventStrictPayload is EVENT_STRICT_PAYLOAD (directive A10). Unset or false: a malformed legal event is only reported in the
+	// log and still delivered. true: it is not delivered and its outbox row is parked (status FAILED, MALFORMED_EVENT) for the
+	// governed redrive. Any other value refuses startup.
+	EventStrictPayload bool
 
 	DB DBConfig
 
@@ -42,6 +57,10 @@ type Config struct {
 	// tenant), fail-closed. Empty disables the check, which only ENV
 	// local/dev/test allows.
 	TenantRegistryURL string
+
+	// FilingTrackerURL is filing-tracker-svc's base URL: the LEG-10 permits register read by licence deadline
+	// evaluations. Empty leaves that connector NOT_CONFIGURED (no deadline is certified).
+	FilingTrackerURL string
 
 	// EvidenceRequirementsURL is evidence-requirements-svc's base URL. Called
 	// before CLOSED transition to verify evidence sufficiency (Doc 03 §8.6).
@@ -67,6 +86,11 @@ type Config struct {
 	// correction recalculates the clocks on the older version (OB-S8). Empty
 	// disables the consumer.
 	CalendarTopic string
+
+	// RegisterFeedTopics are the register services' event topics (zoiko.filing-tracker.events, zoiko.contract.events,
+	// zoiko.corporate-actions.events) the LEG-12 register feed consumes, comma separated. Empty disables the feed:
+	// register events then never reach the calendar.
+	RegisterFeedTopics []string
 
 	// ClockSweepInterval is how often the clock sweep persists computed
 	// moves and fires due milestones. Reads never wait for it (R-INV-26).
@@ -122,8 +146,28 @@ type KafkaConfig struct {
 
 // Load reads configuration from environment variables.
 func Load() (*Config, error) {
+	region := os.Getenv("EVENT_RESIDENCY_REGION")
+	if region == "" {
+		return nil, fmt.Errorf("EVENT_RESIDENCY_REGION is required")
+	}
+	// The environment is explicit and allow-listed. Unset or unknown refuses startup; it is never read as local.
+	tier, err := ResolveTier(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	split, err := parseStrictBool("LEGAL_SPLIT_ACTIONS_ENFORCED", os.Getenv("LEGAL_SPLIT_ACTIONS_ENFORCED"))
+	if err != nil {
+		return nil, err
+	}
+	strict, err := parseStrictBool("EVENT_STRICT_PAYLOAD", os.Getenv("EVENT_STRICT_PAYLOAD"))
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
-		Env: env("ENV", "local"),
+		SplitActionsEnforced: split,
+		EventStrictPayload:   strict,
+		EventResidencyRegion: region,
+		Tier:                 tier,
 		// 8088: 8080-8087 are already taken by every other Phase 1 service
 		// built so far — secret-vault-integration-svc claimed 8087 while this
 		// service was in flight on a separate branch — see services/README.md.
@@ -143,12 +187,14 @@ func Load() (*Config, error) {
 		},
 		JurisdictionRulesURL:      env("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8082"),
 		AuthZServiceURL:           env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		FilingTrackerURL:          os.Getenv("FILING_TRACKER_URL"),
 		TenantRegistryURL:         os.Getenv("TENANT_REGISTRY_URL"),
 		EvidenceRequirementsURL:   os.Getenv("EVIDENCE_REQUIREMENTS_URL"),
 		PolicyServiceURL:          os.Getenv("POLICY_SERVICE_URL"),
 		OTELExporterEndpoint:      env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 		WorkflowURL:               os.Getenv("WORKFLOW_SERVICE_URL"),
 		CalendarTopic:             os.Getenv("KAFKA_CALENDAR_TOPIC"),
+		RegisterFeedTopics:        splitList(os.Getenv("KAFKA_REGISTER_TOPICS")),
 		ClockSweepIntervalSeconds: envInt("CLOCK_SWEEP_INTERVAL_SECONDS", 60),
 		ServicePrincipal:          env("SERVICE_PRINCIPAL_ID", "svc-obligations"),
 		DecisionLogMTLSURL:        env("GOVERNANCE_DECISION_LOG_MTLS_URL", ""),
@@ -161,15 +207,9 @@ func Load() (*Config, error) {
 	}, nil
 }
 
-// LocalEnv reports whether Env names a developer tier, where a dependency
+// LocalEnv reports whether the environment is a developer tier (local, dev, development, test), where a dependency
 // may be left unconfigured.
-func (c *Config) LocalEnv() bool {
-	switch strings.ToLower(c.Env) {
-	case "local", "dev", "development", "test":
-		return true
-	}
-	return false
-}
+func (c *Config) LocalEnv() bool { return c.Tier == TierDeveloper }
 
 func env(key, def string) string {
 	if v := os.Getenv(key); v != "" {
@@ -188,4 +228,26 @@ func envInt(key string, def int) int {
 		return def
 	}
 	return n
+}
+
+// splitList splits a comma-separated list, dropping blanks.
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// parseStrictBool accepts only "", "true" or "false" ("" is false); anything else refuses startup.
+func parseStrictBool(name, v string) (bool, error) {
+	switch v {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s must be exactly true or false (or unset), got %q", name, v)
 }

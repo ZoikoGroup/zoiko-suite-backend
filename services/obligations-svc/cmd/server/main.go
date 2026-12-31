@@ -40,9 +40,11 @@ import (
 	svcenvelope "zoiko.io/obligations-svc/internal/envelope"
 	"zoiko.io/obligations-svc/internal/events"
 	"zoiko.io/obligations-svc/internal/evidencereq"
+	"zoiko.io/obligations-svc/internal/feed"
 	"zoiko.io/obligations-svc/internal/handler"
 	"zoiko.io/obligations-svc/internal/health"
 	"zoiko.io/obligations-svc/internal/jurisdiction"
+	"zoiko.io/obligations-svc/internal/legregister"
 	"zoiko.io/obligations-svc/internal/ledgermetrics"
 	svcmiddleware "zoiko.io/obligations-svc/internal/middleware"
 	"zoiko.io/obligations-svc/internal/outbox"
@@ -60,6 +62,8 @@ func main() {
 		_, _ = os.Stderr.WriteString("fatal: failed to load config: " + err.Error() + "\n")
 		os.Exit(1)
 	}
+	events.SetResidencyRegion(cfg.EventResidencyRegion)
+	events.SetStrictPayload(cfg.EventStrictPayload)
 
 	// ── 2. Logger ─────────────────────────────────────────────────────────────
 	log, err := zap.NewProduction()
@@ -68,6 +72,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer func() { _ = log.Sync() }()
+	log.Info("legal event payload validation", zap.Bool("event_strict_payload", cfg.EventStrictPayload))
 
 	log.Info("obligations-svc starting",
 		zap.Int("port", cfg.Port),
@@ -291,12 +296,45 @@ func main() {
 
 	h := handler.New(pgStore, jurisdictionValidator, authzClient, log).
 		WithRegistry(entityChecker).
+		WithSplitActions(cfg.SplitActionsEnforced).
 		WithEvidenceRequirementsClient(evidenceReqClient).
 		WithClocks(pgStore, calculator, workflow).
 		WithControlLinks(pgStore).
 		WithPolicyControls(policyControls)
 	handler.RegisterRoutes(r, h)
 	handler.RegisterApplicabilityRoutes(r, h)
+
+	// Governed redrive of parked (FAILED) event_outbox rows (Q16): list, single requeue, scoped redrive, maker-checker for
+	// bulk. The service's ungoverned "requeue every FAILED row" was removed; this is the only way back to the relay.
+	redriveCfg, err := handler.RedriveConfigFromEnv()
+	if err != nil {
+		log.Fatal("invalid outbox redrive configuration", zap.Error(err))
+	}
+	handler.RegisterOutboxRedriveRoutes(r, handler.NewOutboxRedriveHandler(authzClient, pgStore, log, redriveCfg))
+
+	// LEG-12 register feed: permit, IP and officer events reach the calendar only through a configured rule and a
+	// jurisdiction rule jurisdiction-rules-svc certifies; otherwise they leave a visible gap (migration 000019).
+	feedIntake := feed.New(pgStore, h.NewFeedEvaluator(cfg.ServicePrincipal), cfg.ServicePrincipal, log)
+	h.WithRegisterFeed(pgStore, feedIntake)
+	handler.RegisterRegisterFeedRoutes(r, h)
+
+	// LEG-12 licences: jurisdiction-rules-svc licences:evaluate answers are recorded with provenance (migration 000020).
+	// An empty JURISDICTION_RULES_URL leaves the connector NOT_CONFIGURED: the route answers 503, nothing is invented.
+	h.WithLicenceEvaluations(pgStore, jurisdiction.NewHTTPLicenceEvaluator(cfg.JurisdictionRulesURL, log))
+	// LEG-12 certified licence deadlines (migration 000021): LEG-10 permit facts + certified rule resolution + REF-10 calendar.
+	// An unset FILING_TRACKER_URL or JURISDICTION_RULES_URL leaves a connector NOT_CONFIGURED and no deadline is certified.
+	deadlineRules := jurisdiction.NewHTTPDeadlineRules(cfg.JurisdictionRulesURL, log)
+	h.WithLicenceDeadlines(pgStore, legregister.NewHTTP(cfg.FilingTrackerURL, log), deadlineRules, deadlineRules, nil)
+	if len(cfg.RegisterFeedTopics) > 0 {
+		feedReader := kafka.NewReader(kafka.ReaderConfig{
+			Brokers: cfg.Kafka.Brokers, GroupID: cfg.Kafka.GroupID + "-register-feed", GroupTopics: cfg.RegisterFeedTopics,
+			MinBytes: 1, MaxBytes: 10e6, MaxWait: time.Second,
+		})
+		go feedIntake.Run(clockCtx, feedReader)
+		log.Info("register feed consumer started", zap.Strings("topics", cfg.RegisterFeedTopics))
+	} else {
+		log.Warn("KAFKA_REGISTER_TOPICS unset: register events do not reach the obligation calendar (LEG-12 feed off)")
+	}
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────
 	healthH := health.New(pool, log)

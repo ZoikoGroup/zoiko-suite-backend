@@ -62,6 +62,7 @@ type Counterparty struct {
 	CreatedBy          string             `json:"created_by"`
 	CreatedAt          time.Time          `json:"created_at"`
 	UpdatedAt          time.Time          `json:"updated_at"`
+	RowVersion         int64              `json:"row_version"`
 }
 
 type CreateCounterpartyRequest struct {
@@ -92,9 +93,11 @@ type UpdateCounterpartyRequest struct {
 	Address            string             `json:"address,omitempty"`
 	EffectiveTo        *string            `json:"effective_to,omitempty"`
 	UpdatedBy          string             `json:"updated_by"`
+	ExpectedVersion    *int64             `json:"expected_version,omitempty"`
 }
 
 type UpdateComplianceStatusRequest struct {
 	ComplianceStatus string `json:"compliance_status"` // VERIFIED, PENDING, REJECTED
 	UpdatedBy        string `json:"updated_by"`
+	ExpectedVersion  *int64 `json:"expected_version,omitempty"`
 }

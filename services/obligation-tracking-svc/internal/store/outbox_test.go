@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sort"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
+	eventingenvelope "zoiko.io/eventing/envelope"
 
+	"zoiko.io/obligation-tracking-svc/internal/events"
 	"zoiko.io/obligation-tracking-svc/internal/domain"
 	"zoiko.io/obligation-tracking-svc/internal/middleware"
 	"zoiko.io/obligation-tracking-svc/internal/outbox"
@@ -83,12 +86,17 @@ func TestOutbox_EveryWriteEmitsItsEvent(t *testing.T) {
 		t.Fatalf("dispute: %v", err)
 	}
 	want := []string{"obligation.created", "obligation.updated", "obligation.validated", "obligation.activated",
-		"obligation.due", "obligation.in_progress", "obligation.disputed"}
-	if got := outboxTypes(t, pool, o.ObligationID); !equal(got, want) {
+		"obligation.due", "obligation.in_progress", "obligation.dispute_raised", "obligation.disputed"}
+	// the two dispute events share one transaction (one timestamp), so their order is not defined
+	got := outboxTypes(t, pool, o.ObligationID)
+	if n := len(got); n >= 2 {
+		sort.Strings(got[n-2:])
+	}
+	if !equal(got, want) {
 		t.Fatalf("events = %v, want %v", got, want)
 	}
 
-	// DISPUTED is final, so supersede is exercised on a second, live obligation.
+	// Supersede is exercised on a second, live obligation.
 	o2 := newObligation("le-us", "drafter-1")
 	if err := s.CreateObligation(ctx, o2); err != nil {
 		t.Fatalf("create second: %v", err)
@@ -272,6 +280,10 @@ func TestOutboxRelay_DeliversAndRetries(t *testing.T) {
 		t.Fatalf("attempts=%d unpublished=%d, want 1/1", attempts, unpublished)
 	}
 	pub.fail = false
+	// the retry is on a stored backoff schedule; bring it forward
+	if _, err := pool.Exec(context.Background(), `UPDATE outbox_events SET next_attempt_at = now() - interval '1 second' WHERE published_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
 	if n := relay.RelayOnce(context.Background()); n != 1 {
 		t.Fatalf("delivered %d, want 1", n)
 	}
@@ -327,5 +339,64 @@ func TestOutboxRLS_AsAppRole(t *testing.T) {
 		AggregateType: "obligation", AggregateID: "x", EventType: "Forged", TenantID: "tenant-b", Payload: map[string]string{},
 	}); err == nil {
 		t.Fatal("cross-tenant outbox insert was accepted")
+	}
+}
+
+// A10: a staged event carries the row version of the aggregate the write produced (the obligation for obligation events, the
+// dispute case for dispute events), the command's correlation as its cause, and explicit typed values where the service has
+// no source.
+func TestA10_StoredEventsCarryLegalContext(t *testing.T) {
+	events.SetResidencyRegion("test-region")
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+
+	o := newObligation("le-us", "drafter-1")
+	o.ExtractedByAI = true
+	if err := s.CreateObligation(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ValidateExtractedObligation(ctx, o.ObligationID, "checker-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Schedule(ctx, o.ObligationID, &domain.ScheduleObligationRequest{TriggerDescription: "x", CalculationMethod: "y"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Dispute(ctx, o.ObligationID, &domain.DisputeObligationRequest{DisputeReason: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := pool.Query(context.Background(), `SELECT event_type, payload FROM outbox_events WHERE aggregate_id=$1 ORDER BY created_at, outbox_event_id`, o.ObligationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var et string
+		var raw []byte
+		if err := rows.Scan(&et, &raw); err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		v, ok := m["aggregaterowversion"].(float64)
+		if !ok || v < 1 {
+			t.Errorf("%s: aggregaterowversion missing: %v", et, m["aggregaterowversion"])
+		}
+		if m["effectiveatstate"] != "UNKNOWN" || m["jurisdictionstate"] != "NOT_CONFIGURED" || m["profilestate"] != "NOT_CONFIGURED" || m["evidencestate"] == nil {
+			t.Errorf("%s: typed states missing: %v", et, m)
+		}
+		if m["causationid"] != m["correlationid"] || m["causationid"] == nil {
+			t.Errorf("%s: causation %v correlation %v", et, m["causationid"], m["correlationid"])
+		}
+		if vr := eventingenvelope.ValidateLegal(raw, eventingenvelope.LegalOptions{}); !vr.OK() {
+			t.Errorf("%s: malformed: %+v", et, vr)
+		}
+		n++
+	}
+	if n < 5 {
+		t.Fatalf("expected created, validated, activated, dispute_raised and disputed events, got %d", n)
 	}
 }

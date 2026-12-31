@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"strings"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,8 @@ type AuthZClient interface {
 
 type Handler struct {
 	store  store.Store
+	// ext serves the LEG-06 completion routes; nil leaves them unregistered.
+	ext store.LibraryExtStore
 	authz  AuthZClient
 	logger *zap.Logger
 }
@@ -58,12 +61,12 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/", h.CreateClause)
 		r.Get("/", h.ListClauses)
 		r.Get("/{id}", h.GetClause)
-		r.Put("/{id}", h.UpdateClause)
-		r.Post("/{id}/submit-legal-review", h.SubmitClauseForLegalReview)
-		r.Post("/{id}/approve", h.ApproveClause)
-		r.Post("/{id}/activate", h.ActivateClause)
-		r.Post("/{id}/retire", h.RetireClause)
-		r.Post("/{id}/supersede", h.SupersedeClause)
+		r.With(expectedVersion).Put("/{id}", h.UpdateClause)
+		r.With(expectedVersion).Post("/{id}/submit-legal-review", h.SubmitClauseForLegalReview)
+		r.With(expectedVersion).Post("/{id}/approve", h.ApproveClause)
+		r.With(expectedVersion).Post("/{id}/activate", h.ActivateClause)
+		r.With(expectedVersion).Post("/{id}/retire", h.RetireClause)
+		r.With(expectedVersion).Post("/{id}/supersede", h.SupersedeClause)
 		r.Get("/{id}/versions", h.ListClauseVersions)
 	})
 
@@ -71,22 +74,22 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/", h.CreateTemplate)
 		r.Get("/", h.ListTemplates)
 		r.Get("/{id}", h.GetTemplate)
-		r.Put("/{id}", h.UpdateTemplate)
-		r.Post("/{id}/approve", h.ApproveTemplate)
+		r.With(expectedVersion).Put("/{id}", h.UpdateTemplate)
+		r.With(expectedVersion).Post("/{id}/approve", h.ApproveTemplate)
 	})
 
 	r.Route("/v1/clause-templates", func(r chi.Router) {
 		r.Post("/", h.CreateTemplate)
 		r.Get("/", h.ListTemplates)
 		r.Get("/{id}", h.GetTemplate)
-		r.Put("/{id}", h.UpdateTemplate)
+		r.With(expectedVersion).Put("/{id}", h.UpdateTemplate)
 	})
 
 	r.Route("/v1/deviation-rules", func(r chi.Router) {
 		r.Post("/", h.CreateDeviationRule)
 		r.Get("/", h.ListDeviationRules)
 		r.Get("/{id}", h.GetDeviationRule)
-		r.Post("/{id}/approve", h.ApproveDeviationRule)
+		r.With(expectedVersion).Post("/{id}/approve", h.ApproveDeviationRule)
 	})
 }
 
@@ -268,6 +271,21 @@ func (h *Handler) ApproveClause(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
 		return
 	}
+	// AI-authored language is approved only on a human legal reviewer's explicit confirmation, which the store
+	// records against the approver. The approver is always the authenticated principal.
+	if existing.AuthoredByAI {
+		var body struct {
+			HumanLegalReviewConfirmed bool `json:"human_legal_review_confirmed"`
+		}
+		if r.ContentLength != 0 {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		if !body.HumanLegalReviewConfirmed {
+			writeCoded(w, http.StatusUnprocessableEntity, "human_review_required", domain.ErrHumanReviewRequired.Error()+
+				": send human_legal_review_confirmed=true once a person has reviewed the text")
+			return
+		}
+	}
 
 	c, err := h.store.ApproveClause(auditCtx(r, principalID), id, principalID)
 	if err != nil {
@@ -416,6 +434,12 @@ func (h *Handler) CreateDeviationRule(w http.ResponseWriter, r *http.Request) {
 		RiskClassification: req.RiskClassification,
 		Description:        req.Description,
 		ProposedBy:         principalID,
+	}
+	if v := strings.TrimSpace(req.FallbackText); v != "" {
+		d.FallbackText = &v
+	}
+	if v := strings.TrimSpace(req.ApprovalRequirement); v != "" {
+		d.ApprovalRequirement = &v
 	}
 	if err := h.store.CreateDeviationRule(auditCtx(r, principalID), d); err != nil {
 		h.writeLifecycleErr(w, "failed to create deviation rule", err)
@@ -643,6 +667,20 @@ func (h *Handler) ApproveTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A template whose clauses are not in force cannot be assembled from: refuse to approve it.
+	if h.ext != nil {
+		problems, err := h.ext.TemplateClauseProblems(r.Context(), id, today())
+		if err != nil {
+			h.writeLifecycleErr(w, "failed to check the template's clauses", err)
+			return
+		}
+		if len(problems) > 0 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": domain.ErrTemplateClauses.Error(),
+				"code": "template_clauses_not_in_force", "clauses": problems})
+			return
+		}
+	}
+
 	t, err := h.store.ApproveTemplate(auditCtx(r, principalID), id, principalID)
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to approve template", err)
@@ -673,7 +711,10 @@ func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 // writeLifecycleErr maps a store failure to the status it deserves, shared
 // by every command in this handler.
 func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err error) {
+	var vc *domain.VersionConflict
 	switch {
+	case errors.As(err, &vc):
+		writeVersionConflict(w, vc)
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, http.StatusUnauthorized, "tenant scope missing")
 	case errors.Is(err, domain.ErrClauseNotFound):

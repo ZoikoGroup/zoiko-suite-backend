@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 
+	"zoiko.io/esignature-integration-svc/internal/approval"
 	"zoiko.io/esignature-integration-svc/internal/authz"
 	"zoiko.io/esignature-integration-svc/internal/domain"
 	"zoiko.io/esignature-integration-svc/internal/events"
@@ -30,6 +32,10 @@ type Handler struct {
 	// provider is configured, and every provider-asserted operation fails
 	// closed with 503 (see internal/provider).
 	providers *provider.Registry
+	// gov, when set, brackets every provider call with a recorded attempt so a timeout
+	// is PENDING_UNKNOWN on the original envelope rather than a lost failure.
+	gov      store.GovernanceStore
+	approval *approval.Client
 }
 
 func New(st store.Store, pub events.Publisher, az *authz.Client, logger *zap.Logger) *Handler {
@@ -39,6 +45,12 @@ func New(st store.Store, pub events.Publisher, az *authz.Client, logger *zap.Log
 // WithProviders sets the provider registry. Without it the handler is fail-closed.
 func (h *Handler) WithProviders(reg *provider.Registry) *Handler {
 	h.providers = reg
+	return h
+}
+
+// WithGovernance enables attempt-bracketed sending and approval checks.
+func (h *Handler) WithGovernance(g store.GovernanceStore, a *approval.Client) *Handler {
+	h.gov, h.approval = g, a
 	return h
 }
 
@@ -81,8 +93,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Post("/v1/esignature/envelopes", h.CreateEnvelope)
 	r.Get("/v1/esignature/envelopes", h.ListEnvelopes)
 	r.Get("/v1/esignature/envelopes/{id}", h.GetByID)
-	r.Post("/v1/esignature/envelopes/{id}/status", h.UpdateStatus)
-	r.Patch("/v1/esignature/envelopes/{id}/status", h.UpdateStatus)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/status", h.UpdateStatus)
+	r.With(ExpectedVersion).Patch("/v1/esignature/envelopes/{id}/status", h.UpdateStatus)
 }
 
 func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +130,45 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// With governance enabled an envelope is only ever sent through POST .../send, which requires every
+	// signer to have validated signing authority. Creating and sending in one call would skip that check,
+	// so it is refused here (the route stays registered so callers get this explicit answer, not a 404).
+	if !req.Draft && h.gov != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "immediate_send_not_permitted",
+			"message": "creating and sending an envelope in one call is not permitted: create a draft (draft=true), add the signers, " +
+				"validate each signer's authority, then send it with POST /v1/esignature/envelopes/{id}/send",
+		})
+		return
+	}
+
+	// A draft is stored PENDING and sent later with SendEnvelope, once the signer set
+	// has been built and checked. It never contacts a provider.
+	if req.Draft {
+		if h.gov == nil {
+			writeError(w, http.StatusNotImplemented, "draft envelopes are not enabled on this deployment")
+			return
+		}
+		name := strings.ToUpper(strings.TrimSpace(req.Provider))
+		if name == "" {
+			writeError(w, http.StatusBadRequest, "provider is required")
+			return
+		}
+		draft := &domain.SignatureEnvelope{
+			TenantID: tenantID, LegalEntityID: req.LegalEntityID, Provider: name, DocumentTitle: req.DocumentTitle,
+			SignerEmail: req.SignerEmail, SignerName: req.SignerName, Status: domain.EnvelopePending,
+			ContractID: req.ContractID, DocumentVaultID: req.DocumentVaultID, DocumentHash: req.DocumentHash,
+		}
+		if err := h.createEnvelope(r, draft, principalID); err != nil {
+			h.logger.Error("failed to create envelope", zap.Error(err))
+			writeError(w, http.StatusInternalServerError, "failed to create envelope")
+			return
+		}
+		_ = h.gov.Audit(r.Context(), draft.EnvelopeID, "ENVELOPE_CREATED", principalID, map[string]interface{}{"draft": true})
+		writeJSON(w, http.StatusCreated, draft)
+		return
+	}
+
 	// Resolve the provider BEFORE anything is persisted: with none configured
 	// the request is refused outright instead of recording an envelope as
 	// SENT that no provider ever received (the previous behaviour).
@@ -144,9 +195,48 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		DocumentHash:    req.DocumentHash,
 	}
 
-	if err := h.store.CreateEnvelope(r.Context(), env); err != nil {
+	var ap *domain.ApprovalCheck
+	if h.gov != nil && req.ContractID != "" {
+		chk := h.approval.CheckContract(r.Context(), tenantID, principalID, req.LegalEntityID, req.ContractID)
+		if chk.Status == domain.ApprovalRejected {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "contract_not_approved", "message": chk.Detail})
+			return
+		}
+		ap = &chk
+	}
+
+	if h.gov != nil {
+		err = h.createEnvelope(r, env, principalID)
+	} else {
+		err = h.store.CreateEnvelope(r.Context(), env)
+	}
+	if err != nil {
 		h.logger.Error("failed to create envelope", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "failed to create envelope")
+		return
+	}
+
+	if h.gov != nil {
+		_ = h.gov.Audit(r.Context(), env.EnvelopeID, "ENVELOPE_CREATED", principalID, map[string]interface{}{"draft": false})
+		out, err := runSend(r.Context(), h.gov, h.publisher, adapter, env.EnvelopeID, principalID, tenantID, r.Header.Get("X-Correlation-ID"), ap)
+		if err != nil {
+			h.logger.Error("governed send failed", zap.String("envelope_id", env.EnvelopeID), zap.Error(err))
+			writeError(w, http.StatusInternalServerError, "envelope created but the send could not be recorded")
+			return
+		}
+		switch out.Result {
+		case domain.AttemptSucceeded:
+			// runSend wrote the sent event with the attempt result.
+			writeJSON(w, http.StatusCreated, out.Envelope)
+		case domain.AttemptUnknown:
+			writeJSON(w, http.StatusBadGateway, map[string]interface{}{
+				"error": "provider_outcome_unknown", "envelope_id": out.Envelope.EnvelopeID, "status": out.Envelope.Status,
+			})
+		default:
+			writeJSON(w, http.StatusBadGateway, map[string]interface{}{
+				"error": "provider_send_failed", "envelope_id": out.Envelope.EnvelopeID, "status": out.Envelope.Status,
+			})
+		}
 		return
 	}
 
@@ -163,7 +253,11 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	sent, err := h.store.UpdateEnvelopeStatus(r.Context(), env.EnvelopeID, &domain.UpdateStatusRequest{
+	sentCtx, sentIntent := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		e := res.(*domain.SignatureEnvelope)
+		return []events.PublishParams{envEvent("esignature.envelope.sent", e, tenantID, principalID, r.Header.Get("X-Correlation-ID"), e)}
+	})
+	sent, err := h.store.UpdateEnvelopeStatus(sentCtx, env.EnvelopeID, &domain.UpdateStatusRequest{
 		Status: domain.EnvelopeSent, ExternalRef: res.ExternalRef,
 	})
 	if err != nil {
@@ -172,12 +266,7 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	env = sent
-
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: "esignature.envelope.sent", AggregateID: env.EnvelopeID, TenantID: tenantID,
-		LegalEntityID: env.LegalEntityID, ActorID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: env,
-	})
+	settle(r.Context(), h.publisher, sentIntent, env)
 	writeJSON(w, http.StatusCreated, env)
 }
 
@@ -288,10 +377,28 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	env, err := h.store.UpdateEnvelopeStatus(r.Context(), id, &req)
+	// A PENDING envelope has not been sent. Moving it to SENT (or on) by hand would skip the signer
+	// authority check that POST .../send enforces.
+	if h.gov != nil && providerAsserted[req.Status] && existing.Status == domain.EnvelopePending {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "status_send_not_permitted",
+			"message": "a PENDING envelope cannot be moved to " + req.Status + " by a status update: validate every signer's authority " +
+				"and send it with POST /v1/esignature/envelopes/{id}/send",
+		})
+		return
+	}
+
+	updCtx, updIntent := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		e := res.(*domain.SignatureEnvelope)
+		return []events.PublishParams{envEvent("esignature.envelope."+req.Status, e, tenantID, principalID, r.Header.Get("X-Correlation-ID"), e)}
+	})
+	env, err := h.store.UpdateEnvelopeStatus(updCtx, id, &req)
 	if err != nil {
 		if errors.Is(err, domain.ErrEnvelopeNotFound) {
 			writeError(w, http.StatusNotFound, "envelope not found")
+			return
+		}
+		if writeVersionConflict(w, err) {
 			return
 		}
 		if errors.Is(err, domain.ErrInvalidEnvelopeTransition) {
@@ -302,11 +409,7 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: "esignature.envelope." + req.Status, AggregateID: id, TenantID: tenantID,
-		LegalEntityID: env.LegalEntityID, ActorID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: env,
-	})
+	settle(r.Context(), h.publisher, updIntent, env)
 	writeJSON(w, http.StatusOK, env)
 }
 
@@ -342,4 +445,18 @@ func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 	}
 	h.logger.Error("authorization check failed", zap.Error(err))
 	writeError(w, http.StatusServiceUnavailable, "authorization service unavailable")
+}
+
+// createEnvelope stores env and announces it (esignature.envelope.created); a Postgres store writes the event to the
+// outbox in the same transaction as the insert.
+func (h *Handler) createEnvelope(r *http.Request, env *domain.SignatureEnvelope, principalID string) error {
+	ctx, in := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		e := res.(*domain.SignatureEnvelope)
+		return []events.PublishParams{envEvent(eventEnvelopeCreated, e, e.TenantID, principalID, r.Header.Get("X-Correlation-ID"), e)}
+	})
+	if err := h.store.CreateEnvelope(ctx, env); err != nil {
+		return err
+	}
+	settle(r.Context(), h.publisher, in, env)
+	return nil
 }

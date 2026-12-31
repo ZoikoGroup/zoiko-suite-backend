@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -73,6 +74,7 @@ func (s *PgStore) CreateAction(ctx context.Context, a *domain.CorporateAction) e
 	now := time.Now().UTC()
 	a.CreatedAt = now
 	a.UpdatedAt = now
+	a.RowVersion = 1
 	if a.Status == "" {
 		a.Status = domain.ActionStatusProposed
 	}
@@ -101,6 +103,9 @@ func (s *PgStore) CreateAction(ctx context.Context, a *domain.CorporateAction) e
 		return fmt.Errorf("insert corporate action: %w", err)
 	}
 
+	if err := s.flushEvents(ctx, tx, a); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -119,12 +124,12 @@ func (s *PgStore) GetAction(ctx context.Context, id string) (*domain.CorporateAc
 	err = tx.QueryRow(ctx, `
 		SELECT action_id, tenant_id, legal_entity_id, title, action_type, COALESCE(description,''), COALESCE(resolution_id,''),
 		       `+effectiveDateColumn+`, status, valuation_amount, currency, executed_at, executed_by, document_vault_id,
-		       `+effectiveDateColumns+`, created_by, created_at, updated_at
+		       `+effectiveDateColumns+`, created_by, created_at, updated_at, row_version
 		FROM corporate_actions WHERE action_id = $1 AND tenant_id = $2`, id, middleware.GetTenantID(ctx),
 	).Scan(
 		&a.ActionID, &a.TenantID, &a.LegalEntityID, &a.Title, &atype, &a.Description, &a.ResolutionID,
 		&a.EffectiveDate, &status, &a.ValuationAmount, &a.Currency, &a.ExecutedAt, &a.ExecutedBy, &a.DocumentVaultID,
-		&a.EffectiveFrom, &a.EffectiveTo, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt,
+		&a.EffectiveFrom, &a.EffectiveTo, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt, &a.RowVersion,
 	)
 	if err != nil {
 		if errorsIs(err, pgx.ErrNoRows) {
@@ -151,7 +156,7 @@ func (s *PgStore) ListActions(ctx context.Context, legalEntityID, actionType, st
 	rows, err := tx.Query(ctx, `
 		SELECT action_id, tenant_id, legal_entity_id, title, action_type, COALESCE(description,''), COALESCE(resolution_id,''),
 		       `+effectiveDateColumn+`, status, valuation_amount, currency, executed_at, executed_by, document_vault_id,
-		       `+effectiveDateColumns+`, created_by, created_at, updated_at
+		       `+effectiveDateColumns+`, created_by, created_at, updated_at, row_version
 		FROM corporate_actions
 		WHERE tenant_id = $4
 		  AND ($1 = '' OR legal_entity_id = $1)
@@ -171,7 +176,7 @@ func (s *PgStore) ListActions(ctx context.Context, legalEntityID, actionType, st
 		if err := rows.Scan(
 			&a.ActionID, &a.TenantID, &a.LegalEntityID, &a.Title, &atype, &a.Description, &a.ResolutionID,
 			&a.EffectiveDate, &stat, &a.ValuationAmount, &a.Currency, &a.ExecutedAt, &a.ExecutedBy, &a.DocumentVaultID,
-			&a.EffectiveFrom, &a.EffectiveTo, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt,
+			&a.EffectiveFrom, &a.EffectiveTo, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt, &a.RowVersion,
 		); err != nil {
 			return nil, err
 		}
@@ -199,18 +204,41 @@ func (s *PgStore) UpdateAction(ctx context.Context, a *domain.CorporateAction) e
 		effectiveTo = nil
 	}
 
-	_, err = tx.Exec(ctx, `
+	// A caller that sent expected_version has the row locked and compared before anything changes. One that did not
+	// is not locked first, exactly as before.
+	if _, ok := ExpectedVersion(ctx); ok {
+		var current int64
+		if err := tx.QueryRow(ctx, `SELECT row_version FROM corporate_actions WHERE action_id=$1 AND tenant_id=$2 FOR UPDATE`,
+			a.ActionID, middleware.GetTenantID(ctx)).Scan(&current); err != nil {
+			if errorsIs(err, pgx.ErrNoRows) {
+				return domain.ErrCorporateActionNotFound
+			}
+			return err
+		}
+		if err := CheckExpectedVersion(ctx, current); err != nil {
+			return err
+		}
+	}
+
+	err = tx.QueryRow(ctx, `
 		UPDATE corporate_actions
 		SET title=$1, action_type=$2, description=$3, resolution_id=$4, effective_date=$5,
 		    status=$6, valuation_amount=$7, currency=$8, effective_to=$9, updated_at=$10
-		WHERE action_id=$11 AND tenant_id=$12`,
+		WHERE action_id=$11 AND tenant_id=$12
+		RETURNING row_version`,
 		a.Title, string(a.ActionType), a.Description, a.ResolutionID, a.EffectiveDate,
 		string(a.Status), a.ValuationAmount, a.Currency, effectiveTo, a.UpdatedAt, a.ActionID, middleware.GetTenantID(ctx),
-	)
+	).Scan(&a.RowVersion)
 	if err != nil {
+		if errorsIs(err, pgx.ErrNoRows) {
+			return domain.ErrCorporateActionNotFound
+		}
 		return fmt.Errorf("update corporate action: %w", err)
 	}
 
+	if err := s.flushEvents(ctx, tx, a); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -237,13 +265,13 @@ func (s *PgStore) ExecuteAction(ctx context.Context, id string, req *domain.Exec
 	err = tx.QueryRow(ctx, `
 		SELECT action_id, tenant_id, legal_entity_id, title, action_type, COALESCE(description,''), COALESCE(resolution_id,''),
 		       `+effectiveDateColumn+`, status, valuation_amount, currency, executed_at, executed_by, document_vault_id,
-		       `+effectiveDateColumns+`, created_by, created_at, updated_at
+		       `+effectiveDateColumns+`, created_by, created_at, updated_at, row_version
 		FROM corporate_actions WHERE action_id = $1 AND tenant_id = $2 FOR UPDATE`,
 		id, middleware.GetTenantID(ctx),
 	).Scan(
 		&a.ActionID, &a.TenantID, &a.LegalEntityID, &a.Title, &atype, &a.Description, &a.ResolutionID,
 		&a.EffectiveDate, &status, &a.ValuationAmount, &a.Currency, &a.ExecutedAt, &a.ExecutedBy, &a.DocumentVaultID,
-		&a.EffectiveFrom, &a.EffectiveTo, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt,
+		&a.EffectiveFrom, &a.EffectiveTo, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt, &a.RowVersion,
 	)
 	if err != nil {
 		if errorsIs(err, pgx.ErrNoRows) {
@@ -253,9 +281,25 @@ func (s *PgStore) ExecuteAction(ctx context.Context, id string, req *domain.Exec
 	}
 	a.ActionType = domain.ActionType(atype)
 	a.Status = domain.ActionStatus(status)
+	if err := CheckExpectedVersion(ctx, a.RowVersion); err != nil {
+		return nil, err
+	}
 
 	if a.Status == domain.ActionStatusExecuted {
 		return nil, domain.ErrActionAlreadyExecuted
+	}
+
+	// L20 cap-table certification gate (design G1), inside this transaction and under the action row lock so the check and the
+	// act cannot be separated by a register change. Not requested (nil) means ungated; shadow mode never refuses.
+	if gr := capTableGateFrom(ctx); gr != nil && gr.ActionTypes[atype] {
+		if gerr := applyCapTableGate(ctx, tx, gr, a.LegalEntityID, a.EffectiveDate); gerr != nil {
+			var ref *CapTableGateRefusal
+			if errors.As(gerr, &ref) && ref.Usable.Healed {
+				// the stale certification was found out and invalidated: keep that record although the action is refused
+				_ = tx.Commit(ctx)
+			}
+			return nil, gerr
+		}
 	}
 
 	now := time.Now().UTC()
@@ -265,16 +309,20 @@ func (s *PgStore) ExecuteAction(ctx context.Context, id string, req *domain.Exec
 	a.DocumentVaultID = req.DocumentVaultID
 	a.UpdatedAt = now
 
-	_, err = tx.Exec(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE corporate_actions
 		SET status=$1, executed_by=$2, executed_at=$3, document_vault_id=$4, updated_at=$5
-		WHERE action_id=$6 AND tenant_id=$7`,
+		WHERE action_id=$6 AND tenant_id=$7
+		RETURNING row_version`,
 		string(a.Status), a.ExecutedBy, a.ExecutedAt, a.DocumentVaultID, a.UpdatedAt, id, middleware.GetTenantID(ctx),
-	)
+	).Scan(&a.RowVersion)
 	if err != nil {
 		return nil, err
 	}
 
+	if err := s.flushEvents(ctx, tx, &a); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}

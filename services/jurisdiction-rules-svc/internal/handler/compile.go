@@ -44,6 +44,9 @@ func (h *Handler) writeCompileError(w http.ResponseWriter, r *http.Request, err 
 	case errors.As(err, &cf):
 		writeProblemWith(w, r, http.StatusUnprocessableEntity, "compile_failed",
 			"the pack has errors and no artifact was produced", map[string]any{"report": cf.Report})
+	case errors.Is(err, domain.ErrObligationInvalid):
+		// A schema-v2 deadline rule cannot be compiled yet (ADR-0001): refused, not retryable.
+		writeError(w, r, http.StatusUnprocessableEntity, "unsupported_deadline_schema", err.Error())
 	case errors.Is(err, domain.ErrNotUnderReview):
 		writeError(w, r, http.StatusConflict, "not_under_review", err.Error())
 	case errors.Is(err, domain.ErrAlreadyCompiled):

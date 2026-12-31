@@ -197,6 +197,16 @@ func insertManifestGeneratedEvent(ctx context.Context, tx pgx.Tx, m *domain.Evid
 		ChecksumSHA256: checksum,
 		GeneratedAt:    generatedAt,
 	}
+	if m.SubjectType != nil {
+		evt.SubjectType = *m.SubjectType
+	}
+	if m.SubjectID != nil {
+		evt.SubjectID = *m.SubjectID
+	}
+	if m.Purpose != nil {
+		evt.Purpose = *m.Purpose
+	}
+	evt.AccessExpiresAt = m.AccessExpiresAt
 
 	actor := m.RequestedBy
 	return outbox.Insert(ctx, tx, outbox.Event{
@@ -353,11 +363,13 @@ func (s *PgStore) FindManifestByID(ctx context.Context, manifestID string) (*dom
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
 			SELECT manifest_id, tenant_id, legal_entity_id, scenario_type, requested_by, status,
-				checksum_sha256, failure_reason, requested_at, generated_at
+				checksum_sha256, failure_reason, requested_at, generated_at,
+				subject_type, subject_id, purpose, access_expires_at
 			FROM evidence_manifests WHERE manifest_id = $1 AND tenant_id::text = $2
 		`, manifestID, svcmiddleware.TenantFromContext(ctx)).Scan(
 			&m.ManifestID, &m.TenantID, &m.LegalEntityID, &m.ScenarioType, &m.RequestedBy, &m.Status,
-			&m.ChecksumSHA256, &m.FailureReason, &m.RequestedAt, &m.GeneratedAt)
+			&m.ChecksumSHA256, &m.FailureReason, &m.RequestedAt, &m.GeneratedAt,
+			&m.SubjectType, &m.SubjectID, &m.Purpose, &m.AccessExpiresAt)
 	})
 	if isNotFound(err) {
 		return nil, domain.ErrManifestNotFound
@@ -374,7 +386,8 @@ func (s *PgStore) ListManifests(ctx context.Context, legalEntityID string, limit
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		query := `
 			SELECT manifest_id, tenant_id, legal_entity_id, scenario_type, requested_by, status,
-				checksum_sha256, failure_reason, requested_at, generated_at
+				checksum_sha256, failure_reason, requested_at, generated_at,
+				subject_type, subject_id, purpose, access_expires_at
 			FROM evidence_manifests
 			WHERE tenant_id::text = $1`
 		args := []any{svcmiddleware.TenantFromContext(ctx)}
@@ -398,6 +411,7 @@ func (s *PgStore) ListManifests(ctx context.Context, legalEntityID string, limit
 			if err := rows.Scan(
 				&m.ManifestID, &m.TenantID, &m.LegalEntityID, &m.ScenarioType, &m.RequestedBy, &m.Status,
 				&m.ChecksumSHA256, &m.FailureReason, &m.RequestedAt, &m.GeneratedAt,
+				&m.SubjectType, &m.SubjectID, &m.Purpose, &m.AccessExpiresAt,
 			); err != nil {
 				return err
 			}
@@ -452,7 +466,8 @@ func (s *PgStore) ListManifestsForEntities(ctx context.Context, legalEntityIDs [
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT manifest_id, tenant_id, legal_entity_id, scenario_type, requested_by, status,
-				checksum_sha256, failure_reason, requested_at, generated_at
+				checksum_sha256, failure_reason, requested_at, generated_at,
+				subject_type, subject_id, purpose, access_expires_at
 			FROM evidence_manifests
 			WHERE tenant_id::text = $1 AND legal_entity_id::text = ANY($2)
 			ORDER BY requested_at DESC LIMIT $3 OFFSET $4`,
@@ -464,7 +479,8 @@ func (s *PgStore) ListManifestsForEntities(ctx context.Context, legalEntityIDs [
 		for rows.Next() {
 			var m domain.EvidenceManifest
 			if err := rows.Scan(&m.ManifestID, &m.TenantID, &m.LegalEntityID, &m.ScenarioType, &m.RequestedBy, &m.Status,
-				&m.ChecksumSHA256, &m.FailureReason, &m.RequestedAt, &m.GeneratedAt); err != nil {
+				&m.ChecksumSHA256, &m.FailureReason, &m.RequestedAt, &m.GeneratedAt,
+				&m.SubjectType, &m.SubjectID, &m.Purpose, &m.AccessExpiresAt); err != nil {
 				return err
 			}
 			out = append(out, m)

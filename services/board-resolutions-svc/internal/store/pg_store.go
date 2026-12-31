@@ -19,6 +19,10 @@ type Store interface {
 	CreateMeeting(ctx context.Context, m *domain.BoardMeeting) error
 	GetMeeting(ctx context.Context, id string) (*domain.BoardMeeting, error)
 	ListMeetings(ctx context.Context, f domain.MeetingFilter) ([]domain.BoardMeeting, error)
+	MeetingTransitionStore
+	LifecycleStore
+	RosterStore
+	VotingStore
 
 	CreateResolution(ctx context.Context, r *domain.BoardResolution) error
 	GetResolution(ctx context.Context, id string) (*domain.BoardResolution, error)
@@ -27,10 +31,10 @@ type Store interface {
 	// OpenVoting freezes the voter roster and quorum threshold and moves the
 	// resolution PROPOSED -> OPEN. LEG-04 §6.1: quorum/eligibility are
 	// evaluated against this frozen population, not whoever happens to vote.
-	OpenVoting(ctx context.Context, id string, voterPrincipalIDs []string, quorumThreshold int) (*domain.BoardResolution, error)
+	OpenVoting(ctx context.Context, id string, voterPrincipalIDs []string, quorumThreshold int, asOf string) (*domain.BoardResolution, error)
 	// CastVote records one roster member's vote. Refuses a non-roster voter
 	// and a second vote from the same voter.
-	CastVote(ctx context.Context, id, voterPrincipalID string, vote domain.Vote, castBy string) (*domain.CastVoteRecord, error)
+	CastVote(ctx context.Context, id, voterPrincipalID string, vote domain.Vote, castBy string, viaConsent bool) (*domain.CastVoteRecord, error)
 	// CloseVoting tallies the vote ledger against the frozen roster/threshold
 	// and resolves PASSED or FAILED. closedBy is the authenticated principal,
 	// checked against CreatedBy for segregation of duties the same way
@@ -64,12 +68,17 @@ type Store interface {
 const effectiveDateColumns = `TO_CHAR(effective_from, 'YYYY-MM-DD'), TO_CHAR(effective_to, 'YYYY-MM-DD')`
 
 const meetingColumns = `meeting_id, tenant_id, legal_entity_id, title, scheduled_at, COALESCE(location,''), status,
-	       COALESCE(minutes_summary,''), ` + effectiveDateColumns + `, created_by, created_at, updated_at`
+	       COALESCE(minutes_summary,''), ` + effectiveDateColumns + `, created_by, created_at, updated_at, row_version`
 
 const resolutionColumns = `resolution_id, meeting_id, tenant_id, legal_entity_id, resolution_number, title, content, category,
 	       status, votes_for, votes_against, abstentions, passed_at, passed_by, document_vault_id,
 	       quorum_threshold, voting_opened_at, voting_closed_at, superseded_by,
-	       ` + effectiveDateColumns + `, created_by, created_at, updated_at`
+	       mode, COALESCE(content_digest,''), text_version, proposed_at, TO_CHAR(roster_as_of,'YYYY-MM-DD'), roster_verification,
+	       quorum_met_at, minutes_vault_id, minutes_digest, minutes_approved_by, minutes_approved_at,
+	       executed_by, executed_at, execution_vault_id, execution_reference, archived_by, archived_at, archive_reason,
+	       ` + effectiveDateColumns + `, created_by, created_at, updated_at, row_version, roster_snapshot_id::text,
+	       voting_policy_id::text, entitlement_snapshot_id::text, voting_round, voting_opened_by, opened_content_digest,
+	       opened_policy_hash, opened_entitlement_hash`
 
 // mapPgError translates the Postgres failures that are really caller mistakes
 // into domain errors, so they stop arriving at the handler as a generic
@@ -177,6 +186,7 @@ func (s *PgStore) CreateMeeting(ctx context.Context, m *domain.BoardMeeting) err
 	now := time.Now().UTC()
 	m.CreatedAt = now
 	m.UpdatedAt = now
+	m.RowVersion = 1
 	if m.Status == "" {
 		m.Status = domain.MeetingStatusScheduled
 	}
@@ -193,7 +203,7 @@ func (s *PgStore) CreateMeeting(ctx context.Context, m *domain.BoardMeeting) err
 		return fmt.Errorf("insert meeting: %w", mapPgError(err))
 	}
 
-	return tx.Commit(ctx)
+	return s.commit(ctx, tx, m)
 }
 
 func (s *PgStore) GetMeeting(ctx context.Context, id string) (*domain.BoardMeeting, error) {
@@ -214,7 +224,7 @@ func (s *PgStore) GetMeeting(ctx context.Context, id string) (*domain.BoardMeeti
 		FROM board_meetings WHERE meeting_id = $1 AND tenant_id = $2`, id, tenantID,
 	).Scan(
 		&m.MeetingID, &m.TenantID, &m.LegalEntityID, &m.Title, &m.ScheduledAt, &m.Location, &status,
-		&m.MinutesSummary, &m.EffectiveFrom, &m.EffectiveTo, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt,
+		&m.MinutesSummary, &m.EffectiveFrom, &m.EffectiveTo, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt, &m.RowVersion,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -258,7 +268,7 @@ func (s *PgStore) ListMeetings(ctx context.Context, f domain.MeetingFilter) ([]d
 		var status string
 		if err := rows.Scan(
 			&m.MeetingID, &m.TenantID, &m.LegalEntityID, &m.Title, &m.ScheduledAt, &m.Location, &status,
-			&m.MinutesSummary, &m.EffectiveFrom, &m.EffectiveTo, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt,
+			&m.MinutesSummary, &m.EffectiveFrom, &m.EffectiveTo, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt, &m.RowVersion,
 		); err != nil {
 			return nil, err
 		}
@@ -291,8 +301,17 @@ func (s *PgStore) CreateResolution(ctx context.Context, r *domain.BoardResolutio
 	now := time.Now().UTC()
 	r.CreatedAt = now
 	r.UpdatedAt = now
+	r.RowVersion = 1
 	if r.Status == "" {
 		r.Status = domain.ResolutionStatusProposed
+	}
+	if r.Lifecycle.Mode == "" {
+		r.Lifecycle.Mode = domain.ModeMeeting
+	}
+	r.Lifecycle.ContentDigest = domain.ContentDigest(r.Content)
+	r.Lifecycle.TextVersion = 1
+	if r.Status == domain.ResolutionStatusProposed {
+		r.Lifecycle.ProposedAt = &now
 	}
 
 	// A resolution may cite a meeting, but only one of this tenant's meetings.
@@ -301,32 +320,45 @@ func (s *PgStore) CreateResolution(ctx context.Context, r *domain.BoardResolutio
 	// to nothing — and then listing that meeting's resolutions silently
 	// omitted it, because the join it implies was never real.
 	if r.MeetingID != "" {
-		var exists bool
+		var meetingStatus string
 		if err := tx.QueryRow(ctx,
-			`SELECT EXISTS (SELECT 1 FROM board_meetings WHERE meeting_id = $1 AND tenant_id = $2)`,
+			`SELECT status FROM board_meetings WHERE meeting_id = $1 AND tenant_id = $2`,
 			r.MeetingID, tenantID,
-		).Scan(&exists); err != nil {
+		).Scan(&meetingStatus); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrMeetingNotFound
+			}
 			return mapPgError(err)
 		}
-		if !exists {
-			return domain.ErrMeetingNotFound
+		// A cancelled or completed meeting takes no new resolutions.
+		if domain.MeetingStatus(meetingStatus).IsClosed() {
+			return domain.ErrMeetingClosed
 		}
 	}
 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO board_resolutions
 			(resolution_id, meeting_id, tenant_id, legal_entity_id, resolution_number, title, content, category,
-			 status, votes_for, votes_against, abstentions, effective_from, effective_to, created_by, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+			 status, votes_for, votes_against, abstentions, effective_from, effective_to, created_by, created_at, updated_at,
+			 mode, content_digest, text_version, proposed_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,1,$20)`,
 		r.ResolutionID, r.MeetingID, r.TenantID, r.LegalEntityID, r.ResolutionNumber, r.Title, r.Content,
 		string(r.Category), string(r.Status), r.VotesFor, r.VotesAgainst, r.Abstentions,
 		r.EffectiveFrom, r.EffectiveTo, r.CreatedBy, r.CreatedAt, r.UpdatedAt,
+		r.Lifecycle.Mode, r.Lifecycle.ContentDigest, r.Lifecycle.ProposedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("insert resolution: %w", mapPgError(err))
 	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO board_resolution_text_versions (resolution_id, tenant_id, version, content, content_digest, changed_by, changed_at, reason)
+		VALUES ($1,$2,1,$3,$4,$5,$6,'initial text')`,
+		r.ResolutionID, tenantID, r.Content, r.Lifecycle.ContentDigest, r.CreatedBy, now); err != nil {
+		return fmt.Errorf("insert text version: %w", mapPgError(err))
+	}
+	r.Lifecycle.EffectiveState = domain.DeriveEffectiveState(r.Status, r.EffectiveFrom, r.EffectiveTo, now)
 
-	return tx.Commit(ctx)
+	return s.commit(ctx, tx, r)
 }
 
 func (s *PgStore) GetResolution(ctx context.Context, id string) (*domain.BoardResolution, error) {
@@ -359,22 +391,51 @@ func scanResolution(ctx context.Context, tx pgx.Tx, id, tenantID string, forUpda
 	}
 
 	var r domain.BoardResolution
-	var category, status string
-	err := tx.QueryRow(ctx, query, id, tenantID).Scan(
-		&r.ResolutionID, &r.MeetingID, &r.TenantID, &r.LegalEntityID, &r.ResolutionNumber, &r.Title, &r.Content, &category,
-		&status, &r.VotesFor, &r.VotesAgainst, &r.Abstentions, &r.PassedAt, &r.PassedBy, &r.DocumentVaultID,
-		&r.QuorumThreshold, &r.VotingOpenedAt, &r.VotingClosedAt, &r.SupersededBy,
-		&r.EffectiveFrom, &r.EffectiveTo, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt,
-	)
+	err := scanResolutionRow(tx.QueryRow(ctx, query, id, tenantID), &r)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrResolutionNotFound
 		}
 		return nil, mapPgError(err)
 	}
+	if forUpdate {
+		// Optional optimistic concurrency: checked under the row lock, before any change is made.
+		if err := domain.CheckExpectedVersion(ctx, r.RowVersion); err != nil {
+			return nil, err
+		}
+	}
+	return &r, nil
+}
+
+// scanResolutionRow scans one resolutionColumns row (a QueryRow or a Rows cursor) and derives the read-only fields.
+func scanResolutionRow(row pgx.Row, r *domain.BoardResolution) error {
+	var category, status string
+	var rosterAsOf *string
+	var rosterVerification *string
+	lc := &r.Lifecycle
+	err := row.Scan(
+		&r.ResolutionID, &r.MeetingID, &r.TenantID, &r.LegalEntityID, &r.ResolutionNumber, &r.Title, &r.Content, &category,
+		&status, &r.VotesFor, &r.VotesAgainst, &r.Abstentions, &r.PassedAt, &r.PassedBy, &r.DocumentVaultID,
+		&r.QuorumThreshold, &r.VotingOpenedAt, &r.VotingClosedAt, &r.SupersededBy,
+		&lc.Mode, &lc.ContentDigest, &lc.TextVersion, &lc.ProposedAt, &rosterAsOf, &rosterVerification,
+		&lc.QuorumMetAt, &lc.MinutesVaultID, &lc.MinutesDigest, &lc.MinutesApprovedBy, &lc.MinutesApprovedAt,
+		&lc.ExecutedBy, &lc.ExecutedAt, &lc.ExecutionVaultID, &lc.ExecutionReference, &lc.ArchivedBy, &lc.ArchivedAt, &lc.ArchiveReason,
+		&r.EffectiveFrom, &r.EffectiveTo, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt, &r.RowVersion,
+		&lc.RosterSnapshotID,
+		&lc.VotingPolicyID, &lc.EntitlementSnapshotID, &lc.VotingRound, &lc.VotingOpenedBy, &lc.OpenedContentDigest,
+		&lc.OpenedPolicyHash, &lc.OpenedEntitlementHash,
+	)
+	if err != nil {
+		return err
+	}
 	r.Category = domain.ResolutionCategory(category)
 	r.Status = domain.ResolutionStatus(status)
-	return &r, nil
+	lc.RosterAsOf = rosterAsOf
+	if rosterVerification != nil {
+		lc.RosterVerification = *rosterVerification
+	}
+	lc.EffectiveState = domain.DeriveEffectiveState(r.Status, r.EffectiveFrom, r.EffectiveTo, time.Now())
+	return nil
 }
 
 func (s *PgStore) ListResolutions(ctx context.Context, f domain.ResolutionFilter) ([]domain.BoardResolution, error) {
@@ -407,17 +468,9 @@ func (s *PgStore) ListResolutions(ctx context.Context, f domain.ResolutionFilter
 	var out []domain.BoardResolution
 	for rows.Next() {
 		var r domain.BoardResolution
-		var cat, stat string
-		if err := rows.Scan(
-			&r.ResolutionID, &r.MeetingID, &r.TenantID, &r.LegalEntityID, &r.ResolutionNumber, &r.Title, &r.Content, &cat,
-			&stat, &r.VotesFor, &r.VotesAgainst, &r.Abstentions, &r.PassedAt, &r.PassedBy, &r.DocumentVaultID,
-			&r.QuorumThreshold, &r.VotingOpenedAt, &r.VotingClosedAt, &r.SupersededBy,
-			&r.EffectiveFrom, &r.EffectiveTo, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt,
-		); err != nil {
+		if err := scanResolutionRow(rows, &r); err != nil {
 			return nil, err
 		}
-		r.Category = domain.ResolutionCategory(cat)
-		r.Status = domain.ResolutionStatus(stat)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -436,14 +489,25 @@ func (s *PgStore) ListResolutions(ctx context.Context, f domain.ResolutionFilter
 // OpenVoting calls must not both succeed in writing a roster, since the
 // second write would silently redefine "frozen" for a resolution that was
 // already open for voting under the first roster.
-func (s *PgStore) OpenVoting(ctx context.Context, id string, voterPrincipalIDs []string, quorumThreshold int) (*domain.BoardResolution, error) {
+func (s *PgStore) OpenVoting(ctx context.Context, id string, voterPrincipalIDs []string, quorumThreshold int, asOf string) (*domain.BoardResolution, error) {
 	if len(voterPrincipalIDs) == 0 {
 		return nil, domain.ErrEmptyRoster
 	}
 	if quorumThreshold < 1 || quorumThreshold > len(voterPrincipalIDs) {
 		return nil, domain.ErrInvalidQuorumThreshold
 	}
+	return s.openVoting(ctx, id, voterPrincipalIDs, quorumThreshold, asOf, "")
+}
 
+// OpenVotingFromSnapshot is OpenVoting with the roster taken from a REGISTER roster snapshot instead of the caller.
+// The snapshot is read inside the same transaction and row lock as the status transition, and must be a successful
+// register read of this resolution's own legal entity no older than domain.MaxRosterSnapshotAge. The resolution is
+// then labelled REGISTER_SOURCED with the snapshot's as-of date and id.
+func (s *PgStore) OpenVotingFromSnapshot(ctx context.Context, id, snapshotID string, quorumThreshold int) (*domain.BoardResolution, error) {
+	return s.openVoting(ctx, id, nil, quorumThreshold, "", snapshotID)
+}
+
+func (s *PgStore) openVoting(ctx context.Context, id string, voterPrincipalIDs []string, quorumThreshold int, asOf, snapshotID string) (*domain.BoardResolution, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -466,6 +530,29 @@ func (s *PgStore) OpenVoting(ctx context.Context, id string, voterPrincipalIDs [
 	}
 
 	now := time.Now().UTC()
+	verification := domain.MarkerUnverified
+	if snapshotID != "" {
+		snap, err := getRosterSnapshotTx(ctx, tx, id, tenantID, snapshotID)
+		if err != nil {
+			return nil, err
+		}
+		if snap.Status != domain.RosterStatusRegister || snap.LegalEntityID != r.LegalEntityID ||
+			now.Sub(snap.FetchedAt) > domain.MaxRosterSnapshotAge {
+			return nil, domain.ErrRosterSnapshotUnusable
+		}
+		voterPrincipalIDs = snap.VoterIDs()
+		asOf = snap.AsOf
+		verification = domain.MarkerRegisterSourced
+	}
+	if len(voterPrincipalIDs) == 0 {
+		return nil, domain.ErrEmptyRoster
+	}
+	if quorumThreshold < 1 || quorumThreshold > len(voterPrincipalIDs) {
+		return nil, domain.ErrInvalidQuorumThreshold
+	}
+	if asOf == "" {
+		asOf = now.Format("2006-01-02")
+	}
 	seen := make(map[string]bool, len(voterPrincipalIDs))
 	for _, voterID := range voterPrincipalIDs {
 		if voterID == "" || seen[voterID] {
@@ -486,17 +573,29 @@ func (s *PgStore) OpenVoting(ctx context.Context, id string, voterPrincipalIDs [
 	r.VotingOpenedAt = &now
 	r.UpdatedAt = now
 
+	// The roster is asserted by the caller, not read from a director or shareholder register, so it is stored labelled
+	// as such; the as-of date is the date the caller says the population is entitled on.
 	_, err = tx.Exec(ctx, `
 		UPDATE board_resolutions
-		SET status=$1, quorum_threshold=$2, voting_opened_at=$3, updated_at=$4
+		SET status=$1, quorum_threshold=$2, voting_opened_at=$3, updated_at=$4,
+		    roster_as_of=$7, roster_verification=$8, roster_snapshot_id=$9::uuid
 		WHERE resolution_id=$5 AND tenant_id=$6`,
-		string(r.Status), quorumThreshold, r.VotingOpenedAt, r.UpdatedAt, id, tenantID,
+		string(r.Status), quorumThreshold, r.VotingOpenedAt, r.UpdatedAt, id, tenantID, asOf, verification,
+		nullableText(snapshotID),
 	)
 	if err != nil {
 		return nil, mapPgError(err)
 	}
+	r.Lifecycle.RosterAsOf = &asOf
+	r.Lifecycle.RosterVerification = verification
+	if snapshotID != "" {
+		r.Lifecycle.RosterSnapshotID = &snapshotID
+	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, err
+	}
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -505,7 +604,7 @@ func (s *PgStore) OpenVoting(ctx context.Context, id string, voterPrincipalIDs [
 // CastVote records one roster member's vote. One row per (resolution, voter)
 // — the primary key refuses a second vote from the same voter rather than
 // overwriting it.
-func (s *PgStore) CastVote(ctx context.Context, id, voterPrincipalID string, vote domain.Vote, castBy string) (*domain.CastVoteRecord, error) {
+func (s *PgStore) CastVote(ctx context.Context, id, voterPrincipalID string, vote domain.Vote, castBy string, viaConsent bool) (*domain.CastVoteRecord, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -522,6 +621,10 @@ func (s *PgStore) CastVote(ctx context.Context, id, voterPrincipalID string, vot
 	}
 	if r.Status != domain.ResolutionStatusOpen {
 		return nil, domain.ErrResolutionNotOpen
+	}
+	// A meeting resolution is decided by votes, a written-consent one by consents.
+	if viaConsent != (r.Lifecycle.Mode == domain.ModeWrittenConsent) {
+		return nil, domain.ErrWrongMode
 	}
 
 	var onRoster bool
@@ -555,12 +658,36 @@ func (s *PgStore) CastVote(ctx context.Context, id, voterPrincipalID string, vot
 		return nil, mapPgError(err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	// QuorumSatisfied: note the first vote that reaches the frozen threshold, once.
+	var votesCast int
+	if err := tx.QueryRow(ctx,
+		`SELECT count(*) FROM board_resolution_votes WHERE resolution_id=$1 AND tenant_id=$2`, id, tenantID,
+	).Scan(&votesCast); err != nil {
+		return nil, mapPgError(err)
+	}
+	reached := false
+	if r.QuorumThreshold != nil && votesCast >= *r.QuorumThreshold && r.Lifecycle.QuorumMetAt == nil {
+		if _, err := tx.Exec(ctx,
+			`UPDATE board_resolutions SET quorum_met_at=$1 WHERE resolution_id=$2 AND tenant_id=$3`, now, id, tenantID); err != nil {
+			return nil, mapPgError(err)
+		}
+		reached = true
+	}
+	var conflicted bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM board_resolution_conflicts WHERE resolution_id=$1 AND tenant_id=$2 AND voter_principal_id=$3)`,
+		id, tenantID, voterPrincipalID).Scan(&conflicted); err != nil {
+		return nil, mapPgError(err)
+	}
+
+	rec := &domain.CastVoteRecord{
+		ResolutionID: id, VoterPrincipalID: voterPrincipalID, Vote: vote, CastAt: now, CastBy: castBy,
+		ConflictDeclared: conflicted, QuorumReachedByThisVote: reached,
+	}
+	if err := s.commit(ctx, tx, rec); err != nil {
 		return nil, err
 	}
-	return &domain.CastVoteRecord{
-		ResolutionID: id, VoterPrincipalID: voterPrincipalID, Vote: vote, CastAt: now, CastBy: castBy,
-	}, nil
+	return rec, nil
 }
 
 // CloseVoting tallies the vote ledger against the frozen roster/threshold and
@@ -590,6 +717,10 @@ func (s *PgStore) CloseVoting(ctx context.Context, id, closedBy string, req *dom
 	}
 	if r.CreatedBy == closedBy {
 		return nil, domain.ErrSelfApprovalNotAllowed
+	}
+	// The votes were cast on the text frozen at proposal; refuse to resolve if the stored text has drifted from it.
+	if r.Lifecycle.ContentDigest != "" && domain.ContentDigest(r.Content) != r.Lifecycle.ContentDigest {
+		return nil, domain.ErrTextChanged
 	}
 
 	var votesFor, votesAgainst, abstentions, votesCast int
@@ -652,7 +783,10 @@ func (s *PgStore) CloseVoting(ctx context.Context, id, closedBy string, req *dom
 		return nil, mapPgError(err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, err
+	}
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -676,8 +810,25 @@ func (s *PgStore) SupersedeResolution(ctx context.Context, id string, req *domai
 	if err != nil {
 		return nil, err
 	}
-	if r.Status != domain.ResolutionStatusPassed {
+	if r.Status != domain.ResolutionStatusPassed && r.Status != domain.ResolutionStatusExecuted {
 		return nil, domain.ErrResolutionNotPassed
+	}
+	// The replacing resolution must be a different, decided resolution of this tenant and entity.
+	if req.SupersededBy == id {
+		return nil, domain.ErrInvalidSupersession
+	}
+	var replStatus, replEntity string
+	if err := tx.QueryRow(ctx,
+		`SELECT status, legal_entity_id FROM board_resolutions WHERE resolution_id=$1 AND tenant_id=$2`,
+		req.SupersededBy, tenantID).Scan(&replStatus, &replEntity); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.ErrInvalidSupersession
+		}
+		return nil, mapPgError(err)
+	}
+	if replEntity != r.LegalEntityID ||
+		(domain.ResolutionStatus(replStatus) != domain.ResolutionStatusPassed && domain.ResolutionStatus(replStatus) != domain.ResolutionStatusExecuted) {
+		return nil, domain.ErrInvalidSupersession
 	}
 
 	now := time.Now().UTC()
@@ -695,7 +846,10 @@ func (s *PgStore) SupersedeResolution(ctx context.Context, id string, req *domai
 		return nil, mapPgError(err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, err
+	}
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -748,8 +902,10 @@ func (s *PgStore) GetVoteLedger(ctx context.Context, id string) ([]domain.CastVo
 	}
 
 	rows, err := tx.Query(ctx,
-		`SELECT resolution_id, voter_principal_id, vote, cast_at, cast_by FROM board_resolution_votes
-		 WHERE resolution_id=$1 AND tenant_id=$2 ORDER BY cast_at`, id, tenantID)
+		`SELECT v.resolution_id, v.voter_principal_id, v.vote, v.cast_at, v.cast_by,
+		        EXISTS (SELECT 1 FROM board_resolution_conflicts c WHERE c.resolution_id=v.resolution_id AND c.tenant_id=v.tenant_id AND c.voter_principal_id=v.voter_principal_id)
+		   FROM board_resolution_votes v
+		 WHERE v.resolution_id=$1 AND v.tenant_id=$2 ORDER BY v.cast_at, v.voter_principal_id`, id, tenantID)
 	if err != nil {
 		return nil, mapPgError(err)
 	}
@@ -759,7 +915,7 @@ func (s *PgStore) GetVoteLedger(ctx context.Context, id string) ([]domain.CastVo
 	for rows.Next() {
 		var rec domain.CastVoteRecord
 		var v string
-		if err := rows.Scan(&rec.ResolutionID, &rec.VoterPrincipalID, &v, &rec.CastAt, &rec.CastBy); err != nil {
+		if err := rows.Scan(&rec.ResolutionID, &rec.VoterPrincipalID, &v, &rec.CastAt, &rec.CastBy, &rec.ConflictDeclared); err != nil {
 			return nil, err
 		}
 		rec.Vote = domain.Vote(v)
@@ -787,6 +943,14 @@ func (s *PgStore) GetQuorumEvidence(ctx context.Context, id string) (*domain.Quo
 	r, err := scanResolution(ctx, tx, id, tenantID, false)
 	if err != nil {
 		return nil, err
+	}
+
+	if r.Lifecycle.VotingPolicyID != nil {
+		// Decided by entitlement under a voting policy: the head-count fields below do not apply, and a NOT_EVALUATED
+		// answer is truer than a zero-based "quorum met". The tally endpoint carries the real figures.
+		return &domain.QuorumEvidence{
+			ResolutionID: id, RosterAsOf: derefStr(r.Lifecycle.RosterAsOf), RosterBasis: "ENTITLEMENT_SNAPSHOT_SEE_TALLY",
+		}, nil
 	}
 
 	var rosterSize int
@@ -827,5 +991,23 @@ func (s *PgStore) GetQuorumEvidence(ctx context.Context, id string) (*domain.Quo
 		VotesAgainst:    votesAgainst,
 		Abstentions:     abstentions,
 		QuorumMet:       votesCast >= quorumThreshold,
+		RosterAsOf:      derefStr(r.Lifecycle.RosterAsOf),
+		RosterBasis:     rosterBasis(r.Lifecycle.RosterVerification),
 	}, nil
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// rosterBasis states where the voter population came from: it is asserted by the caller at OpenVoting, not read from
+// a director or shareholder register, so it is UNVERIFIED unless that ever changes.
+func rosterBasis(v string) string {
+	if v == "" {
+		return domain.MarkerNotChecked
+	}
+	return v
 }

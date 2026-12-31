@@ -43,6 +43,8 @@ type SignatureEnvelope struct {
 	DocumentHash    string `json:"document_hash,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
+	// RowVersion increments on every update; send it back as expected_version for optimistic concurrency.
+	RowVersion int64 `json:"row_version"`
 }
 
 type CreateEnvelopeRequest struct {
@@ -55,6 +57,10 @@ type CreateEnvelopeRequest struct {
 	ContractID      string `json:"contract_id,omitempty"`
 	DocumentVaultID string `json:"document_vault_id,omitempty"`
 	DocumentHash    string `json:"document_hash,omitempty"`
+
+	// Draft stores the envelope as PENDING without sending it, so the signer set can
+	// be built and validated before the explicit send.
+	Draft bool `json:"draft,omitempty"`
 }
 
 type UpdateStatusRequest struct {

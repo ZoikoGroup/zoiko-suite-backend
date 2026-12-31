@@ -13,9 +13,20 @@ create_db() {
 EOSQL
 }
 
+# Applies the named first migration, then every later forward migration the
+# service ships in the same directory (name order, *.down.sql skipped). The
+# callers below only name 000001, which used to leave every later migration
+# (outbox, RLS, legal-domain tables, ...) unapplied on a fresh phase-5 volume.
 apply_migration() {
   echo "Applying migration: $1 -> $2"
   psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$1" -f "$2"
+  local dir f
+  dir="$(dirname "$2")"
+  for f in $(LC_ALL=C ls "$dir"/*.sql | grep -v '\.down\.sql$' | LC_ALL=C sort); do
+    [ "$f" = "$2" ] && continue
+    echo "Applying migration: $1 -> $f"
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$1" -f "$f"
+  done
 }
 
 # ── Contract Lifecycle ────────────────────────────────────────────────────────

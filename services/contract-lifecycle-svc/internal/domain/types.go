@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -138,9 +139,23 @@ type Contract struct {
 	DocumentHash      *string `json:"document_hash,omitempty"`
 	AutoRenew         bool    `json:"auto_renew"`
 	RenewalNoticeDays *int    `json:"renewal_notice_days,omitempty"`
+	// JurisdictionProfile: forum, incorporation jurisdiction, performance location, regulatory regimes and the
+	// jurisdiction review state, each its own field. Not columns of contracts (contract_jurisdiction_profiles);
+	// the governing law stays Jurisdiction above. Filled on create/get/update responses.
+	JurisdictionProfile
 	CreatedBy         string  `json:"created_by"`
 	CreatedAt            time.Time  `json:"created_at"`
 	UpdatedAt            time.Time  `json:"updated_at"`
+	RowVersion int64 `json:"row_version"`
+	// ReferenceChecks is the latest check of each reference the contract carries (template_id, document_vault_id,
+	// jurisdiction): VERIFIED, MISMATCH or NOT_CHECKED with a reason. It is read from contract_reference_checks and
+	// is not a column of contracts; absent when none has been recorded.
+	ReferenceChecks []ReferenceCheck `json:"reference_checks,omitempty"`
+	// ExecutionState (NOT_EXECUTED / EXECUTION_EVIDENCE_SUBMITTED / EXECUTED) and ExecutionRecord (how the execution was
+	// evidenced: method, policy, evidence, reviewer) are derived on read from contract_execution_* tables; they are not
+	// columns of contracts and are distinct from status, signature_status and effective_at.
+	ExecutionState  string           `json:"execution_state,omitempty"`
+	ExecutionRecord *ExecutionRecord `json:"execution_record,omitempty"`
 }
 
 // ContractVersion is an immutable snapshot of a contract at a point in time.
@@ -177,6 +192,21 @@ type CreateContractRequest struct {
 	TemplateID        string `json:"template_id,omitempty"`
 	AutoRenew         bool   `json:"auto_renew,omitempty"`
 	RenewalNoticeDays *int   `json:"renewal_notice_days,omitempty"`
+	// Separate jurisdiction facts (all optional; invalid shape -> 422). JurisdictionUnresolvedRef is an explicitly
+	// unresolved raw reference, only allowed when no governing-law jurisdiction is given.
+	ForumJurisdiction         string   `json:"forum_jurisdiction,omitempty"`
+	IncorporationJurisdiction string   `json:"incorporation_jurisdiction,omitempty"`
+	PerformanceLocation       string   `json:"performance_location,omitempty"`
+	RegulatoryRegimes         []string `json:"regulatory_regimes,omitempty"`
+	JurisdictionUnresolvedRef string   `json:"jurisdiction_unresolved_ref,omitempty"`
+	// ImportedExecutedInstrument records a pre-existing, externally executed instrument as UNVERIFIED historical
+	// evidence; ImportSourceReference (required with it) says where it came from.
+	ImportedExecutedInstrument bool   `json:"imported_executed_instrument,omitempty"`
+	ImportSourceReference      string `json:"import_source_reference,omitempty"`
+	// ImportSourceSHA256 is the content hash of the vault version named by ImportSourceReference (required with it; ZS-LEG-DEC-055 L23).
+	ImportSourceSHA256 string `json:"import_source_sha256,omitempty"`
+	// ImportFile is a placeholder that is only ever REFUSED (422 import_file_upload_unsupported): file upload is deferred.
+	ImportFile json.RawMessage `json:"import_file,omitempty"`
 }
 
 type UpdateContractRequest struct {
@@ -193,6 +223,11 @@ type UpdateContractRequest struct {
 	TemplateID        string `json:"template_id,omitempty"`
 	AutoRenew         *bool  `json:"auto_renew,omitempty"`
 	RenewalNoticeDays *int   `json:"renewal_notice_days,omitempty"`
+	ForumJurisdiction         string    `json:"forum_jurisdiction,omitempty"`
+	IncorporationJurisdiction string    `json:"incorporation_jurisdiction,omitempty"`
+	PerformanceLocation       string    `json:"performance_location,omitempty"`
+	RegulatoryRegimes         *[]string `json:"regulatory_regimes,omitempty"`
+	JurisdictionUnresolvedRef string    `json:"jurisdiction_unresolved_ref,omitempty"`
 }
 
 type SubmitReviewRequest struct {
@@ -205,6 +240,10 @@ type ApproveContractRequest struct {
 	// decision that authorized this approval. Verified GRANTED before the
 	// write proceeds — see handler.ApproveContract.
 	GovernanceDecisionID string `json:"governance_decision_id"`
+	// DocumentVaultID and DocumentHash optionally seal the final document at approval. When sealed, execution
+	// must present the same digest or the approval is invalidated. DocumentHash requires DocumentVaultID.
+	DocumentVaultID string `json:"document_vault_id,omitempty"`
+	DocumentHash    string `json:"document_hash,omitempty"`
 }
 
 type SendForSignatureRequest struct {

@@ -167,6 +167,7 @@ func TestDRC05_AmendEnvelope_VoidsOldCreatesNew(t *testing.T) {
 	}, "amender-1")
 	require.NoError(t, err)
 	require.NotEqual(t, env.EnvelopeID, newEnv.EnvelopeID)
+	require.Equal(t, string(domain.EnvelopePending), newEnv.Status, "the replacement is a PENDING draft, never SENT without the authority check")
 
 	old, err := es.GetEnvelopeByID(ctx, env.EnvelopeID)
 	require.NoError(t, err)

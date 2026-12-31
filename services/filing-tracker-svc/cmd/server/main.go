@@ -17,14 +17,17 @@ import (
 
 	"zoiko.io/filing-tracker-svc/internal/authz"
 	"zoiko.io/filing-tracker-svc/internal/config"
+	"zoiko.io/filing-tracker-svc/internal/containment"
 	svcenvelope "zoiko.io/filing-tracker-svc/internal/envelope"
 	"zoiko.io/filing-tracker-svc/internal/events"
 	"zoiko.io/filing-tracker-svc/internal/handler"
 	"zoiko.io/filing-tracker-svc/internal/health"
 	"zoiko.io/filing-tracker-svc/internal/idempotency"
+	"zoiko.io/filing-tracker-svc/internal/jurisdictions"
 	"zoiko.io/filing-tracker-svc/internal/middleware"
 	"zoiko.io/filing-tracker-svc/internal/mtls"
 	"zoiko.io/filing-tracker-svc/internal/outbox"
+	"zoiko.io/filing-tracker-svc/internal/sweep"
 	"zoiko.io/filing-tracker-svc/internal/store"
 	"zoiko.io/filing-tracker-svc/internal/telemetry"
 )
@@ -41,6 +44,9 @@ func main() {
 	if err != nil {
 		logger.Fatal("failed to load config", zap.Error(err))
 	}
+	events.SetResidencyRegion(cfg.EventResidencyRegion)
+	events.SetStrictPayload(cfg.EventStrictPayload)
+	logger.Info("legal event payload validation", zap.Bool("event_strict_payload", cfg.EventStrictPayload))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -62,7 +68,10 @@ func main() {
 		logger.Info("connected to postgres database")
 	}
 
+	// No document-vault verifier is wired: evidence can never be marked VERIFIED until a real vault client is
+	// connected (ZS-LEG-DEC-055 S8). The store treats a nil verifier as NOT_CONNECTED.
 	pgStore := store.NewPgStore(pool)
+	logger.Warn("document vault verification is NOT_CONNECTED: permit evidence cannot be marked VERIFIED", zap.String("environment_tier", string(cfg.Tier)))
 	brokers := strings.Split(cfg.KafkaBrokers, ",")
 	publisher := events.NewKafkaPublisher(brokers, cfg.KafkaEventsTopic, logger)
 
@@ -79,7 +88,9 @@ func main() {
 		authzClient = authz.NewClient(cfg.AuthzServiceURL)
 	}
 
-	h := handler.New(pgStore, authzClient, logger).WithFilingTypes(cfg.FilingTypes)
+	h := handler.New(pgStore, authzClient, logger).WithFilingTypes(cfg.FilingTypes).
+		WithContainment(containment.NewStore(pool)).
+		WithJurisdictions(jurisdictions.NewClient(cfg.JurisdictionRulesURL))
 	if len(cfg.FilingTypes) > 0 {
 		logger.Info("filing types restricted by configuration", zap.Strings("filing_types", cfg.FilingTypes))
 	}
@@ -89,7 +100,20 @@ func main() {
 	relayCtx, stopRelay := context.WithCancel(context.Background())
 	defer stopRelay()
 	if pool != nil {
-		go outbox.NewRelay(pool, publisher, 0, 0, logger).Start(relayCtx)
+		rs := cfg.Relay
+		go outbox.NewRelay(pool, publisher, rs.Interval, rs.BatchSize, logger).
+			WithBackoff(rs.BaseBackoff, rs.MaxBackoff).WithLease(rs.Lease).
+			WithPublishTimeout(rs.PublishTimeout).WithTripAfter(rs.TripAfter).Start(relayCtx)
+		// Announces permit renewal-due and date-expired notices. Events only: it never changes a status.
+		go sweep.New(pgStore, logger).Run(relayCtx)
+		// F6: alert (never release) when an ENGAGED containment switch passes its review deadline.
+		// Q7: with CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL set it repeats once per elapsed interval; unset it announces once.
+		go sweep.RunContainmentOverdue(relayCtx, containment.NewStore(pool).WithOverdueRepeatInterval(cfg.ContainmentReviewOverdueRepeatInterval), sweep.Interval, logger)
+		// F6: alert (never release) when an ENGAGED switch is within the window of its review deadline. Off unless enabled.
+		if cfg.ContainmentReviewDueSoonEnabled {
+			logger.Info("containment review-due-soon alert enabled", zap.Duration("window", cfg.ContainmentReviewDueSoonWindow))
+			go sweep.RunContainmentDueSoon(relayCtx, containment.NewStore(pool), cfg.ContainmentReviewDueSoonWindow, sweep.Interval, logger)
+		}
 	}
 
 	r := chi.NewRouter()
@@ -103,7 +127,7 @@ func main() {
 	// handler so no request reaches business logic without a resolved tenant,
 	// actor, correlation and — on material writes — an idempotency key.
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
-	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
+	r.Use(envelopeMiddleware(svcenvelope.DefaultReporter()))
 
 	// Replay protection for material writes: a retried POST/PUT with the same
 	// Idempotency-Key gets the first answer instead of running twice. Placed after
@@ -114,6 +138,15 @@ func main() {
 	r.Get("/readyz", health.ReadyzHandler(pool))
 
 	handler.RegisterRoutes(r, h)
+	handler.RegisterPermitRoutes(r, handler.NewPermitHandler(h, pgStore))
+	handler.RegisterLeadRoutes(r, handler.NewLeadHandler(h, pgStore))
+
+	// Governed redrive of quarantined outbox events (Q16): list, single requeue, scoped redrive, maker-checker for bulk.
+	redriveCfg, err := handler.RedriveConfigFromEnv()
+	if err != nil {
+		logger.Fatal("invalid outbox redrive configuration", zap.Error(err))
+	}
+	handler.RegisterOutboxRedriveRoutes(r, handler.NewOutboxRedriveHandler(authzClient, pgStore, logger, redriveCfg))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

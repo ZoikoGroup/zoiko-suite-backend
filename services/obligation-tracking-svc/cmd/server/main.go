@@ -17,6 +17,8 @@ import (
 
 	"zoiko.io/obligation-tracking-svc/internal/authz"
 	"zoiko.io/obligation-tracking-svc/internal/config"
+	"zoiko.io/obligation-tracking-svc/internal/containment"
+	"zoiko.io/obligation-tracking-svc/internal/contracts"
 	svcenvelope "zoiko.io/obligation-tracking-svc/internal/envelope"
 	"zoiko.io/obligation-tracking-svc/internal/events"
 	"zoiko.io/obligation-tracking-svc/internal/handler"
@@ -25,6 +27,7 @@ import (
 	"zoiko.io/obligation-tracking-svc/internal/middleware"
 	"zoiko.io/obligation-tracking-svc/internal/mtls"
 	"zoiko.io/obligation-tracking-svc/internal/outbox"
+	"zoiko.io/obligation-tracking-svc/internal/retention"
 	"zoiko.io/obligation-tracking-svc/internal/store"
 	"zoiko.io/obligation-tracking-svc/internal/telemetry"
 )
@@ -45,6 +48,9 @@ func main() {
 	if err != nil {
 		logger.Fatal("failed to load config", zap.Error(err))
 	}
+	events.SetResidencyRegion(cfg.EventResidencyRegion)
+	events.SetStrictPayload(cfg.EventStrictPayload)
+	logger.Info("legal event payload validation", zap.Bool("event_strict_payload", cfg.EventStrictPayload))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -80,7 +86,19 @@ func main() {
 		authzClient = authz.NewClient(cfg.AuthzServiceURL)
 	}
 
-	h := handler.New(pgStore, authzClient, logger)
+	h := handler.New(pgStore, authzClient, logger).
+		WithExt(pgStore).
+		WithDisputes(pgStore).
+		WithRequireEvidence(cfg.RequireEvidence).
+		WithSplitActions(cfg.SplitActionsEnforced).
+		WithContainment(containment.NewStore(pool))
+	if cc := contracts.NewClient(cfg.ContractLifecycleURL); cc != nil {
+		h.WithContracts(cc)
+	}
+	// Legal-hold check on dispute withdrawal (B9): a nil client reads NOT_CONFIGURED, which queues a withdrawal review.
+	if rc := retention.NewClient(cfg.RetentionRegistryURL, cfg.RetentionDisputeRecordClass); rc != nil {
+		h.WithHoldChecker(rc)
+	}
 
 	// Transactional outbox relay: delivers the events each store write
 	// committed into outbox_events, retrying until Kafka accepts them.
@@ -88,6 +106,14 @@ func main() {
 	defer stopRelay()
 	if pool != nil {
 		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
+		if cfg.DueSweepInterval > 0 {
+			go runDueSweep(relayCtx, pgStore, cfg.DueSweepInterval, logger)
+			// F6: alert (never release) when an ENGAGED containment switch passes its review deadline.
+			go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool).WithReviewOverdueRepeat(cfg.ReviewOverdueRepeatInterval), cfg.DueSweepInterval, logger)
+			if cfg.ReviewDueSoonEnabled {
+				go runContainmentDueSoonSweep(relayCtx, containment.NewStore(pool), cfg.DueSweepInterval, cfg.ReviewDueSoonWindow, logger)
+			}
+		}
 	}
 
 	r := chi.NewRouter()
@@ -101,7 +127,7 @@ func main() {
 	// handler so no request reaches business logic without a resolved tenant,
 	// actor, correlation and — on material writes — an idempotency key.
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
-	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
+	r.Use(envelopeMiddleware(svcenvelope.DefaultReporter()))
 
 	// Replay protection for material writes: a retried POST/PUT with the same
 	// Idempotency-Key gets the first answer instead of running twice. Placed after
@@ -112,6 +138,13 @@ func main() {
 	r.Get("/readyz", health.ReadyzHandler(pool))
 
 	handler.RegisterRoutes(r, h)
+
+	// Governed redrive of quarantined outbox events (Q16): list, single requeue, scoped redrive, maker-checker for bulk.
+	redriveCfg, err := handler.RedriveConfigFromEnv()
+	if err != nil {
+		logger.Fatal("invalid outbox redrive configuration", zap.Error(err))
+	}
+	handler.RegisterOutboxRedriveRoutes(r, handler.NewOutboxRedriveHandler(authzClient, pgStore, logger, redriveCfg))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
@@ -144,4 +177,84 @@ func main() {
 		pool.Close()
 	}
 	logger.Info("server stopped cleanly")
+}
+
+// runDueSweep announces ACTIVE obligations whose due date has arrived as DUE (obligation.due), once at start and then
+// every interval. A failed pass is logged and retried on the next tick.
+func runDueSweep(ctx context.Context, st store.ExtStore, every time.Duration, logger *zap.Logger) {
+	pass := func() {
+		n, err := st.MarkDueSweep(ctx, time.Now(), 500)
+		if err != nil {
+			logger.Error("due sweep failed", zap.Error(err))
+			return
+		}
+		if n > 0 {
+			logger.Info("obligations announced as due", zap.Int("count", n))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
+}
+
+// runContainmentOverdueSweep emits a review-overdue event for every ENGAGED containment switch (per-entity and tenant-wide)
+// past its review deadline, once at start and then every interval. It only alerts: an overdue switch keeps blocking until an
+// evidenced restore (D13). A failed pass is logged and retried on the next tick. It shares OBLIGATION_DUE_SWEEP_INTERVAL.
+func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, every time.Duration, logger *zap.Logger) {
+	pass := func() {
+		n, err := st.SweepOverdueReviews(ctx, time.Now(), 500)
+		if err != nil {
+			logger.Error("containment review-overdue sweep failed", zap.Error(err))
+			return
+		}
+		if n > 0 {
+			logger.Warn("containment switches past their review deadline (still blocking)", zap.Int("count", n))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
+}
+
+// runContainmentDueSoonSweep emits a review-due-soon event for every ENGAGED containment switch (per-entity and tenant-wide)
+// whose review deadline falls within window, once at start and then every interval. It only alerts: it never releases,
+// restores, extends or changes a switch. A failed pass is logged and retried on the next tick.
+func runContainmentDueSoonSweep(ctx context.Context, st *containment.Store, every, window time.Duration, logger *zap.Logger) {
+	pass := func() {
+		n, err := st.SweepDueSoonReviews(ctx, time.Now(), window, 500)
+		if err != nil {
+			logger.Error("containment review-due-soon sweep failed", zap.Error(err))
+			return
+		}
+		if n > 0 {
+			logger.Warn("containment switches due for review soon (still blocking)", zap.Int("count", n), zap.Duration("window", window))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
 }

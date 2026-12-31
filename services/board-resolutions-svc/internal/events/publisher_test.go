@@ -71,7 +71,7 @@ func TestPublish_RepeatEventsOnSameResolution_GetDistinctEventIDs(t *testing.T) 
 
 	for i := 0; i < 2; i++ {
 		err := p.Publish(context.Background(), events.PublishParams{
-			EventType: "resolution.votes_recorded", EntityID: "res-1", TenantID: "tenant-1",
+			EventType: "resolution.vote_cast", EntityID: "res-1", TenantID: "tenant-1",
 			ActorID: "voter-1", CorrelationID: "corr-x",
 			Payload: map[string]int{"attempt": i + 1},
 		})

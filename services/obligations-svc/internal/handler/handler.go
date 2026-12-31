@@ -75,6 +75,8 @@ type ObligationStore interface {
 
 // Handler holds all HTTP handler methods.
 type Handler struct {
+	// splitActions is LEGAL_SPLIT_ACTIONS_ENFORCED (ZS-LEG-DEC-083 E5); see authz.SplitRoutes.
+	splitActions bool
 	store                 ObligationStore
 	jurisdictionValidator jurisdiction.Validator
 	authz                 authz.Client
@@ -84,6 +86,9 @@ type Handler struct {
 	links                 ControlLinkStore
 	log                   *zap.Logger
 	clocks                *clockDeps
+	feed                  *feedDeps
+	licences              *licenceDeps
+	deadlines             *deadlineDeps
 }
 
 // New constructs a Handler. The legal-entity registry check is off until
@@ -410,6 +415,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	registerCompletionRoutes(r, h)
 	registerClockRoutes(r, h)
 	registerConsoleRoutes(r, h)
+	registerLicenceRoutes(r, h)
+	registerLicenceDeadlineRoutes(r, h)
 }
 
 func correlationIDMiddleware(next http.Handler) http.Handler {
@@ -1826,4 +1833,11 @@ func unmetToStrings(unmet []evidencereq.Unmet) []string {
 		result[i] = u.EvidenceType + ": " + u.Reason
 	}
 	return result
+}
+
+// WithSplitActions sets LEGAL_SPLIT_ACTIONS_ENFORCED (ZS-LEG-DEC-083 E5): false enforces the legacy action of each split
+// route, true the distinct action instead of it. See authz.SplitRoutes.
+func (h *Handler) WithSplitActions(enforced bool) *Handler {
+	h.splitActions = enforced
+	return h
 }

@@ -1,0 +1,1681 @@
+openapi: 3.1.0
+info:
+  title: esignature-integration-svc
+  version: 1.1.0
+  description: |
+    Electronic Signature Adapter (LEG-08) and Signature, Seal & Attestation Orchestrator (DRC-05,
+    ZS-SVC-S-001 section 7). Owns signature envelopes, signature profiles, signer participants,
+    provider attempts, completion evidence, certificate validation records, signed-artifact
+    verifications and the per-envelope audit trail.
+
+    This service never fabricates provider facts. SENT, DELIVERED and SIGNED, and signer progress
+    (viewed, signed, declined), come only from a configured provider adapter. With none configured the
+    provider-asserted routes answer 503 `esignature_provider_not_configured` and record nothing.
+
+    Identity and envelope: requests carry the platform service input contract headers
+    (ZS-ARCH-SVC-001 v2.0 section 4). `X-Tenant-Id` and `X-Principal-Id` are set by the gateway after
+    identity verification; a request without a tenant is 401. On material writes the envelope policy also
+    requires `Idempotency-Key` and `X-Legal-Entity-Id` (enforcement mode ZS_ENVELOPE_ENFORCEMENT, default
+    write-strict). `/healthz` and `/readyz` are exempt. Errors from this service are JSON documents
+    `{"error": "<message or code>"}` (see Error); the envelope middleware's own refusals use its violation
+    document.
+
+    Authorization: every route except the plain envelope reads and the probes calls authorization-svc
+    for the permission action named in `x-required-action`. Denied is 403; authorization-svc
+    unreachable is 503 (fail closed). `x-required-action: NONE` means the route only enforces the
+    tenant boundary.
+
+    Optional optimistic concurrency (migration 007): envelopes and participants carry `row_version`
+    (integer, starts at 1, incremented by a database trigger on every update). The state-changing routes
+    marked `x-expected-version: true` accept an optional `expected_version` (integer >= 1) in the JSON body
+    or the `X-Expected-Version` header. Absent: behaviour is unchanged. Present and different from the
+    current `row_version`: 409 `version_conflict` carrying the current `row_version`, checked inside the
+    same transaction under the row lock before anything changes. Present but not an integer >= 1, or the
+    header and body disagree: 400 `invalid_expected_version`. Do not confuse `row_version` with contract
+    or clause versions.
+
+    Marker values. `approval_check` is one of NOT_CHECKED, NOT_CONFIGURED, VERIFIED, REJECTED:
+    NOT_CONFIGURED when no contract-approval service is configured, NOT_CHECKED when the envelope names no
+    contract or the approval service could not be asked. Signer `authority_status` and the certificate
+    validation `status` report NOT_CHECKED until a person records a decision. These markers mean "no
+    evidence", never "ok". This service does not emit UNVERIFIED, NOT_CONNECTED or NOT_EVALUATED.
+
+    Events (transactional publish, key `<tenant>/<envelope_id>`): esignature.envelope.created, .sent,
+    .delivered, .signed, .voided, .invalidated, .unknown_resolved; esignature.signature.completed,
+    .declined, .outcome_unknown; esignature.artifact.verified, .verification_failed.
+servers:
+  - url: http://localhost:8095
+security:
+  - gatewayIdentity: []
+tags:
+  - name: outbox-redrive
+    description: S7 quarantined outbox events and their governed, audited redrive (maker-checker for bulk)
+  - name: envelopes
+    description: Envelope create, read and status (DRC-05 / LEG-08)
+  - name: signature-profiles
+    description: Governed signing contract an envelope is signed under (DRC-05)
+  - name: participants
+    description: Per-signer progress and authority (DRC-05 / LEG-08)
+  - name: provider-attempts
+    description: Outbound provider calls tracked apart from envelope status (DRC-05)
+  - name: completion-evidence
+    description: Sealed completion record and signed artifact (DRC-05 / LEG-08)
+  - name: governance
+    description: LEG-08 spec closure, send/void/refresh/resolve, certificate validation, audit
+  - name: probes
+paths:
+  /healthz:
+    get:
+      tags: [probes]
+      operationId: healthz
+      summary: Liveness probe
+      x-required-action: NONE
+      security: []
+      responses:
+        '200': {description: Alive}
+  /readyz:
+    get:
+      tags: [probes]
+      operationId: readyz
+      summary: Readiness probe (database ping)
+      x-required-action: NONE
+      security: []
+      responses:
+        '200': {description: Ready}
+        '503': {description: Database not reachable}
+  /v1/esignature/envelopes:
+    parameters:
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {$ref: '#/components/parameters/RequestID'}
+      - {$ref: '#/components/parameters/CorrelationID'}
+      - {$ref: '#/components/parameters/SourceChannel'}
+    post:
+      tags: [envelopes]
+      operationId: createEnvelope
+      summary: Create a draft envelope (draft=true). Immediate create-and-send is refused
+      description: |
+        Only `draft: true` is accepted: the envelope is stored PENDING and never contacts a provider. Add the
+        signers, validate each signer's authority (POST /v1/esignature/participants/{participant_id}/validate-authority),
+        then send it with POST /v1/esignature/envelopes/{id}/send, which requires every SIGNER participant, including the primary signer,
+        to have validated authority. Without `draft` the request is refused with 409 `immediate_send_not_permitted`
+        before anything is stored or any provider is contacted, because creating and sending in one call would
+        skip that authority check. (A deployment without governance keeps the legacy immediate send.) A
+        contract-bound draft is checked against the contract's approval at send time.
+      x-required-action: ENVELOPE_CREATE
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateEnvelope'}
+      responses:
+        '201':
+          description: Created (a PENDING draft)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Envelope'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409':
+          description: immediate_send_not_permitted (draft is not true; create a draft and send it), or contract_not_approved
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '501':
+          description: Draft envelopes are not enabled on this deployment
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '502': {$ref: '#/components/responses/ProviderOutcome'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [envelopes]
+      operationId: listEnvelopes
+      summary: List the tenant's envelopes, optionally for one legal entity or contract
+      x-required-action: NONE
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: contract_id, in: query, description: Narrow to envelopes bound to this contract, schema: {type: string}}
+      responses:
+        '200':
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [envelopes, total]
+                properties:
+                  envelopes: {type: array, items: {$ref: '#/components/schemas/Envelope'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+  /v1/esignature/envelopes/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {$ref: '#/components/parameters/EnvelopeID'}
+    get:
+      tags: [envelopes]
+      operationId: getEnvelope
+      summary: Get one envelope (tenant-scoped; another tenant's id is 404)
+      x-required-action: NONE
+      responses:
+        '200':
+          description: The envelope, including row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Envelope'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+  /v1/esignature/envelopes/{id}/status:
+    parameters:
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {$ref: '#/components/parameters/EnvelopeID'}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      - {$ref: '#/components/parameters/LegalEntityHeader'}
+      - {$ref: '#/components/parameters/ExpectedVersionHeader'}
+    post: &updateStatus
+      tags: [envelopes]
+      operationId: updateEnvelopeStatus
+      summary: Record an envelope status (SENT, DELIVERED, SIGNED, VOIDED)
+      description: |
+        SENT, DELIVERED and SIGNED are provider facts: with no adapter for the envelope's provider the route
+        is 503 and nothing is recorded. Transitions are forward-only (database trigger); a refused transition
+        is 409. With governance on, moving a PENDING envelope to SENT, DELIVERED or SIGNED is refused with 409
+        `status_send_not_permitted`: it must go through POST /v1/esignature/envelopes/{id}/send so signer authority is checked. PATCH is an
+        alias of POST.
+      x-required-action: ENVELOPE_STATUS_UPDATE
+      x-expected-version: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateStatus'}
+      responses:
+        '200':
+          description: Updated; the body carries the new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Envelope'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    patch:
+      <<: *updateStatus
+      operationId: patchEnvelopeStatus
+      summary: Record an envelope status (alias of POST)
+  /v1/esignature/envelopes/{id}/send:
+    parameters: &envelopeWriteParams
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {$ref: '#/components/parameters/EnvelopeID'}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      - {$ref: '#/components/parameters/LegalEntityHeader'}
+      - {$ref: '#/components/parameters/ExpectedVersionHeader'}
+    post:
+      tags: [governance]
+      operationId: sendEnvelope
+      summary: SendEnvelope, bind the signer set and call the provider (PENDING envelope with a document digest)
+      description: |
+        Requires `document_hash` on the envelope, a configured provider, no unresolved UNKNOWN outcome and
+        VALIDATED signing authority for every SIGNER participant, including one carrying the primary
+        signer's email (otherwise 409). Binds the signer set digest, records a PENDING provider attempt before
+        the provider is called, then records exactly what came back. A provider timeout leaves the envelope
+        PENDING_UNKNOWN (502 `provider_outcome_unknown`); nothing is retried or replaced. The route is only
+        registered when the governance surface is enabled. The body, if any, is ignored except for
+        `expected_version`.
+      x-required-action: ENVELOPE_SEND
+      x-expected-version: true
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExpectedVersionBody'}
+      responses:
+        '200':
+          description: Sent
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SendResult'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/ProviderOutcome'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/void:
+    parameters: *envelopeWriteParams
+    post:
+      tags: [governance]
+      operationId: voidEnvelope
+      summary: VoidEnvelope (a PENDING envelope is voided locally; otherwise the provider is asked)
+      x-required-action: ENVELOPE_VOID
+      x-expected-version: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VoidEnvelope'}
+      responses:
+        '200':
+          description: Voided
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Envelope'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '501':
+          description: The configured provider adapter cannot void envelopes
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '502': {$ref: '#/components/responses/ProviderOutcome'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/refresh-status:
+    parameters: *envelopeWriteParams
+    post:
+      tags: [governance]
+      operationId: refreshEnvelopeStatus
+      summary: RefreshStatus, ask the provider for its own view and apply it forward-only
+      x-required-action: ENVELOPE_STATUS_UPDATE
+      x-expected-version: true
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExpectedVersionBody'}
+      responses:
+        '200':
+          description: The envelope after applying the provider's status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Envelope'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '501':
+          description: The configured provider adapter cannot report envelope status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '502':
+          description: provider_status_unavailable; the refresh failed and asserted nothing
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProviderOutcomeError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/resolve-unknown:
+    parameters: *envelopeWriteParams
+    post:
+      tags: [governance]
+      operationId: resolveUnknownOutcome
+      summary: ResolveUnknownOutcome, close an UNKNOWN provider attempt on the original envelope citing the provider reference
+      x-required-action: PROVIDER_ATTEMPT_RECONCILE
+      x-expected-version: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveUnknown'}
+      responses:
+        '200':
+          description: The envelope and the resolved attempt
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  envelope: {$ref: '#/components/schemas/Envelope'}
+                  attempt: {$ref: '#/components/schemas/ProviderAttempt'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/verify-artifact:
+    parameters: 
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {$ref: '#/components/parameters/EnvelopeID'}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      - {$ref: '#/components/parameters/LegalEntityHeader'}
+    post:
+      tags: [governance]
+      operationId: verifySignedArtifact
+      summary: VerifySignedArtifact, compare a supplied digest with the sealed one (append-only record)
+      description: The comparison is local; the result is a record, not a statement about legal validity. Not an aggregate transition, so expected_version does not apply.
+      x-required-action: SIGNED_ARTIFACT_VERIFY
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VerifyArtifact'}
+      responses:
+        '200':
+          description: The verification record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArtifactVerification'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/integrity-check:
+    parameters: *envelopeWriteParams
+    post:
+      tags: [governance]
+      operationId: checkEnvelopeIntegrity
+      summary: Invalidate (void) a bound envelope whose signer set or document digest changed
+      description: This service invalidates its own record only; `provider_void_required` is true when the provider still holds the envelope and this service did not and cannot assert it was voided there.
+      x-required-action: ENVELOPE_VOID
+      x-expected-version: true
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/IntegrityCheck'}
+      responses:
+        '200':
+          description: INTACT, INVALIDATED, NOT_BOUND or NOT_APPLICABLE
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IntegrityResult'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/signers:
+    parameters: &envelopeReadParams
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {$ref: '#/components/parameters/EnvelopeID'}
+    get:
+      tags: [governance]
+      operationId: getSignerStatus
+      summary: GetSignerStatus, signer progress and unchecked authority counts
+      x-required-action: PARTICIPANT_READ
+      responses:
+        '200':
+          description: Signer status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SignerStatus'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/audit-trail:
+    parameters: *envelopeReadParams
+    get:
+      tags: [governance]
+      operationId: getAuditTrail
+      summary: GetAuditTrail, the append-only per-envelope audit events
+      x-required-action: ENVELOPE_AUDIT_READ
+      responses:
+        '200':
+          description: Events oldest first, with the governance state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events: {type: array, items: {$ref: '#/components/schemas/AuditEvent'}}
+                  total: {type: integer}
+                  governance: {$ref: '#/components/schemas/EnvelopeGovernance'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/governance:
+    parameters: *envelopeReadParams
+    get:
+      tags: [governance]
+      operationId: getEnvelopeGovernance
+      summary: LEG-08 state of the envelope (digest binding, approval check, void/invalidation reasons)
+      x-required-action: ENVELOPE_AUDIT_READ
+      responses:
+        '200':
+          description: Governance state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EnvelopeGovernance'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/certificate-validation:
+    parameters: *envelopeReadParams
+    get:
+      tags: [governance]
+      operationId: getCertificateValidation
+      summary: GetCertificateValidation, the latest record or NOT_CHECKED when none exists
+      x-required-action: CERTIFICATE_VALIDATION_READ
+      responses:
+        '200':
+          description: Latest validation and its effect under the envelope's profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CertificateValidationView'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [governance]
+      operationId: recordCertificateValidation
+      summary: Record a certificate validation result with its source and evidence (append-only)
+      description: An assertion by the caller, attributed to them. Not an aggregate transition, so expected_version does not apply.
+      x-required-action: CERTIFICATE_VALIDATION_RECORD
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordCertificateValidation'}
+      responses:
+        '201':
+          description: Recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CertificateValidation'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/signed-artifact:
+    parameters: *envelopeReadParams
+    get:
+      tags: [governance]
+      operationId: getSignedArtifact
+      summary: GetSignedArtifact, sealed metadata and what has been checked about it (bytes stay in document-vault)
+      x-required-action: COMPLETION_EVIDENCE_READ
+      responses:
+        '200':
+          description: Sealed evidence, certificate view and latest verification
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SignedArtifactView'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/bind-profile:
+    parameters: *envelopeWriteParams
+    post:
+      tags: [signature-profiles]
+      operationId: bindSignatureProfile
+      summary: Bind an ACTIVE signature profile to an envelope (once)
+      x-required-action: ENVELOPE_PROFILE_BIND
+      x-expected-version: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BindProfile'}
+      responses:
+        '200':
+          description: The envelope with its new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Envelope'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/amend:
+    parameters: *envelopeWriteParams
+    post:
+      tags: [envelopes]
+      operationId: amendEnvelope
+      summary: Void a non-terminal envelope and create its PENDING replacement (supersedes_envelope_id)
+      description: A SIGNED or VOIDED envelope cannot be amended. The old envelope is voided and the replacement created in one transaction. The replacement is created PENDING (a draft with no signers): add and validate its signers, then send it with POST /v1/esignature/envelopes/{id}/send.
+      x-required-action: ENVELOPE_AMEND
+      x-expected-version: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AmendEnvelope'}
+      responses:
+        '201':
+          description: The replacement envelope (PENDING)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Envelope'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/attempts:
+    parameters: *envelopeReadParams
+    post:
+      tags: [provider-attempts]
+      operationId: recordProviderAttempt
+      summary: Record a provider attempt (idempotent on envelope and idempotency_key in the body)
+      x-required-action: PROVIDER_ATTEMPT_RECORD
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordProviderAttempt'}
+      responses:
+        '201':
+          description: The attempt (a replay of the same key returns the existing attempt)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProviderAttempt'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [provider-attempts]
+      operationId: listProviderAttempts
+      summary: List an envelope's provider attempts
+      x-required-action: PROVIDER_ATTEMPT_READ
+      responses:
+        '200':
+          description: Attempts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  attempts: {type: array, items: {$ref: '#/components/schemas/ProviderAttempt'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/participants:
+    parameters: *envelopeReadParams
+    post:
+      tags: [participants]
+      operationId: addParticipant
+      summary: Add a participant (only until the signer set is bound at send)
+      description: The `expected_version` here is the envelope's row_version; adding a participant does not change it. Once the signer set is bound the route is 409.
+      x-required-action: PARTICIPANT_MANAGE
+      x-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/ExpectedVersionHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddParticipant'}
+      responses:
+        '201':
+          description: Added
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Participant'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [participants]
+      operationId: listParticipants
+      summary: List an envelope's participants
+      x-required-action: PARTICIPANT_READ
+      responses:
+        '200':
+          description: Participants, each with row_version
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  participants: {type: array, items: {$ref: '#/components/schemas/Participant'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/envelopes/{id}/completion-evidence:
+    parameters: *envelopeReadParams
+    post:
+      tags: [completion-evidence]
+      operationId: sealCompletionEvidence
+      summary: Seal completion evidence (SIGNED envelope only, once)
+      description: |
+        409 when the envelope is not SIGNED, evidence already exists, or the latest certificate validation
+        is expired or revoked and the profile blocks on that. A malformed completed_artifact_hash
+        currently surfaces as 500 rather than 400 (existing behaviour, not changed here).
+      x-required-action: COMPLETION_EVIDENCE_SEAL
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SealCompletionEvidence'}
+      responses:
+        '201':
+          description: Sealed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CompletionEvidence'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [completion-evidence]
+      operationId: getCompletionEvidence
+      summary: Get the sealed completion evidence
+      x-required-action: COMPLETION_EVIDENCE_READ
+      responses:
+        '200':
+          description: The evidence
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CompletionEvidence'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404':
+          description: Envelope not found, or nothing sealed yet
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/contracts/{contract_id}/signature-status:
+    parameters:
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {name: contract_id, in: path, required: true, schema: {type: string}}
+    get:
+      tags: [completion-evidence]
+      operationId: getContractSignatureStatus
+      summary: Whether an envelope bound to the contract is SIGNED with sealed completion evidence
+      description: Reports state only. `completed` is true only when an envelope is SIGNED and its evidence is sealed; SIGNED alone is not enough.
+      x-required-action: COMPLETION_EVIDENCE_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Contract signature status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContractSignatureStatus'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/profiles:
+    post: &createProfile
+      tags: [signature-profiles]
+      operationId: createSignatureProfile
+      summary: Create a signature profile (DRAFT)
+      x-required-action: SIGNATURE_PROFILE_CREATE
+      parameters:
+        - {$ref: '#/components/parameters/TenantID'}
+        - {$ref: '#/components/parameters/PrincipalID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateSignatureProfile'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SignatureProfile'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/profiles/:
+    post:
+      <<: *createProfile
+      operationId: createSignatureProfileTrailingSlash
+      summary: Create a signature profile (trailing-slash alias of POST /v1/esignature/profiles)
+  /v1/esignature/profiles/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {$ref: '#/components/parameters/ProfileID'}
+    get:
+      tags: [signature-profiles]
+      operationId: getSignatureProfile
+      summary: Get a signature profile
+      x-required-action: SIGNATURE_PROFILE_READ
+      responses:
+        '200':
+          description: The profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SignatureProfile'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/profiles/{id}/activate:
+    parameters:
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {$ref: '#/components/parameters/ProfileID'}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      - {$ref: '#/components/parameters/LegalEntityHeader'}
+    post:
+      tags: [signature-profiles]
+      operationId: activateSignatureProfile
+      summary: Activate a DRAFT profile; its terms are immutable from then on
+      x-required-action: SIGNATURE_PROFILE_ACTIVATE
+      responses:
+        '200':
+          description: Activated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SignatureProfile'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/profiles/{id}/retire:
+    parameters:
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {$ref: '#/components/parameters/ProfileID'}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      - {$ref: '#/components/parameters/LegalEntityHeader'}
+    post:
+      tags: [signature-profiles]
+      operationId: retireSignatureProfile
+      summary: Retire an ACTIVE profile
+      x-required-action: SIGNATURE_PROFILE_RETIRE
+      responses:
+        '200':
+          description: Retired
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SignatureProfile'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/attempts/{attempt_id}/reconcile:
+    parameters:
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {name: attempt_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      - {$ref: '#/components/parameters/LegalEntityHeader'}
+    post:
+      tags: [provider-attempts]
+      operationId: reconcileProviderAttempt
+      summary: Reconcile an UNKNOWN attempt to SUCCEEDED or FAILED
+      description: Authorization is coarse (no legal-entity pre-check); tenant scoping is enforced by the attempt lookup. Prefer POST .../resolve-unknown, which also moves the envelope.
+      x-required-action: PROVIDER_ATTEMPT_RECONCILE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReconcileAttempt'}
+      responses:
+        '200':
+          description: The reconciled attempt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProviderAttempt'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/participants/{participant_id}/mark-viewed:
+    parameters: &participantWriteParams
+      - {$ref: '#/components/parameters/TenantID'}
+      - {$ref: '#/components/parameters/PrincipalID'}
+      - {$ref: '#/components/parameters/ParticipantID'}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      - {$ref: '#/components/parameters/LegalEntityHeader'}
+      - {$ref: '#/components/parameters/ExpectedVersionHeader'}
+    post:
+      tags: [participants]
+      operationId: markParticipantViewed
+      summary: Record that a signer viewed the document (INVITED to VIEWED)
+      description: Signer progress is a provider fact; with no provider configured the route is 503 `esignature_provider_not_configured`.
+      x-required-action: PARTICIPANT_MANAGE
+      x-expected-version: true
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExpectedVersionBody'}
+      responses:
+        '200':
+          description: The participant with its new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Participant'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/participants/{participant_id}/mark-signed:
+    parameters: *participantWriteParams
+    post:
+      tags: [participants]
+      operationId: markParticipantSigned
+      summary: Record that a signer signed (VIEWED to SIGNED); the last signer moves the envelope to SIGNED
+      description: Signer progress is a provider fact; with no provider configured the route is 503 `esignature_provider_not_configured`.
+      x-required-action: PARTICIPANT_MANAGE
+      x-expected-version: true
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExpectedVersionBody'}
+      responses:
+        '200':
+          description: The participant with its new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Participant'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/participants/{participant_id}/decline:
+    parameters: *participantWriteParams
+    post:
+      tags: [participants]
+      operationId: declineParticipant
+      summary: Record that a signer declined (INVITED or VIEWED to DECLINED); moves the envelope to DECLINED
+      description: Signer progress is a provider fact; with no provider configured the route is 503 `esignature_provider_not_configured`.
+      x-required-action: PARTICIPANT_MANAGE
+      x-expected-version: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeclineParticipant'}
+      responses:
+        '200':
+          description: The participant with its new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Participant'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/esignature/participants/{participant_id}/validate-authority:
+    parameters: *participantWriteParams
+    post:
+      tags: [participants]
+      operationId: validateSignerAuthority
+      summary: Record that a signer's authority was validated or rejected, by someone other than whoever added the signer
+      x-required-action: SIGNER_AUTHORITY_VALIDATE
+      x-expected-version: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ValidateAuthority'}
+      responses:
+        '200':
+          description: The participant with its new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Participant'}
+        '400': {$ref: '#/components/responses/BadRequestOrExpectedVersion'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  # ---------------------------------------------------------------- outbox redrive (S7)
+  /v1/admin/outbox/parked:
+    get:
+      tags: [outbox-redrive]
+      operationId: listParkedOutboxEvents
+      summary: Quarantined outbox events of a legal entity, oldest first
+      description: An event is quarantined when it can never be delivered as it is (a permanent delivery error), or, for a row the old ten-attempt cap had stranded, with the reason LEGACY_ATTEMPT_CAP_STRANDED. The relay retries every recoverable failure for as long as it takes, so a broker outage never quarantines an event.
+      x-required-action: OUTBOX_PARKED_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: event_type, in: query, required: false, schema: {type: string}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 500}}
+        - {name: offset, in: query, required: false, schema: {type: integer, minimum: 0}}
+      responses:
+        '200':
+          description: Quarantined events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  parked: {type: array, items: {$ref: '#/components/schemas/ParkedOutboxEvent'}}
+                  count: {type: integer}
+        '400': {description: legal_entity_id missing}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized for the legal entity}
+        '503': {description: authorization-svc unavailable (fails closed)}
+  /v1/admin/outbox/{outbox_event_id}/requeue:
+    parameters:
+      - {name: outbox_event_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      tags: [outbox-redrive]
+      operationId: requeueOutboxEvent
+      summary: Redrive ONE quarantined event (one authorized actor)
+      description: Authorized against the event's own legal entity. Only a quarantined, unpublished event can be requeued; the event id, aggregate and payload are untouched and no business command is re-run. Recorded append-only with its reason.
+      x-required-action: OUTBOX_EVENT_REQUEUE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RequeueOutboxEvent'}
+      responses:
+        '200':
+          description: The recorded requeue
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRequeue'}
+        '400': {description: reason missing}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized for the event's legal entity}
+        '404': {description: No such event (or another tenant's)}
+        '409': {description: The event is not quarantined (already published, or the relay is still retrying it)}
+        '422': {description: The event names no legal entity, so it cannot be authorized}
+        '503': {description: authorization-svc unavailable (fails closed)}
+  /v1/admin/outbox/redrives:
+    post:
+      tags: [outbox-redrive]
+      operationId: requestOutboxRedrive
+      summary: Request a scoped redrive of quarantined events
+      description: Scope is a legal entity plus an optional event type, event id list and minimum age. The request freezes the eligible event ids. At most the direct limit (default 25 rows) executes at once for this one actor (200). More rows is a BULK redrive, recorded and waiting for a DIFFERENT actor to approve it before expires_at (202). Original event ids and payloads are preserved and no business command is re-run.
+      x-required-action: OUTBOX_REDRIVE_REQUEST
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/OutboxRedriveRequest'}
+      responses:
+        '200':
+          description: Executed (within the direct limit)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRedrive'}
+        '202':
+          description: Bulk, waiting for a second actor's approval
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRedrive'}
+        '400': {description: legal_entity_id or reason missing, or a malformed scope}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized for the legal entity}
+        '409': {description: 'Nothing in the scope is quarantined and unpublished; or, with the response body has code consumer_inbox_not_confirmed, the scope is BULK and REDRIVE_CONSUMER_INBOX_CONFIRMED is not true. That flag is an unverified operator attestation (no consumer inbox is inspected), not a check. A dry run is unaffected (Q25)'}
+        '422': {description: The scope names more events than one redrive may hold}
+        '429': {description: The actor reached the redrive request rate limit (default 10 per hour)}
+        '503': {description: authorization-svc unavailable (fails closed)}
+    get:
+      tags: [outbox-redrive]
+      operationId: listOutboxRedrives
+      summary: Redrive requests of a legal entity, newest first
+      x-required-action: OUTBOX_REDRIVE_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: status, in: query, required: false, schema: {type: string, enum: [PENDING_APPROVAL, EXECUTED, REJECTED, EXPIRED]}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 200}}
+        - {name: offset, in: query, required: false, schema: {type: integer, minimum: 0}}
+      responses:
+        '200':
+          description: Redrives
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  redrives: {type: array, items: {$ref: '#/components/schemas/OutboxRedrive'}}
+                  count: {type: integer}
+        '400': {description: legal_entity_id missing}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized for the legal entity}
+        '503': {description: authorization-svc unavailable (fails closed)}
+  /v1/admin/outbox/redrives/{redrive_id}:
+    parameters:
+      - {name: redrive_id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      tags: [outbox-redrive]
+      operationId: getOutboxRedrive
+      summary: One redrive request and its outcome
+      x-required-action: OUTBOX_REDRIVE_READ
+      responses:
+        '200':
+          description: The redrive
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRedrive'}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized for the redrive's legal entity}
+        '404': {description: No such redrive (or another tenant's)}
+        '503': {description: authorization-svc unavailable (fails closed)}
+  /v1/admin/outbox/redrives/{redrive_id}/approve:
+    parameters:
+      - {name: redrive_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      tags: [outbox-redrive]
+      operationId: approveOutboxRedrive
+      summary: Approve, and so execute, a bulk redrive (maker-checker)
+      description: The approver must differ from the requester (403, also enforced by a database trigger) and the request must not have expired (410). Eligibility is re-checked under row locks at execution; rows the relay has since published are skipped and counted.
+      x-required-action: OUTBOX_REDRIVE_APPROVE
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/OutboxRedriveDecision'}
+      responses:
+        '200':
+          description: The executed redrive
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRedrive'}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized, or the approver is the requester}
+        '404': {description: No such redrive (or another tenant's)}
+        '409': {description: 'Already decided, or not a bulk redrive; or, with the response body has code consumer_inbox_not_confirmed, REDRIVE_CONSUMER_INBOX_CONFIRMED is not true, so a pending bulk request cannot be approved while the flag is off. That flag is an unverified operator attestation, not a check. Reject still works (Q25)'}
+        '410': {description: The request expired}
+        '503': {description: authorization-svc unavailable (fails closed)}
+  /v1/admin/outbox/redrives/{redrive_id}/reject:
+    parameters:
+      - {name: redrive_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      tags: [outbox-redrive]
+      operationId: rejectOutboxRedrive
+      summary: Reject a bulk redrive request
+      x-required-action: OUTBOX_REDRIVE_APPROVE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/OutboxRedriveDecision'}
+      responses:
+        '200':
+          description: The rejected redrive
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRedrive'}
+        '400': {description: note missing}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized, or the decider is the requester}
+        '404': {description: No such redrive (or another tenant's)}
+        '409': {description: Already decided, or not a bulk redrive}
+        '410': {description: The request expired}
+        '503': {description: authorization-svc unavailable (fails closed)}
+
+components:
+  securitySchemes:
+    gatewayIdentity:
+      type: apiKey
+      in: header
+      name: X-Principal-Id
+      description: Set by the gateway from the verified identity; the tenant comes from X-Tenant-Id. Never taken from a body or query.
+  parameters:
+    TenantID: {name: X-Tenant-Id, in: header, required: true, description: "Tenant context set by the gateway; missing is 401", schema: {type: string}}
+    PrincipalID: {name: X-Principal-Id, in: header, required: true, description: "Verified caller; checked against authorization-svc. Missing is 401 on routes that authorize", schema: {type: string}}
+    RequestID: {name: X-Request-Id, in: header, required: false, schema: {type: string}}
+    CorrelationID: {name: X-Correlation-ID, in: header, required: false, schema: {type: string}}
+    SourceChannel: {name: X-Source-Channel, in: header, required: false, schema: {type: string}}
+    IdempotencyKey: {name: Idempotency-Key, in: header, required: true, description: "Required on material writes by the envelope policy; a replay with the same key and body returns the first response", schema: {type: string}}
+    LegalEntityHeader: {name: X-Legal-Entity-Id, in: header, required: true, description: "Required on material writes by the envelope policy", schema: {type: string}}
+    ExpectedVersionHeader:
+      name: X-Expected-Version
+      in: header
+      required: false
+      description: Optional. The aggregate's row_version this change is based on; same as expected_version in the body. Mismatch is 409 version_conflict; malformed is 400.
+      schema: {type: integer, minimum: 1}
+    EnvelopeID: {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    ProfileID: {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    ParticipantID: {name: participant_id, in: path, required: true, schema: {type: string, format: uuid}}
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: authorization-svc unreachable (fail closed), or esignature_provider_not_configured
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    BadRequestOrExpectedVersion:
+      description: Invalid body or field, or invalid_expected_version (not an integer >= 1, or header and body disagree)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    ConflictOrVersion:
+      description: version_conflict (expected_version differs from the current row_version; nothing changed) or a state conflict
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - {$ref: '#/components/schemas/VersionConflict'}
+              - {$ref: '#/components/schemas/Error'}
+    ProviderOutcome:
+      description: provider_outcome_unknown, provider_send_failed or provider_void_failed; the envelope status shown is what is recorded
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ProviderOutcomeError'}
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: {type: string, description: "Message or machine code such as esignature_provider_not_configured, contract_not_approved, invalid_expected_version"}
+        message: {type: string}
+      additionalProperties: true
+    VersionConflict:
+      type: object
+      required: [error, row_version]
+      properties:
+        error: {type: string, enum: [version_conflict]}
+        message: {type: string}
+        row_version: {type: integer, minimum: 1, description: The aggregate's current row_version}
+        expected_version: {type: integer, minimum: 1}
+    ProviderOutcomeError:
+      type: object
+      properties:
+        error: {type: string, enum: [provider_outcome_unknown, provider_send_failed, provider_void_failed, provider_status_unavailable]}
+        envelope_id: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/EnvelopeStatus'}
+        message: {type: string}
+    ExpectedVersionBody:
+      type: object
+      description: "Only expected_version is read; other fields are ignored."
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ExpectedVersion:
+      type: integer
+      minimum: 1
+      description: Optional. Must equal the aggregate's current row_version or the request is 409 version_conflict; absent means no check.
+    EnvelopeStatus:
+      type: string
+      enum: [PENDING, SENT, DELIVERED, SIGNED, VOIDED, DECLINED, EXPIRED, PENDING_UNKNOWN]
+      description: PENDING is stored and unsent. SENT, DELIVERED and SIGNED are asserted only by a provider. SIGNED, VOIDED, DECLINED and EXPIRED are terminal.
+    ApprovalCheck:
+      type: string
+      enum: [NOT_CHECKED, NOT_CONFIGURED, VERIFIED, REJECTED]
+      description: NOT_CHECKED and NOT_CONFIGURED mean no approval evidence exists; they are not a pass.
+    Envelope:
+      type: object
+      properties:
+        envelope_id: {type: string, format: uuid}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        provider: {type: string, description: Provider adapter name, for example DOCUSIGN or ADOBE_SIGN}
+        document_title: {type: string}
+        signer_email: {type: string}
+        signer_name: {type: string}
+        status: {$ref: '#/components/schemas/EnvelopeStatus'}
+        external_ref: {type: string, description: The provider's own reference; omitted until a provider returned one}
+        contract_id: {type: string}
+        document_vault_id: {type: string}
+        document_hash: {type: string, pattern: '^[0-9a-f]{64}$', description: sha256 of the document as sent}
+        row_version: {type: integer, minimum: 1, description: Increments on every update; send it back as expected_version}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    CreateEnvelope:
+      type: object
+      required: [legal_entity_id, document_title, signer_email]
+      properties:
+        legal_entity_id: {type: string}
+        provider: {type: string, description: Required for a draft; otherwise resolves the configured adapter}
+        document_title: {type: string}
+        signer_email: {type: string}
+        signer_name: {type: string}
+        contract_id: {type: string}
+        document_vault_id: {type: string}
+        document_hash: {type: string, description: 'sha256 hex, optional "sha256:" prefix; requires document_vault_id'}
+        draft: {type: boolean, description: "Must be true: stores PENDING without sending. false or absent is refused with 409 immediate_send_not_permitted"}
+    UpdateStatus:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string, enum: [SENT, DELIVERED, SIGNED, VOIDED]}
+        external_ref: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    VoidEnvelope:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ResolveUnknown:
+      type: object
+      required: [outcome, provider_response_ref]
+      properties:
+        attempt_id: {type: string, format: uuid, description: Defaults to the latest UNKNOWN attempt}
+        outcome: {type: string, enum: [SUCCEEDED, FAILED]}
+        provider_response_ref: {type: string, description: The provider reference that proves the answer}
+        external_ref: {type: string, description: Required to resolve a SEND as SUCCEEDED when the envelope has none}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    VerifyArtifact:
+      type: object
+      required: [artifact_hash]
+      properties:
+        artifact_hash: {type: string, description: 'sha256 hex, optional "sha256:" prefix'}
+    IntegrityCheck:
+      type: object
+      properties:
+        document_hash: {type: string, description: Digest of the document as it stands now}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    IntegrityResult:
+      type: object
+      properties:
+        envelope_id: {type: string, format: uuid}
+        result: {type: string, enum: [INTACT, INVALIDATED, NOT_BOUND, NOT_APPLICABLE]}
+        reasons: {type: array, items: {type: string}}
+        status: {$ref: '#/components/schemas/EnvelopeStatus'}
+        provider_void_required: {type: boolean}
+    SendResult:
+      type: object
+      properties:
+        envelope: {$ref: '#/components/schemas/Envelope'}
+        signer_set_digest: {type: string}
+        approval_check: {$ref: '#/components/schemas/ApprovalCheck'}
+        approval_detail: {type: string}
+        signer_authority_unchecked: {type: integer, description: Count of SIGNER participants whose authority is still NOT_CHECKED}
+    EnvelopeGovernance:
+      type: object
+      properties:
+        envelope_id: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/EnvelopeStatus'}
+        signer_set_digest: {type: string}
+        signer_set_bound_at: {type: string, format: date-time}
+        approval_check: {$ref: '#/components/schemas/ApprovalCheck'}
+        approval_detail: {type: string}
+        approved_contract_version: {type: integer}
+        invalidated_at: {type: string, format: date-time}
+        invalidation_reason: {type: string}
+        void_reason: {type: string}
+        status_before_unknown: {type: string}
+        certificate_failure_action: {type: string, enum: [REVIEW, BLOCK]}
+        unresolved_unknown_attempts: {type: integer}
+    AuditEvent:
+      type: object
+      properties:
+        audit_id: {type: string, format: uuid}
+        envelope_id: {type: string, format: uuid}
+        event_type: {type: string}
+        actor_id: {type: string}
+        detail: {type: object, additionalProperties: true}
+        occurred_at: {type: string, format: date-time}
+    AuthorityStatus:
+      type: string
+      enum: [NOT_CHECKED, VALIDATED, REJECTED]
+      description: NOT_CHECKED until a validator other than whoever added the signer decides.
+    ParticipantState: {type: string, enum: [INVITED, VIEWED, SIGNED, DECLINED]}
+    ParticipantRole: {type: string, enum: [SIGNER, WITNESS, APPROVER, CC]}
+    Participant:
+      type: object
+      properties:
+        participant_id: {type: string, format: uuid}
+        tenant_id: {type: string}
+        envelope_id: {type: string, format: uuid}
+        email: {type: string}
+        name: {type: string}
+        role: {$ref: '#/components/schemas/ParticipantRole'}
+        participant_state: {$ref: '#/components/schemas/ParticipantState'}
+        invited_at: {type: string, format: date-time}
+        viewed_at: {type: string, format: date-time}
+        signed_at: {type: string, format: date-time}
+        declined_at: {type: string, format: date-time}
+        decline_reason: {type: string}
+        authority_status: {$ref: '#/components/schemas/AuthorityStatus'}
+        authority_evidence_ref: {type: string}
+        authority_validated_by: {type: string}
+        authority_validated_at: {type: string, format: date-time}
+        added_by_principal_id: {type: string}
+        row_version: {type: integer, minimum: 1}
+    AddParticipant:
+      type: object
+      required: [email, name]
+      properties:
+        email: {type: string}
+        name: {type: string}
+        role: {$ref: '#/components/schemas/ParticipantRole'}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    DeclineParticipant:
+      type: object
+      properties:
+        reason: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ValidateAuthority:
+      type: object
+      required: [outcome, evidence_ref]
+      properties:
+        outcome: {type: string, enum: [VALIDATED, REJECTED]}
+        evidence_ref: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    SignerStatus:
+      type: object
+      properties:
+        envelope_id: {type: string, format: uuid}
+        envelope_status: {$ref: '#/components/schemas/EnvelopeStatus'}
+        primary_signer_email: {type: string}
+        signer_set_digest: {type: string}
+        participants: {type: array, items: {$ref: '#/components/schemas/Participant'}}
+        total: {type: integer}
+        signed: {type: integer}
+        declined: {type: integer}
+        pending: {type: integer}
+        authority_unchecked: {type: integer}
+    SignatureProfile:
+      type: object
+      properties:
+        profile_id: {type: string, format: uuid}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        assurance_level: {type: string, enum: [SES, AES, QES]}
+        jurisdiction: {type: string}
+        identity_requirement: {type: string, enum: [EMAIL_ONLY, KBA, GOV_ID, VIDEO_ID]}
+        witness_required: {type: boolean}
+        certificate_failure_action: {type: string, enum: [REVIEW, BLOCK]}
+        status: {type: string, enum: [DRAFT, ACTIVE, RETIRED]}
+        created_by_principal_id: {type: string}
+        created_at: {type: string, format: date-time}
+        activated_at: {type: string, format: date-time}
+        retired_at: {type: string, format: date-time}
+    CreateSignatureProfile:
+      type: object
+      required: [legal_entity_id, assurance_level, identity_requirement]
+      properties:
+        legal_entity_id: {type: string}
+        assurance_level: {type: string, enum: [SES, AES, QES]}
+        jurisdiction: {type: string}
+        identity_requirement: {type: string, enum: [EMAIL_ONLY, KBA, GOV_ID, VIDEO_ID]}
+        witness_required: {type: boolean}
+        certificate_failure_action: {type: string, enum: [REVIEW, BLOCK], default: REVIEW}
+    BindProfile:
+      type: object
+      required: [profile_id]
+      properties:
+        profile_id: {type: string, format: uuid}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    AmendEnvelope:
+      type: object
+      required: [new_envelope]
+      properties:
+        new_envelope: {$ref: '#/components/schemas/CreateEnvelope'}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    AttemptAction: {type: string, enum: [SEND, VOID, CHECK_STATUS]}
+    AttemptOutcome:
+      type: string
+      enum: [PENDING, SUCCEEDED, FAILED, UNKNOWN]
+      description: UNKNOWN is left only by reconciliation citing a provider reference, never by a blind retry.
+    ProviderAttempt:
+      type: object
+      properties:
+        attempt_id: {type: string, format: uuid}
+        tenant_id: {type: string}
+        envelope_id: {type: string, format: uuid}
+        idempotency_key: {type: string}
+        provider: {type: string}
+        attempted_action: {$ref: '#/components/schemas/AttemptAction'}
+        outcome: {$ref: '#/components/schemas/AttemptOutcome'}
+        provider_response_ref: {type: string}
+        error_detail: {type: string}
+        attempted_at: {type: string, format: date-time}
+        resolved_at: {type: string, format: date-time}
+        resolved_by_principal_id: {type: string}
+    RecordProviderAttempt:
+      type: object
+      required: [idempotency_key, attempted_action]
+      properties:
+        idempotency_key: {type: string}
+        provider: {type: string}
+        attempted_action: {$ref: '#/components/schemas/AttemptAction'}
+        outcome: {$ref: '#/components/schemas/AttemptOutcome'}
+        provider_response_ref: {type: string}
+        error_detail: {type: string}
+    ReconcileAttempt:
+      type: object
+      required: [outcome]
+      properties:
+        outcome: {type: string, enum: [SUCCEEDED, FAILED]}
+        provider_response_ref: {type: string}
+    SealCompletionEvidence:
+      type: object
+      required: [completion_certificate_ref, completed_artifact_hash]
+      properties:
+        completion_certificate_ref: {type: string}
+        completed_artifact_hash: {type: string, minLength: 64, maxLength: 64, description: sha256 hex of the signed artifact}
+    CompletionEvidence:
+      type: object
+      properties:
+        evidence_id: {type: string, format: uuid}
+        tenant_id: {type: string}
+        envelope_id: {type: string, format: uuid}
+        completion_certificate_ref: {type: string}
+        completed_artifact_hash: {type: string}
+        sealed_at: {type: string, format: date-time}
+        sealed_by_principal_id: {type: string}
+    CertificateStatus:
+      type: string
+      enum: [NOT_CHECKED, VALID, EXPIRED, REVOKED, UNKNOWN]
+      description: NOT_CHECKED is the absence of any record. It is not VALID.
+    RecordCertificateValidation:
+      type: object
+      required: [status, certificate_ref, evidence_ref, source]
+      properties:
+        status: {type: string, enum: [VALID, EXPIRED, REVOKED, UNKNOWN]}
+        certificate_ref: {type: string}
+        valid_from: {type: string, format: date-time}
+        valid_to: {type: string, format: date-time}
+        evidence_ref: {type: string}
+        source: {type: string}
+    CertificateValidation:
+      type: object
+      properties:
+        validation_id: {type: string, format: uuid}
+        envelope_id: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/CertificateStatus'}
+        certificate_ref: {type: string}
+        valid_from: {type: string, format: date-time}
+        valid_to: {type: string, format: date-time}
+        evidence_ref: {type: string}
+        source: {type: string}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+    CertificateValidationView:
+      type: object
+      properties:
+        envelope_id: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/CertificateStatus'}
+        failure_action: {type: string, enum: [REVIEW, BLOCK]}
+        latest: {$ref: '#/components/schemas/CertificateValidation'}
+        effect: {type: string, enum: [BLOCK, REVIEW, NONE]}
+    ArtifactVerification:
+      type: object
+      properties:
+        verification_id: {type: string, format: uuid}
+        envelope_id: {type: string, format: uuid}
+        supplied_hash: {type: string}
+        sealed_hash: {type: string}
+        hash_result: {type: string}
+        certificate_status: {$ref: '#/components/schemas/CertificateStatus'}
+        outcome: {type: string, enum: [VERIFIED, HASH_MISMATCH, REVIEW_REQUIRED, BLOCKED]}
+        verified_by: {type: string}
+        verified_at: {type: string, format: date-time}
+    SignedArtifactView:
+      type: object
+      properties:
+        envelope_id: {type: string, format: uuid}
+        evidence: {$ref: '#/components/schemas/CompletionEvidence'}
+        certificate: {$ref: '#/components/schemas/CertificateValidationView'}
+        latest_verification: {$ref: '#/components/schemas/ArtifactVerification'}
+    ContractSignatureStatus:
+      type: object
+      properties:
+        contract_id: {type: string}
+        completed: {type: boolean, description: True only when an envelope is SIGNED and its completion evidence is sealed}
+        envelopes:
+          type: array
+          items:
+            type: object
+            properties:
+              envelope_id: {type: string, format: uuid}
+              provider: {type: string}
+              status: {$ref: '#/components/schemas/EnvelopeStatus'}
+              document_hash: {type: string}
+              evidence_sealed: {type: boolean}
+              completed_artifact_hash: {type: string}
+              updated_at: {type: string, format: date-time}
+
+    RequeueOutboxEvent:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+        evidence_ref: {type: string}
+    ParkedOutboxEvent:
+      type: object
+      properties:
+        outbox_event_id: {type: string, format: uuid}
+        aggregate_type: {type: string}
+        aggregate_id: {type: string}
+        event_type: {type: string}
+        legal_entity_id: {type: string}
+        publish_attempts: {type: integer}
+        last_error: {type: [string, 'null']}
+        last_error_class: {type: [string, 'null'], enum: [TRANSIENT, PERMANENT, null]}
+        quarantine_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        parked_at: {type: [string, 'null'], format: date-time, description: When the event was quarantined; never an invented time}
+        age_seconds: {type: integer, format: int64}
+        requeues: {type: integer}
+    OutboxRequeue:
+      type: object
+      properties:
+        requeue_id: {type: string, format: uuid}
+        redrive_id: {type: [string, 'null'], format: uuid}
+        outbox_event_id: {type: string, format: uuid, description: The ORIGINAL event id, unchanged}
+        legal_entity_id: {type: string}
+        event_type: {type: string}
+        attempts_before: {type: integer}
+        last_error: {type: [string, 'null']}
+        parked_at: {type: [string, 'null'], format: date-time}
+        reason: {type: string}
+        evidence_ref: {type: [string, 'null']}
+        requested_by: {type: string}
+        approved_by: {type: [string, 'null']}
+        requested_at: {type: string, format: date-time}
+    OutboxRedriveRequest:
+      type: object
+      required: [legal_entity_id, reason]
+      properties:
+        legal_entity_id: {type: string}
+        event_type: {type: string}
+        event_ids: {type: array, items: {type: string, format: uuid}}
+        older_than_seconds: {type: integer, format: int64, minimum: 0}
+        reason: {type: string}
+        evidence_ref: {type: string}
+        dry_run: {type: boolean, description: "Read-only preview of the rows a real request would freeze and the mode that would apply; nothing is recorded and reason is not required. Response is the same 200 with dry_run true, mode, would_requeue_count, event_ids."}
+    OutboxRedriveDecision:
+      type: object
+      properties:
+        note: {type: string, description: Required to reject}
+    OutboxRedrive:
+      type: object
+      properties:
+        redrive_id: {type: string, format: uuid}
+        legal_entity_id: {type: string}
+        mode: {type: string, enum: [DIRECT, BULK]}
+        status: {type: string, enum: [PENDING_APPROVAL, EXECUTED, REJECTED, EXPIRED]}
+        scope: {type: object}
+        event_ids: {type: array, items: {type: string, format: uuid}, description: The frozen list of original event ids the request names}
+        requested_count: {type: integer}
+        direct_limit: {type: integer}
+        reason: {type: string}
+        evidence_ref: {type: [string, 'null']}
+        requested_by: {type: string}
+        requested_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+        decided_by: {type: [string, 'null']}
+        decided_at: {type: [string, 'null'], format: date-time}
+        decision_note: {type: [string, 'null']}
+        requeued_count: {type: [integer, 'null']}
+        skipped_count: {type: [integer, 'null']}
+        ineligible_event_ids: {type: array, items: {type: string, format: uuid}}

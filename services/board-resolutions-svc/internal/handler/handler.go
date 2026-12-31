@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/board-resolutions-svc/internal/authz"
+	"zoiko.io/board-resolutions-svc/internal/containment"
 	"zoiko.io/board-resolutions-svc/internal/domain"
 	"zoiko.io/board-resolutions-svc/internal/events"
 	"zoiko.io/board-resolutions-svc/internal/evidencereq"
@@ -46,7 +47,13 @@ type Handler struct {
 	publisher   events.Publisher
 	authz       AuthZClient
 	evidenceReq EvidenceReqClient
-	logger      *zap.Logger
+	// register reads the voter population from the registers; nil when CORPORATE_ACTIONS_URL is unset.
+	register RegisterClient
+	logger   *zap.Logger
+	// contain and guard are Round 2 Q13 emergency containment; nil guard refuses contained commands (default deny).
+	contain *containment.API
+	tenantContain *containment.TenantAPI
+	guard   containment.Guard
 }
 
 func New(st store.Store, pub events.Publisher, az AuthZClient, er EvidenceReqClient, logger *zap.Logger) *Handler {
@@ -156,19 +163,36 @@ func requireSelfAttribution(w http.ResponseWriter, field, value, principalID str
 // used to answer 500 "failed to …", which reports a caller's bad date or a
 // missing tenant as an outage.
 func (h *Handler) writeStoreErr(w http.ResponseWriter, what string, err error) {
+	var ce *domain.CodedError
+	var vc *domain.VersionConflictError
 	switch {
+	case errors.As(err, &ce):
+		writeCoded(w, ce)
+	case errors.Is(err, domain.ErrExternalAdoptionExists):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.As(err, &vc):
+		writeVersionConflict(w, vc)
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, http.StatusUnauthorized, "tenant scope missing")
 	case errors.Is(err, domain.ErrInvalidField):
-		writeError(w, http.StatusBadRequest, "a submitted field is not a valid value")
+		// A validator in this service wraps the sentinel with the reason it refused (which field and what it may
+		// be). That text is authored here, never a database message, so the caller is told it. A bare sentinel is
+		// a value Postgres could not accept, and says only that.
+		msg := err.Error()
+		if msg == domain.ErrInvalidField.Error() {
+			msg = "a submitted field is not a valid value"
+		}
+		writeError(w, http.StatusBadRequest, msg)
 	case errors.Is(err, domain.ErrMeetingNotFound):
 		writeError(w, http.StatusNotFound, "board meeting not found")
+	case errors.Is(err, domain.ErrMeetingClosed):
+		writeError(w, http.StatusConflict, domain.ErrMeetingClosed.Error())
 	case errors.Is(err, domain.ErrResolutionNotFound):
 		writeError(w, http.StatusNotFound, "board resolution not found")
 	case errors.Is(err, domain.ErrResolutionAlreadyFinalized):
 		writeError(w, http.StatusConflict, "resolution is already finalized")
 	case errors.Is(err, domain.ErrSelfApprovalNotAllowed):
-		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
+		writeSelfApprovalRefused(w)
 	case errors.Is(err, domain.ErrResolutionNotOpen):
 		writeError(w, http.StatusConflict, domain.ErrResolutionNotOpen.Error())
 	case errors.Is(err, domain.ErrNotEligibleVoter):
@@ -181,6 +205,18 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, what string, err error) {
 		writeError(w, http.StatusBadRequest, domain.ErrInvalidQuorumThreshold.Error())
 	case errors.Is(err, domain.ErrResolutionNotPassed):
 		writeError(w, http.StatusConflict, domain.ErrResolutionNotPassed.Error())
+	case errors.Is(err, domain.ErrTextLocked), errors.Is(err, domain.ErrNotDraft), errors.Is(err, domain.ErrWrongMode),
+		errors.Is(err, domain.ErrNotDecided), errors.Is(err, domain.ErrNotPassedForExecution),
+		errors.Is(err, domain.ErrMinutesAlreadyApproved), errors.Is(err, domain.ErrNotArchivable):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrRosterSyncNotAllowed):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrRosterSnapshotNotFound), errors.Is(err, domain.ErrRosterSnapshotUnusable):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, domain.ErrTextChanged):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, domain.ErrInvalidSupersession), errors.Is(err, domain.ErrTextUnchanged), errors.Is(err, domain.ErrReasonRequired):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	default:
 		h.logger.Error(what, zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, what)
@@ -203,11 +239,30 @@ func (h *Handler) writeEvidenceErr(w http.ResponseWriter, err error) {
 	}
 }
 
-func RegisterRoutes(r chi.Router, h *Handler) {
+func RegisterRoutes(root chi.Router, h *Handler) {
+	// Every route carries an event Unit, so an event staged by a handler reaches the outbox in the transaction of the
+	// store write it announces (see events/stage.go).
+	root.Group(func(r chi.Router) {
+		r.Use(withEventUnit)
+		registerRoutes(r, h)
+	})
+}
+
+func withEventUnit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(events.WithUnit(r.Context(), &events.Unit{})))
+	})
+}
+
+func registerRoutes(r chi.Router, h *Handler) {
+	registerVotingPolicyRoutes(r, h)
+	containment.Routes(r, h.contain)
+	containment.TenantRoutes(r, h.tenantContain)
 	r.Route("/v1/meetings", func(r chi.Router) {
 		r.Post("/", h.CreateMeeting)
 		r.Get("/", h.ListMeetings)
 		r.Get("/{id}", h.GetMeeting)
+		registerMeetingTransitionRoutes(r, h)
 	})
 
 	r.Route("/v1/resolutions", func(r chi.Router) {
@@ -221,6 +276,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{id}/roster", h.GetVoterRoster)
 		r.Get("/{id}/votes", h.GetVoteLedger)
 		r.Get("/{id}/quorum", h.GetQuorumEvidence)
+		registerLifecycleRoutes(r, h)
+		registerRosterRoutes(r, h)
+		registerPolicyVotingRoutes(r, h)
 	})
 }
 
@@ -274,12 +332,13 @@ func (h *Handler) CreateMeeting(w http.ResponseWriter, r *http.Request) {
 		CreatedBy:     principalID,
 	}
 
+	// m.MeetingID is minted by the store inside the write, so the staged id is read back from the result.
+	h.stage(r.Context(), "meeting.created", "", tenantID, m.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	if err := h.store.CreateMeeting(r.Context(), m); err != nil {
 		h.writeStoreErr(w, "failed to create meeting", err)
 		return
 	}
-
-	h.publish(r.Context(), "meeting.created", m.MeetingID, tenantID, m.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), m)
+	h.settle(r.Context(), m)
 	writeJSON(w, http.StatusCreated, m)
 }
 
@@ -372,6 +431,15 @@ func (h *Handler) CreateResolution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mode := req.Mode
+	if mode == "" {
+		mode = domain.ModeMeeting
+	}
+	if mode != domain.ModeMeeting && mode != domain.ModeWrittenConsent {
+		writeError(w, http.StatusBadRequest, "mode must be MEETING or WRITTEN_CONSENT")
+		return
+	}
+
 	res := &domain.BoardResolution{
 		MeetingID:        req.MeetingID,
 		TenantID:         tenantID,
@@ -384,13 +452,19 @@ func (h *Handler) CreateResolution(w http.ResponseWriter, r *http.Request) {
 		EffectiveTo:      req.EffectiveTo,
 		CreatedBy:        principalID,
 	}
+	res.Lifecycle.Mode = mode
+	if req.Draft {
+		res.Status = domain.ResolutionStatusDraft
+	}
 
+	h.stage(r.Context(), "resolution.created", "", tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
+	h.stage(r.Context(), "resolution.proposed", "", tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"),
+		func(v any) (any, bool) { return v, v.(*domain.BoardResolution).Status == domain.ResolutionStatusProposed })
 	if err := h.store.CreateResolution(r.Context(), res); err != nil {
 		h.writeStoreErr(w, "failed to create resolution", err)
 		return
 	}
-
-	h.publish(r.Context(), "resolution.created", res.ResolutionID, tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
+	h.settle(r.Context(), res)
 	writeJSON(w, http.StatusCreated, res)
 }
 
@@ -461,6 +535,10 @@ func (h *Handler) OpenVoting(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 
 	existing, err := h.store.GetResolution(r.Context(), id)
 	if err != nil {
@@ -472,20 +550,47 @@ func (h *Handler) OpenVoting(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassVotingInitiation) {
+		return
+	}
 
-	res, err := h.store.OpenVoting(r.Context(), id, req.VoterPrincipalIDs, req.QuorumThreshold)
+	// Q10: voting opens only under an APPROVED voting policy and a frozen entitlement snapshot. The legacy asserted
+	// roster (voter_principal_ids / roster_snapshot_id: one vote per principal) is no longer a way to open voting; it
+	// survives as draft and roster preview only, so a request that names no policy is refused, closed.
+	if req.VotingPolicyID == "" {
+		writeCoded(w, domain.ErrVotingPolicyRequired)
+		return
+	}
+	if len(req.VoterPrincipalIDs) > 0 || req.RosterSnapshotID != "" || req.AsOf != "" || req.QuorumThreshold != 0 {
+		writeError(w, http.StatusBadRequest, "voter_principal_ids, roster_snapshot_id, as_of and quorum_threshold cannot be combined with voting_policy_id: the policy and the entitlement snapshot define the population, quorum and threshold")
+		return
+	}
+	if req.EntitlementSnapshotID == "" {
+		writeCoded(w, domain.ErrEntitlementSnapshotRequired)
+		return
+	}
+	h.stage(ctx, "resolution.voting_opened", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
+	res, err := h.store.OpenPolicyVoting(ctx, id, principalID, req.VotingPolicyID, req.EntitlementSnapshotID)
 	if err != nil {
 		h.writeStoreErr(w, "failed to open voting", err)
 		return
 	}
-
-	h.publish(r.Context(), "resolution.voting_opened", id, tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
+	h.settle(ctx, res)
 	writeJSON(w, http.StatusOK, res)
 }
 
 // CastVote records one roster member's vote. Only an OPEN resolution accepts
 // votes, only a roster member may cast one, and a voter may cast at most one.
 func (h *Handler) CastVote(w http.ResponseWriter, r *http.Request) {
+	h.castVote(w, r, false)
+}
+
+// RecordConsent is CastVote for a written-consent resolution: same ledger, same eligibility and one-answer rules.
+func (h *Handler) RecordConsent(w http.ResponseWriter, r *http.Request) {
+	h.castVote(w, r, true)
+}
+
+func (h *Handler) castVote(w http.ResponseWriter, r *http.Request, viaConsent bool) {
 	id := chi.URLParam(r, "id")
 
 	principalID, ok := h.requirePrincipal(w, r)
@@ -498,12 +603,26 @@ func (h *Handler) CastVote(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req domain.CastVoteRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if !req.Vote.IsValid() {
-		writeError(w, http.StatusBadRequest, "vote must be one of FOR, AGAINST, ABSTAIN")
-		return
+	if viaConsent {
+		var creq domain.RecordConsentRequest
+		if !decodeJSON(w, r, &creq) {
+			return
+		}
+		v, ok := creq.ToVote()
+		if !ok {
+			writeError(w, http.StatusBadRequest, "consent must be one of GIVEN, DECLINED, ABSTAIN")
+			return
+		}
+		req.Vote = v
+		req.EntitlementID, req.ProxyDelegationID = creq.EntitlementID, creq.ProxyDelegationID
+	} else {
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		if !req.Vote.IsValid() {
+			writeError(w, http.StatusBadRequest, "vote must be one of FOR, AGAINST, ABSTAIN")
+			return
+		}
 	}
 
 	existing, err := h.store.GetResolution(r.Context(), id)
@@ -516,6 +635,29 @@ func (h *Handler) CastVote(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassVoteCast) {
+		return
+	}
+
+	// Q10: a resolution opened under a voting policy is decided by entitlement, not by user. One human may hold
+	// several legally distinct entitlements; each gets its own ballot, and the same entitlement is never counted twice.
+	if existing.Lifecycle.VotingPolicyID != nil {
+		h.stage(r.Context(), "resolution.ballot_cast", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
+		b, err := h.store.CastBallot(r.Context(), id, principalID, domain.CastBallotRequest{
+			EntitlementID: req.EntitlementID, Vote: req.Vote, ProxyDelegationID: req.ProxyDelegationID,
+		}, viaConsent)
+		if err != nil {
+			h.writeStoreErr(w, "failed to cast ballot", err)
+			return
+		}
+		h.settle(r.Context(), b)
+		writeJSON(w, http.StatusOK, b)
+		return
+	}
+	if req.EntitlementID != "" || req.ProxyDelegationID != "" {
+		writeCoded(w, domain.ErrVotingPolicyRequired)
+		return
+	}
 
 	// The voter is the authenticated caller — CastVote does not accept a
 	// voter_principal_id in the body a caller could cast on someone else's
@@ -523,13 +665,19 @@ func (h *Handler) CastVote(w http.ResponseWriter, r *http.Request) {
 	// cannot fabricate vote/consent" — administering means operating this
 	// endpoint on the roster member's own instruction, not submitting a
 	// vote attributed to a principal who never called it.
-	rec, err := h.store.CastVote(r.Context(), id, principalID, req.Vote, principalID)
+	eventType := "resolution.vote_cast"
+	if viaConsent {
+		eventType = "resolution.consent_recorded"
+	}
+	h.stage(r.Context(), eventType, id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
+	h.stage(r.Context(), "resolution.quorum_satisfied", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"),
+		func(v any) (any, bool) { return v, v.(*domain.CastVoteRecord).QuorumReachedByThisVote })
+	rec, err := h.store.CastVote(r.Context(), id, principalID, req.Vote, principalID, viaConsent)
 	if err != nil {
 		h.writeStoreErr(w, "failed to cast vote", err)
 		return
 	}
-
-	h.publish(r.Context(), "resolution.vote_cast", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), rec)
+	h.settle(r.Context(), rec)
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -551,6 +699,10 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 
 	existing, err := h.store.GetResolution(r.Context(), id)
 	if err != nil {
@@ -563,13 +715,26 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// L20: closing voting is certification, which a RESOLUTION_CERTIFICATION containment switch stops. Read-only
+	// snapshots (tally, certification, quorum, ledger, roster) are not commands and stay available.
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassResolutionCertification) {
+		return
+	}
+
+	// Q10: closing voting is certification, and certification needs the approved policy voting opened under. An OPEN
+	// resolution with none (legacy, asserted roster) cannot be certified: fail closed.
+	if existing.Status == domain.ResolutionStatusOpen && existing.Lifecycle.VotingPolicyID == nil {
+		writeCoded(w, domain.ErrVotingPolicyRequired)
+		return
+	}
+
 	// Segregation of Duties (docs/original_doc/zoiko_suite_doc1.txt §12.3):
 	// closing voting is the action that finalizes a resolution into force —
 	// the resolution's drafter/creator may not be the principal who closes
 	// it. Checked here (pre-evidence-check) and again inside the store
 	// against the locked row, same two-layer pattern PassResolution used.
 	if existing.CreatedBy == principalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
+		writeSelfApprovalRefused(w)
 		return
 	}
 
@@ -586,6 +751,11 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 	// real evidence was attached. Each call without a caller-supplied
 	// X-Correlation-ID is a distinct real-world attempt, not a retry —
 	// retries are exactly what the header is for.
+	// A stale expected version is refused before evidence is evaluated; the store re-checks it under the row lock.
+	if err := domain.CheckExpectedVersion(ctx, existing.RowVersion); err != nil {
+		h.writeStoreErr(w, "failed to close voting", err)
+		return
+	}
 	correlationID := r.Header.Get("X-Correlation-ID")
 	if correlationID == "" {
 		correlationID = "resolution-close-" + uuid.New().String()
@@ -607,17 +777,40 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.store.CloseVoting(r.Context(), id, principalID, &req)
+	if existing.Lifecycle.VotingPolicyID != nil {
+		h.stage(ctx, "resolution.certified", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+			func(v any) (any, bool) { return v.([]any)[1], true })
+		// One staged event per possible outcome; exactly one of them is emitted, as before.
+		h.stage(ctx, "resolution.passed", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+			func(v any) (any, bool) {
+				res := v.([]any)[0].(*domain.BoardResolution)
+				return res, res.Status == domain.ResolutionStatusPassed
+			})
+		h.stage(ctx, "resolution.failed", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+			func(v any) (any, bool) {
+				res := v.([]any)[0].(*domain.BoardResolution)
+				return res, res.Status != domain.ResolutionStatusPassed
+			})
+		res, cert, err := h.store.CertifyVoting(ctx, id, principalID, &req)
+		if err != nil {
+			h.writeStoreErr(w, "failed to certify voting", err)
+			return
+		}
+		h.settle(ctx, []any{res, cert})
+		writeJSON(w, http.StatusOK, certifiedResponse{BoardResolution: res, Certification: cert, AuthorityEvidenceOnly: true})
+		return
+	}
+
+	h.stage(ctx, "resolution.passed", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+		func(v any) (any, bool) { return v, v.(*domain.BoardResolution).Status == domain.ResolutionStatusPassed })
+	h.stage(ctx, "resolution.failed", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+		func(v any) (any, bool) { return v, v.(*domain.BoardResolution).Status != domain.ResolutionStatusPassed })
+	res, err := h.store.CloseVoting(ctx, id, principalID, &req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to close voting", err)
 		return
 	}
-
-	eventType := "resolution.failed"
-	if res.Status == domain.ResolutionStatusPassed {
-		eventType = "resolution.passed"
-	}
-	h.publish(r.Context(), eventType, id, tenantID, res.LegalEntityID, principalID, correlationID, res)
+	h.settle(ctx, res)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -645,6 +838,10 @@ func (h *Handler) SupersedeResolution(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "superseded_by is required")
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 
 	existing, err := h.store.GetResolution(r.Context(), id)
 	if err != nil {
@@ -657,13 +854,13 @@ func (h *Handler) SupersedeResolution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.store.SupersedeResolution(r.Context(), id, &req)
+	h.stage(ctx, "resolution.superseded", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
+	res, err := h.store.SupersedeResolution(ctx, id, &req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to supersede resolution", err)
 		return
 	}
-
-	h.publish(r.Context(), "resolution.superseded", id, tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
+	h.settle(ctx, res)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -743,12 +940,92 @@ func (h *Handler) publish(ctx context.Context, eventType, entityID, tenantID, le
 	}
 }
 
+// stage registers an event to be written to the transactional outbox, in the SAME transaction as the store write the
+// handler is about to make, so the state change and its notice commit or roll back together. payload receives what the
+// store returns (nil payload: the store result itself) and may decline the event. Call it before the store write and
+// call settle after the write succeeds.
+func (h *Handler) stage(ctx context.Context, eventType, entityID, tenantID, legalEntityID, actorID, correlationID string, payload events.PayloadFunc) {
+	if u := events.UnitFrom(ctx); u != nil {
+		u.Stage(&events.Staged{Params: events.PublishParams{
+			EventType: eventType, EntityID: entityID, TenantID: tenantID,
+			LegalEntityID: legalEntityID, ActorID: actorID, CorrelationID: correlationID,
+		}, Payload: payload})
+		return
+	}
+	// Unreachable through RegisterRoutes, which attaches a Unit to every route. Said loudly rather than ignored.
+	h.logger.Error("no event unit on the request context: the event cannot be staged and is NOT recorded",
+		zap.String("event_type", eventType), zap.String("entity_id", entityID))
+}
+
+// settle runs after a store write succeeded. Whatever the store did not write to the outbox (a store that has no
+// transaction to write it in, i.e. a test double) is published directly, after the commit, as this service always did:
+// logged at WARN, because in production that path means an event escaped the outbox.
+func (h *Handler) settle(ctx context.Context, result any) {
+	u := events.UnitFrom(ctx)
+	if u == nil || h.publisher == nil {
+		return
+	}
+	for _, st := range u.Pending() {
+		u.MarkDone(st)
+		payload, emit := st.Resolve(result)
+		if !emit {
+			continue
+		}
+		h.logger.Warn("event was not written to the outbox in the store transaction; publishing it directly",
+			zap.String("event_type", st.Params.EventType), zap.String("entity_id", st.Params.EntityID))
+		p := st.Params
+		if p.EntityID == "" {
+			p.EntityID = domain.AggregateID(result)
+		}
+		if p.LegalEntityID == "" {
+			p.LegalEntityID = domain.AggregateLegalEntityID(result)
+		}
+		h.publish(ctx, p.EventType, p.EntityID, p.TenantID, p.LegalEntityID, p.ActorID, p.CorrelationID, payload)
+	}
+}
+
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// expectedVersion resolves the optimistic-concurrency guard (optional unless REQUIRE_EXPECTED_VERSION is on) from the request body value and the
+// X-Expected-Version header. Absent: the context is returned unchanged and behaviour is exactly as before. Malformed:
+// 400. The store compares it with the row_version under the row lock.
+func expectedVersion(w http.ResponseWriter, r *http.Request, body *int64) (context.Context, bool) {
+	v, ok, err := domain.ResolveExpectedVersion(body, r.Header.Get("X-Expected-Version"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	if !ok {
+		if domain.RequireExpectedVersion() {
+			writeJSON(w, http.StatusPreconditionRequired, map[string]interface{}{
+				"error": "expected_version_required", "code": "expected_version_required",
+				"message": "expected_version (body) or X-Expected-Version (header) is required on this command; read the record's row_version first",
+			})
+			return nil, false
+		}
+		return r.Context(), true
+	}
+	return domain.WithExpectedVersion(r.Context(), v), true
+}
+
+// writeVersionConflict answers 409 with the stable code and the current row_version.
+func writeVersionConflict(w http.ResponseWriter, vc *domain.VersionConflictError) {
+	writeJSON(w, http.StatusConflict, map[string]interface{}{
+		"error": "version_conflict", "code": "version_conflict", "message": vc.Error(),
+		"expected_version": vc.Expected, "row_version": vc.Current,
+	})
+}
+
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// writeSelfApprovalRefused is the 403 for a principal acting on their own submission. It carries a stable code so a
+// client does not have to match the message.
+func writeSelfApprovalRefused(w http.ResponseWriter) {
+	writeJSON(w, http.StatusForbidden, map[string]string{"error": domain.ErrSelfApprovalNotAllowed.Error(), "code": "self_approval_not_allowed"})
 }

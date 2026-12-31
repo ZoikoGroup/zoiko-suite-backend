@@ -39,6 +39,15 @@ done
 create_db_and_migrate "zoiko_hris_connector" "/migrations/hris-connector/001_init.sql"
 create_db_and_migrate "zoiko_tax_authority_interface" "/migrations/tax-authority-interface/001_init.sql"
 create_db_and_migrate "zoiko_esignature_integration" "/migrations/esignature-integration/001_init.sql"
+# 001 alone leaves esignature-integration-svc without RLS (002), DRC-05
+# orchestration (003), idempotency keys (004), contract link (005), LEG-08
+# governance (006) and row_version (007); apply every migration it ships, in
+# name order, skipping the .down. files.
+for f in $(LC_ALL=C ls /migrations/esignature-integration/*.sql | grep -v '\.down\.' | LC_ALL=C sort); do
+  [ "$(basename "$f")" = "001_init.sql" ] && continue
+  echo "Applying $f to zoiko_esignature_integration..."
+  psql -v ON_ERROR_STOP=1 --username "$PGUSER" --dbname zoiko_esignature_integration -f "$f"
+done
 create_db_and_migrate "zoiko_external_data_feed" "/migrations/external-data-feed/001_init.sql"
 
 echo "Phase 7 databases provisioned & migrated successfully."

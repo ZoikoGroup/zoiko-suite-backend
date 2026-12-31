@@ -1,0 +1,12 @@
+BEGIN;
+DROP TRIGGER IF EXISTS trg_counterparties_row_version ON counterparties;
+DROP TRIGGER IF EXISTS trg_relationships_row_version ON relationships;
+DROP TRIGGER IF EXISTS trg_opportunities_row_version ON opportunities;
+DROP FUNCTION IF EXISTS counterparty_bump_row_version();
+ALTER TABLE counterparties DROP CONSTRAINT IF EXISTS counterparties_row_version_positive;
+ALTER TABLE relationships  DROP CONSTRAINT IF EXISTS relationships_row_version_positive;
+ALTER TABLE opportunities  DROP CONSTRAINT IF EXISTS opportunities_row_version_positive;
+ALTER TABLE counterparties DROP COLUMN IF EXISTS row_version;
+ALTER TABLE relationships  DROP COLUMN IF EXISTS row_version;
+ALTER TABLE opportunities  DROP COLUMN IF EXISTS row_version;
+COMMIT;

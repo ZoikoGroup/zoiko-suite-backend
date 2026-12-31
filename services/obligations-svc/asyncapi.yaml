@@ -44,6 +44,9 @@ channels:
       migrated: {$ref: '#/components/messages/ObligationMigrated'}
       definitionChanged: {$ref: '#/components/messages/ObligationDefinitionChanged'}
       mappingChanged: {$ref: '#/components/messages/ObligationEntityMappingChanged'}
+      licenceEvaluated: {$ref: '#/components/messages/LicenceEvaluated'}
+      licenceDeadlineEvaluated: {$ref: '#/components/messages/LicenceDeadlineEvaluated'}
+      licenceDeadlineActionRequired: {$ref: '#/components/messages/LicenceDeadlineActionRequired'}
       clockStarted: {$ref: '#/components/messages/ClockStarted'}
       clockActivated: {$ref: '#/components/messages/ClockActivated'}
       clockDueSoon: {$ref: '#/components/messages/ClockDueSoon'}
@@ -83,6 +86,9 @@ components:
     ObligationMigrated: {name: obligation.migrated, title: 'A legacy obligation was backfilled into the EXTENDED lifecycle', payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
     ObligationDefinitionChanged: {name: obligation.definition.changed, title: A definition was created, versioned or retired, payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
     ObligationEntityMappingChanged: {name: obligation.entity_mapping.changed, title: A definition was mapped to an entity or the mapping ended, payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
+    LicenceEvaluated: {name: obligation.licence.evaluated, title: A jurisdiction-rules-svc licences:evaluate answer was recorded with its provenance (outcome, validity window, negative renewal offset), payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
+    LicenceDeadlineEvaluated: {name: obligation.licence_deadline.evaluated, title: A licence deadline evaluation was appended to a permit's chain (any result; successors name their predecessor), payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
+    LicenceDeadlineActionRequired: {name: obligation.licence_deadline.action_required, title: A licence deadline evaluation is not certified and needs an assigned action (action_type, assignee role, reason codes), payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
     ClockStarted: {name: obligation.clock.started, title: 'A deadline clock started (R-001 deadline_clock_started); a successor carries supersedes_clock_id', payload: {$ref: '#/components/schemas/ClockEnvelope'}}
     ClockActivated: {name: obligation.clock.activated, title: A PLANNED clock became ACTIVE, payload: {$ref: '#/components/schemas/ClockEnvelope'}}
     ClockDueSoon: {name: obligation.clock.due_soon, title: The warning instant passed (obligation_due_soon), payload: {$ref: '#/components/schemas/ClockEnvelope'}}

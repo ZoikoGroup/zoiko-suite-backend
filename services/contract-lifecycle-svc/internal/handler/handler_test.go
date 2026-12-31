@@ -344,6 +344,25 @@ func TestTerminateContract_NotFound(t *testing.T) {
 // newTestRouter below which is a hand-rolled stub that never actually
 // invokes the handler. Needed for any route reading chi.URLParam(r, "id").
 func newChiRouter(h *Handler) http.Handler {
+	// Production wires the PostgreSQL containment store and a nil guard refuses (default deny); the legacy tests assume nothing is contained.
+	if h.guard == nil {
+		h.guard = allowGuard{}
+	}
+	// Verified execution is blocked without an APPROVED execution policy. Tests of the older gate checks run against a
+	// store holding one synthetic, permissive PROVIDER_ESIGN policy; tests of the policy gate itself set h.exec first.
+	if h.exec == nil {
+		h.exec = newFakeExec(syntheticProviderPolicy())
+		if st, ok := h.store.(*stubStore); ok {
+			for _, c := range st.contracts {
+				if c.Jurisdiction == "" {
+					c.Jurisdiction = syntheticJurisdiction
+				}
+				if c.ContractType == "" {
+					c.ContractType = syntheticContractType
+				}
+			}
+		}
+	}
 	r := chi.NewRouter()
 	RegisterRoutes(r, h)
 	return r

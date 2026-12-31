@@ -1,0 +1,11 @@
+DROP TRIGGER IF EXISTS trg_corporate_actions_row_version ON corporate_actions;
+DROP TRIGGER IF EXISTS trg_corporate_records_row_version ON corporate_records;
+DROP TRIGGER IF EXISTS trg_share_transactions_row_version ON share_transactions;
+DROP TRIGGER IF EXISTS trg_officer_appointments_row_version ON officer_appointments;
+DROP TRIGGER IF EXISTS trg_beneficial_owner_row_version ON beneficial_owner_declarations;
+DROP FUNCTION IF EXISTS corp_bump_row_version();
+ALTER TABLE corporate_actions             DROP COLUMN IF EXISTS row_version;
+ALTER TABLE corporate_records             DROP COLUMN IF EXISTS row_version;
+ALTER TABLE share_transactions            DROP COLUMN IF EXISTS row_version;
+ALTER TABLE officer_appointments          DROP COLUMN IF EXISTS row_version;
+ALTER TABLE beneficial_owner_declarations DROP COLUMN IF EXISTS row_version;

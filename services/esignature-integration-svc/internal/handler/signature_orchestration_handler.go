@@ -44,6 +44,8 @@ type OrchestrationHandler struct {
 	// providers: nil/empty means no provider adapter, so signer progress
 	// (viewed/signed/declined) — a provider fact — cannot be recorded.
 	providers *provider.Registry
+	// gov, when set, applies participant outcomes to the envelope and records authority.
+	gov store.GovernanceStore
 }
 
 // WithProviders sets the provider registry. Without it signer-progress
@@ -51,6 +53,50 @@ type OrchestrationHandler struct {
 func (h *OrchestrationHandler) WithProviders(reg *provider.Registry) *OrchestrationHandler {
 	h.providers = reg
 	return h
+}
+
+// WithGovernance enables envelope effects of participant progress (DECLINED, SIGNED)
+// and the signer-set lock.
+func (h *OrchestrationHandler) WithGovernance(g store.GovernanceStore) *OrchestrationHandler {
+	h.gov = g
+	return h
+}
+
+// afterParticipantChange moves the envelope when a signer declined or the last signer
+// signed, and publishes the canonical event.
+func (h *OrchestrationHandler) afterParticipantChange(r *http.Request, pt *domain.Participant, principalID string) {
+	if h.gov == nil {
+		return
+	}
+	tenantID, corr := middleware.GetTenantID(r.Context()), r.Header.Get("X-Correlation-ID")
+	octx, in := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		o := res.(*store.ParticipantOutcomeResult)
+		event := eventSignatureDone
+		if o.Status == domain.EnvelopeDeclined {
+			event = eventSignatureDeclined
+		}
+		return []events.PublishParams{{
+			EventType: event, AggregateID: o.EnvelopeID, TenantID: tenantID, LegalEntityID: o.LegalEntityID, ActorID: principalID,
+			CorrelationID: corr,
+			Payload:       map[string]interface{}{"envelope_id": o.EnvelopeID, "participant_id": pt.ParticipantID, "status": o.Status},
+		}}
+	})
+	changed, err := h.gov.ApplyParticipantOutcome(octx, pt.EnvelopeID, principalID)
+	if err != nil {
+		h.logger.Error("applying participant outcome to envelope failed", zap.String("envelope_id", pt.EnvelopeID), zap.Error(err))
+		return
+	}
+	if changed != domain.EnvelopeSigned && changed != domain.EnvelopeDeclined {
+		return
+	}
+	if in.Taken() {
+		return // written to the outbox with the envelope change
+	}
+	legalEntityID := ""
+	if env, err := h.envelopeStore.GetEnvelopeByID(r.Context(), pt.EnvelopeID); err == nil {
+		legalEntityID = env.LegalEntityID
+	}
+	settle(r.Context(), h.publisher, in, &store.ParticipantOutcomeResult{EnvelopeID: pt.EnvelopeID, LegalEntityID: legalEntityID, Status: changed})
 }
 
 // requireProvider refuses a provider-asserted participant transition when no
@@ -74,19 +120,19 @@ func RegisterOrchestrationRoutes(r chi.Router, h *OrchestrationHandler) {
 	r.Get("/v1/esignature/profiles/{id}", h.GetProfile)
 	r.Post("/v1/esignature/profiles/{id}/activate", h.ActivateProfile)
 	r.Post("/v1/esignature/profiles/{id}/retire", h.RetireProfile)
-	r.Post("/v1/esignature/envelopes/{id}/bind-profile", h.BindProfile)
-	r.Post("/v1/esignature/envelopes/{id}/amend", h.AmendEnvelope)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/bind-profile", h.BindProfile)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/amend", h.AmendEnvelope)
 	r.Post("/v1/esignature/envelopes/{id}/attempts", h.RecordProviderAttempt)
 	r.Get("/v1/esignature/envelopes/{id}/attempts", h.ListProviderAttempts)
-	r.Post("/v1/esignature/envelopes/{id}/participants", h.AddParticipant)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/participants", h.AddParticipant)
 	r.Get("/v1/esignature/envelopes/{id}/participants", h.ListParticipants)
 	r.Post("/v1/esignature/envelopes/{id}/completion-evidence", h.SealCompletionEvidence)
 	r.Get("/v1/esignature/envelopes/{id}/completion-evidence", h.GetCompletionEvidence)
 	r.Get("/v1/esignature/contracts/{contract_id}/signature-status", h.ContractSignatureStatus)
 	r.Post("/v1/esignature/attempts/{attempt_id}/reconcile", h.ReconcileAttempt)
-	r.Post("/v1/esignature/participants/{participant_id}/mark-viewed", h.MarkParticipantViewed)
-	r.Post("/v1/esignature/participants/{participant_id}/mark-signed", h.MarkParticipantSigned)
-	r.Post("/v1/esignature/participants/{participant_id}/decline", h.DeclineParticipant)
+	r.With(ExpectedVersion).Post("/v1/esignature/participants/{participant_id}/mark-viewed", h.MarkParticipantViewed)
+	r.With(ExpectedVersion).Post("/v1/esignature/participants/{participant_id}/mark-signed", h.MarkParticipantSigned)
+	r.With(ExpectedVersion).Post("/v1/esignature/participants/{participant_id}/decline", h.DeclineParticipant)
 }
 
 func (h *OrchestrationHandler) requirePrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -124,6 +170,9 @@ func (h *OrchestrationHandler) envelopeLegalEntity(w http.ResponseWriter, r *htt
 }
 
 func (h *OrchestrationHandler) handleOrchestrationError(w http.ResponseWriter, err error) {
+	if writeVersionConflict(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrSignatureProfileNotFound), errors.Is(err, domain.ErrEnvelopeNotFound),
 		errors.Is(err, domain.ErrProviderAttemptNotFound), errors.Is(err, domain.ErrParticipantNotFound):
@@ -136,7 +185,8 @@ func (h *OrchestrationHandler) handleOrchestrationError(w http.ResponseWriter, e
 		errors.Is(err, domain.ErrEnvelopeAlreadyBoundToProfile), errors.Is(err, domain.ErrAttemptNotUnknown),
 		errors.Is(err, domain.ErrParticipantNotViewable), errors.Is(err, domain.ErrParticipantNotSignable),
 		errors.Is(err, domain.ErrParticipantNotDeclinable), errors.Is(err, domain.ErrCompletionEvidenceExists),
-		errors.Is(err, domain.ErrEnvelopeNotSigned), errors.Is(err, domain.ErrEnvelopeNotAmendable):
+		errors.Is(err, domain.ErrEnvelopeNotSigned), errors.Is(err, domain.ErrEnvelopeNotAmendable),
+		errors.Is(err, domain.ErrSignerSetLocked), errors.Is(err, domain.ErrCertificateBlocksEvidence):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
 		h.logger.Error("orchestration store error", zap.Error(err))
@@ -295,16 +345,17 @@ func (h *OrchestrationHandler) AmendEnvelope(w http.ResponseWriter, r *http.Requ
 		h.writeAuthzErr(w, err)
 		return
 	}
-	newEnv, err := h.store.AmendEnvelope(r.Context(), oldEnvelopeID, &req.NewEnvelope, principalID)
+	actx, in := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		ne := res.(*domain.SignatureEnvelope)
+		return []events.PublishParams{envEvent("esignature.envelope.amended", ne, middleware.GetTenantID(r.Context()), principalID,
+			r.Header.Get("X-Correlation-ID"), map[string]string{"supersedes_envelope_id": oldEnvelopeID})}
+	})
+	newEnv, err := h.store.AmendEnvelope(actx, oldEnvelopeID, &req.NewEnvelope, principalID)
 	if err != nil {
 		h.handleOrchestrationError(w, err)
 		return
 	}
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: "esignature.envelope.amended", AggregateID: newEnv.EnvelopeID, TenantID: middleware.GetTenantID(r.Context()),
-		LegalEntityID: newEnv.LegalEntityID, ActorID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: map[string]string{"supersedes_envelope_id": oldEnvelopeID},
-	})
+	settle(r.Context(), h.publisher, in, newEnv)
 	writeJSON(w, http.StatusCreated, newEnv)
 }
 
@@ -416,6 +467,7 @@ func (h *OrchestrationHandler) AddParticipant(w http.ResponseWriter, r *http.Req
 		h.writeAuthzErr(w, err)
 		return
 	}
+	req.AddedBy = principalID
 	pt, err := h.store.AddParticipant(r.Context(), envelopeID, &req)
 	if err != nil {
 		h.handleOrchestrationError(w, err)
@@ -485,6 +537,7 @@ func (h *OrchestrationHandler) MarkParticipantSigned(w http.ResponseWriter, r *h
 		h.handleOrchestrationError(w, err)
 		return
 	}
+	h.afterParticipantChange(r, pt, principalID)
 	writeJSON(w, http.StatusOK, pt)
 }
 
@@ -515,6 +568,7 @@ func (h *OrchestrationHandler) DeclineParticipant(w http.ResponseWriter, r *http
 		h.handleOrchestrationError(w, err)
 		return
 	}
+	h.afterParticipantChange(r, pt, principalID)
 	writeJSON(w, http.StatusOK, pt)
 }
 

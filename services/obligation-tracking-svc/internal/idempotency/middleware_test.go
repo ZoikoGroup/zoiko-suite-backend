@@ -138,3 +138,16 @@ func TestReadsAndKeylessWritesPassThrough(t *testing.T) {
 		t.Fatalf("reads and keyless writes must not be deduplicated; runs=%d", next.runs)
 	}
 }
+
+// Q13: a command refused because a containment switch was engaged (423) must run again once the switch is restored, so
+// the refusal is not stored under the key.
+func TestContainmentRefusalIsNotReplayed(t *testing.T) {
+	next := &countingHandler{status: http.StatusLocked}
+	handler := Middleware(newMemoryStore(), zap.NewNop())(next)
+	send(handler, http.MethodPost, "key-1", "p1", `{}`)
+	next.status = http.StatusCreated
+	w := send(handler, http.MethodPost, "key-1", "p1", `{}`)
+	if w.Code != http.StatusCreated || next.runs != 2 {
+		t.Fatalf("a retry after a 423 must run again; got %d after %d runs", w.Code, next.runs)
+	}
+}

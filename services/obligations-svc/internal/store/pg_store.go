@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/obligations-svc/internal/domain"
+	"zoiko.io/obligations-svc/internal/events"
 	"zoiko.io/obligations-svc/internal/middleware"
 )
 
@@ -119,7 +120,7 @@ func insertOutboxEventTx(ctx context.Context, tx pgx.Tx, tenantID, eventType, co
 		"correlation_id":  correlationID,
 		"payload":         payload,
 	}
-	raw, err := json.Marshal(env)
+	raw, err := json.Marshal(events.Canonical(env))
 	if err != nil {
 		return fmt.Errorf("event %q: marshal envelope: %w", eventType, err)
 	}
@@ -1469,9 +1470,20 @@ func (s *PgStore) relay(ctx context.Context, destination string, limit int, publ
 			    status          = CASE WHEN attempts + 1 >= $3 THEN 'FAILED' ELSE 'PENDING' END,
 			    failed_at       = CASE WHEN attempts + 1 >= $3 THEN NOW() ELSE failed_at END
 			WHERE outbox_id = $1;`
+		const markParked = `
+			UPDATE event_outbox
+			SET attempts = attempts + 1, last_error = $2, status = 'FAILED', failed_at = NOW()
+			WHERE outbox_id = $1;`
 		for _, e := range batch {
 			if pubErr := publish(ctx, e); pubErr != nil {
 				failed++
+				// A permanent failure (a malformed legal event, A10) is parked at once; the governed redrive replays it.
+				if _, permanent := domain.PermanentReason(pubErr); permanent {
+					if _, uErr := tx.Exec(ctx, markParked, e.OutboxID, pubErr.Error()); uErr != nil {
+						return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, uErr)
+					}
+					continue
+				}
 				if _, uErr := tx.Exec(ctx, markFailed, e.OutboxID, pubErr.Error(), OutboxMaxAttempts); uErr != nil {
 					return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, uErr)
 				}
@@ -1512,20 +1524,9 @@ func (s *PgStore) GetOutboxStats(ctx context.Context) (OutboxStats, error) {
 	return st, err
 }
 
-// RequeueFailedOutbox puts parked events back on the relay, after the
-// incident that parked them is resolved. Returns how many were requeued.
-func (s *PgStore) RequeueFailedOutbox(ctx context.Context) (int64, error) {
-	var n int64
-	err := s.withOutboxRelayTx(ctx, func(tx pgx.Tx) error {
-		tag, uErr := tx.Exec(ctx, `UPDATE event_outbox SET status = 'PENDING', attempts = 0, failed_at = NULL, next_attempt_at = NOW() WHERE status = 'FAILED';`)
-		if uErr != nil {
-			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, uErr)
-		}
-		n = tag.RowsAffected()
-		return nil
-	})
-	return n, err
-}
+// Parked (FAILED) rows are put back only by the governed redrive (outbox_redrive.go, migration 000024): authorized per
+// legal entity, scoped, maker-checker for bulk, audited. The former unconditional requeue of every FAILED row of every
+// tenant was removed: nothing called it and it bypassed all of that.
 
 // MarkOutboxEventPublished marks an outbox event as successfully published.
 func (s *PgStore) MarkOutboxEventPublished(ctx context.Context, outboxID string) error {

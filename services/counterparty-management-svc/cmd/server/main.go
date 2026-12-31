@@ -17,6 +17,7 @@ import (
 
 	"zoiko.io/counterparty-management-svc/internal/authz"
 	"zoiko.io/counterparty-management-svc/internal/config"
+	"zoiko.io/counterparty-management-svc/internal/domain"
 	svcenvelope "zoiko.io/counterparty-management-svc/internal/envelope"
 	"zoiko.io/counterparty-management-svc/internal/events"
 	"zoiko.io/counterparty-management-svc/internal/handler"
@@ -42,6 +43,8 @@ func main() {
 	if err != nil {
 		logger.Fatal("failed to load config", zap.Error(err))
 	}
+	domain.SetRequireExpectedVersion(cfg.RequireExpectedVersion)
+	logger.Info("optimistic concurrency", zap.Bool("require_expected_version", cfg.RequireExpectedVersion))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

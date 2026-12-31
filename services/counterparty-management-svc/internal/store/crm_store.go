@@ -62,13 +62,13 @@ func (s *PgStore) crmSetRLS(ctx context.Context, tx pgx.Tx) error {
 
 const relationshipColumns = `relationship_id, tenant_id, legal_entity_id, counterparty_id, candidate_counterparty_id,
 	party_link_status, status, source, channel, owner_principal_id, merged_into_relationship_id,
-	created_by, created_at, updated_at, closed_by, closed_at, closure_reason`
+	created_by, created_at, updated_at, closed_by, closed_at, closure_reason, row_version`
 
 func scanRelationship(row pgx.Row) (*domain.Relationship, error) {
 	r := &domain.Relationship{}
 	err := row.Scan(&r.RelationshipID, &r.TenantID, &r.LegalEntityID, &r.CounterpartyID, &r.CandidateCounterpartyID,
 		&r.PartyLinkStatus, &r.Status, &r.Source, &r.Channel, &r.OwnerPrincipalID, &r.MergedIntoRelationshipID,
-		&r.CreatedBy, &r.CreatedAt, &r.UpdatedAt, &r.ClosedBy, &r.ClosedAt, &r.ClosureReason)
+		&r.CreatedBy, &r.CreatedAt, &r.UpdatedAt, &r.ClosedBy, &r.ClosedAt, &r.ClosureReason, &r.RowVersion)
 	return r, err
 }
 
@@ -204,6 +204,9 @@ func (s *PgStore) ConfirmPartyLink(ctx context.Context, p domain.ConfirmPartyLin
 	if err != nil {
 		return nil, err
 	}
+	if err := domain.CheckExpectedVersion(ctx, current.RowVersion); err != nil {
+		return nil, err
+	}
 	if current.PartyLinkStatus != domain.PartyLinkCandidate {
 		return nil, domain.ErrPartyLinkNotCandidate
 	}
@@ -319,12 +322,12 @@ func (s *PgStore) GetTimeline(ctx context.Context, tenantID, relationshipID stri
 }
 
 const opportunityColumns = `opportunity_id, relationship_id, tenant_id, legal_entity_id, name, value, currency, stage,
-	status, owner_principal_id, created_by, created_at, updated_at, closed_by, closed_at, close_reason`
+	status, owner_principal_id, created_by, created_at, updated_at, closed_by, closed_at, close_reason, row_version`
 
 func scanOpportunity(row pgx.Row) (*domain.Opportunity, error) {
 	o := &domain.Opportunity{}
 	err := row.Scan(&o.OpportunityID, &o.RelationshipID, &o.TenantID, &o.LegalEntityID, &o.Name, &o.Value, &o.Currency, &o.Stage,
-		&o.Status, &o.OwnerPrincipalID, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt, &o.ClosedBy, &o.ClosedAt, &o.CloseReason)
+		&o.Status, &o.OwnerPrincipalID, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt, &o.ClosedBy, &o.ClosedAt, &o.CloseReason, &o.RowVersion)
 	return o, err
 }
 
@@ -431,6 +434,9 @@ func (s *PgStore) UpdateStage(ctx context.Context, p domain.UpdateStageParams) (
 	if err != nil {
 		return nil, err
 	}
+	if err := domain.CheckExpectedVersion(ctx, current.RowVersion); err != nil {
+		return nil, err
+	}
 	if current.Status != domain.OpportunityOpen {
 		return nil, domain.ErrOpportunityInvalidState
 	}
@@ -482,6 +488,9 @@ func (s *PgStore) CloseOpportunity(ctx context.Context, p domain.CloseOpportunit
 		return nil, domain.ErrOpportunityNotFound
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := domain.CheckExpectedVersion(ctx, current.RowVersion); err != nil {
 		return nil, err
 	}
 	if current.Status != domain.OpportunityOpen {
@@ -565,6 +574,9 @@ func (s *PgStore) ActivateRelationship(ctx context.Context, p domain.ActivateRel
 	if err != nil {
 		return nil, err
 	}
+	if err := domain.CheckExpectedVersion(ctx, current.RowVersion); err != nil {
+		return nil, err
+	}
 	if current.Status != domain.RelationshipProspect {
 		return nil, domain.ErrRelationshipInvalidState
 	}
@@ -597,6 +609,9 @@ func (s *PgStore) MarkDormant(ctx context.Context, p domain.MarkDormantParams) (
 	if err != nil {
 		return nil, err
 	}
+	if err := domain.CheckExpectedVersion(ctx, current.RowVersion); err != nil {
+		return nil, err
+	}
 	if current.Status != domain.RelationshipActive {
 		return nil, domain.ErrRelationshipInvalidState
 	}
@@ -627,6 +642,9 @@ func (s *PgStore) CloseRelationship(ctx context.Context, p domain.CloseRelations
 		return nil, domain.ErrRelationshipNotFound
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := domain.CheckExpectedVersion(ctx, current.RowVersion); err != nil {
 		return nil, err
 	}
 	switch current.Status {
@@ -683,6 +701,9 @@ func (s *PgStore) MergeCRMProfile(ctx context.Context, p domain.MergeCRMProfileP
 		return nil, domain.ErrRelationshipNotFound
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := domain.CheckExpectedVersion(ctx, source.RowVersion); err != nil {
 		return nil, err
 	}
 	if source.MergedIntoRelationshipID != nil {

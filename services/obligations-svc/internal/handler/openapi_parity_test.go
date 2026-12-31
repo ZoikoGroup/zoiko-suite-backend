@@ -51,6 +51,8 @@ func TestOpenAPIMatchesTheRouter(t *testing.T) {
 	h := handler.New(&stubStore{}, &stubValidator{}, &stubAuthz{}, zap.NewNop())
 	handler.RegisterRoutes(r, h)
 	handler.RegisterApplicabilityRoutes(r, h)
+	handler.RegisterRegisterFeedRoutes(r, h)
+	handler.RegisterOutboxRedriveRoutes(r, handler.NewOutboxRedriveHandler(&stubAuthz{}, nil, zap.NewNop(), handler.DefaultRedriveConfig()))
 	routed := map[string]bool{}
 	_ = chi.Walk(r, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		routed[method+" "+strings.TrimSuffix(route, "/")] = true

@@ -37,14 +37,18 @@ func TestCreateContract_StoresNormalisedMetadata(t *testing.T) {
 func TestCreateContract_RejectsBadMetadata(t *testing.T) {
 	h := newTestHandler()
 	bad := 9999
-	for name, req := range map[string]domain.CreateContractRequest{
-		"jurisdiction": createReq("not valid!", nil),
-		"notice":       createReq("GB", &bad),
+	// A malformed jurisdiction identifier is 422 (CTO directive Q9); a bad notice period stays 400.
+	for name, tc := range map[string]struct {
+		req  domain.CreateContractRequest
+		want int
+	}{
+		"jurisdiction": {createReq("not valid!", nil), http.StatusUnprocessableEntity},
+		"notice":       {createReq("GB", &bad), http.StatusBadRequest},
 	} {
 		w := httptest.NewRecorder()
-		h.CreateContract(w, buildRequest(http.MethodPost, "/v1/contracts", req))
-		if w.Code != http.StatusBadRequest {
-			t.Errorf("%s: expected 400, got %d", name, w.Code)
+		h.CreateContract(w, buildRequest(http.MethodPost, "/v1/contracts", tc.req))
+		if w.Code != tc.want {
+			t.Errorf("%s: expected %d, got %d", name, tc.want, w.Code)
 		}
 	}
 }

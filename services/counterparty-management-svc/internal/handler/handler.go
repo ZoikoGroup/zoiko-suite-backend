@@ -186,6 +186,10 @@ func (h *Handler) UpdateCounterparty(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
@@ -240,7 +244,16 @@ func (h *Handler) UpdateCounterparty(w http.ResponseWriter, r *http.Request) {
 		existing.EffectiveTo = req.EffectiveTo
 	}
 
-	if err := h.store.UpdateCounterparty(r.Context(), existing); err != nil {
+	if err := h.store.UpdateCounterparty(ctx, existing); err != nil {
+		var vc *domain.VersionConflictError
+		if errors.As(err, &vc) {
+			writeVersionConflict(w, vc)
+			return
+		}
+		if errors.Is(err, domain.ErrCounterpartyNotFound) {
+			writeError(w, http.StatusNotFound, "counterparty not found")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to update counterparty")
 		return
 	}
@@ -266,6 +279,10 @@ func (h *Handler) UpdateComplianceStatus(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "compliance_status is required")
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 
 	existing, err := h.store.GetCounterparty(r.Context(), id)
 	if err != nil {
@@ -286,8 +303,13 @@ func (h *Handler) UpdateComplianceStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	c, err := h.store.UpdateComplianceStatus(r.Context(), id, req.ComplianceStatus)
+	c, err := h.store.UpdateComplianceStatus(ctx, id, req.ComplianceStatus)
 	if err != nil {
+		var vc *domain.VersionConflictError
+		if errors.As(err, &vc) {
+			writeVersionConflict(w, vc)
+			return
+		}
 		if errors.Is(err, domain.ErrCounterpartyNotFound) {
 			writeError(w, http.StatusNotFound, "counterparty not found")
 			return
@@ -302,6 +324,36 @@ func (h *Handler) UpdateComplianceStatus(w http.ResponseWriter, r *http.Request)
 		CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: c,
 	})
 	writeJSON(w, http.StatusOK, c)
+}
+
+// expectedVersion resolves the optimistic-concurrency guard (optional unless REQUIRE_EXPECTED_VERSION is on) from the request body value and the
+// X-Expected-Version header. Absent: the context is returned unchanged and behaviour is exactly as before. Malformed:
+// 400. The store compares it with the row_version under the row lock.
+func expectedVersion(w http.ResponseWriter, r *http.Request, body *int64) (context.Context, bool) {
+	v, ok, err := domain.ResolveExpectedVersion(body, r.Header.Get("X-Expected-Version"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	if !ok {
+		if domain.RequireExpectedVersion() {
+			writeJSON(w, http.StatusPreconditionRequired, map[string]interface{}{
+				"error": "expected_version_required", "code": "expected_version_required",
+				"message": "expected_version (body) or X-Expected-Version (header) is required on this command; read the record's row_version first",
+			})
+			return nil, false
+		}
+		return r.Context(), true
+	}
+	return domain.WithExpectedVersion(r.Context(), v), true
+}
+
+// writeVersionConflict answers 409 with the stable code and the current row_version.
+func writeVersionConflict(w http.ResponseWriter, vc *domain.VersionConflictError) {
+	writeJSON(w, http.StatusConflict, map[string]interface{}{
+		"error": "version_conflict", "code": "version_conflict", "message": vc.Error(),
+		"expected_version": vc.Expected, "row_version": vc.Current,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {

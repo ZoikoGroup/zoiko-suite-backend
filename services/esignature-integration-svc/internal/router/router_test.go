@@ -348,3 +348,30 @@ func TestIdempotentReplay_CreateEnvelope(t *testing.T) {
 		t.Fatalf("replay must not create a second envelope: %s", list.Body.String())
 	}
 }
+
+// govStub is a governance store that only audits; the immediate-send refusal never reaches the rest.
+type govStub struct{ store.GovernanceStore }
+
+func (govStub) Audit(context.Context, string, string, string, map[string]interface{}) error { return nil }
+
+// With governance on, the immediate create-and-send route stays routed and answers with an explicit 409
+// (not a router 404/405), while the draft route still works.
+func TestImmediateSend_RoutedButRefused(t *testing.T) {
+	st := store.NewMemoryStore()
+	pub := events.NewMockPublisher()
+	az := policyAuthz(t)
+	reg := provider.NewRegistry(okProvider{})
+	h := handler.New(st, pub, az, zap.NewNop()).WithProviders(reg).WithGovernance(govStub{}, nil)
+	oh := handler.NewOrchestrationHandler(notFoundOrch{}, st, pub, az, zap.NewNop()).WithProviders(reg)
+	rt := router.New(router.Deps{DB: pinger{}, Idem: newMemIdem(), Handler: h, Orchestration: oh, Logger: zap.NewNop()})
+
+	req := domain.CreateEnvelopeRequest{LegalEntityID: "le-1", Provider: domain.ProviderDocuSign, DocumentTitle: "MSA", SignerEmail: "s@example.com", SignerName: "S"}
+	w := call(rt, "POST", "/v1/esignature/envelopes", "tenant-a", req)
+	if routerMiss(w) || w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "immediate_send_not_permitted") {
+		t.Fatalf("immediate send: want routed 409 immediate_send_not_permitted, got %d: %s", w.Code, w.Body.String())
+	}
+	req.Draft = true
+	if w := call(rt, "POST", "/v1/esignature/envelopes", "tenant-a", req); w.Code != http.StatusCreated {
+		t.Fatalf("draft create: want 201, got %d: %s", w.Code, w.Body.String())
+	}
+}

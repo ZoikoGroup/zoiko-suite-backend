@@ -242,6 +242,46 @@ var registeredActionMigrations = []struct {
 		"CONTRACT_DEVIATION_RAISE": "STANDARD",
 		"CONTRACT_DEVIATION_CLEAR": "STANDARD",
 	}},
+	{"000087_register_officer_register_actions", "corporate-actions-svc", map[string]string{
+		"OFFICER_APPOINTMENT_PROPOSE": "STANDARD",
+		"OFFICER_APPOINTMENT_APPROVE": "STANDARD",
+		"OFFICER_APPOINTMENT_RECORD":  "STANDARD",
+		"OFFICER_RESIGNATION_RECORD":  "STANDARD",
+		"OFFICER_REMOVE":              "HIGH",
+		"OFFICER_FILING_RECORD":       "STANDARD",
+		"OFFICER_REGISTER_READ":       "STANDARD",
+	}},
+	{"000090_register_permit_actions", "filing-tracker-svc", map[string]string{
+		"PERMIT_CREATE":        "STANDARD",
+		"PERMIT_UPDATE":        "STANDARD",
+		"PERMIT_STATUS_CHANGE": "STANDARD",
+		"PERMIT_TERMINATE":     "HIGH",
+		"PERMIT_READ":          "STANDARD",
+	}},
+	{"000089_register_ip_register_actions", "contract-lifecycle-svc", map[string]string{
+		"IP_ASSET_CREATE":  "STANDARD",
+		"IP_ASSET_UPDATE":  "STANDARD",
+		"IP_ASSET_DISPOSE": "HIGH",
+		"IP_ASSET_READ":    "STANDARD",
+	}},
+	{"000088_register_legal_matter_actions", "contract-lifecycle-svc", map[string]string{
+		"LEGAL_MATTER_OPEN":         "STANDARD",
+		"LEGAL_MATTER_UPDATE":       "STANDARD",
+		"LEGAL_MATTER_CLASSIFY":     "HIGH",
+		"LEGAL_MATTER_HOLD_REQUEST": "STANDARD",
+		"LEGAL_MATTER_CLOSE":        "STANDARD",
+		"LEGAL_MATTER_REOPEN":       "HIGH",
+		"LEGAL_MATTER_READ":         "STANDARD",
+	}},
+	{"000086_register_share_register_actions", "corporate-actions-svc", map[string]string{
+		"SHARE_CLASS_CREATE":         "STANDARD",
+		"SHARE_TRANSACTION_PROPOSE":  "STANDARD",
+		"SHARE_TRANSACTION_APPROVE":  "STANDARD",
+		"SHARE_TRANSACTION_EFFECT":   "STANDARD",
+		"SHARE_TRANSACTION_REGISTER": "STANDARD",
+		"SHARE_REGISTER_READ":        "STANDARD",
+		"OWNERSHIP_SNAPSHOT_CERTIFY": "STANDARD",
+	}},
 	{"000071_register_privacy_propagation_record", "privacy-consent-svc", map[string]string{
 		"PRIVACY_PROPAGATION_RECORD": "STANDARD",
 	}},
@@ -332,8 +372,7 @@ var registeredActionMigrations = []struct {
 // (000047's EVIDENCE_MANIFEST_READ among them). 000074 publishes
 // VIEWER_AUDITOR_READ_ONLY v5, which carries 000072's iam.role.read and
 // iam.access_review.read; 000075 publishes v6, which keeps them.
-var templatePublishers = []string{"000052_jurisdiction_rules_templates", "000062_register_obligation_clock_actions",
-	"000074_auditor_reads_access_catalogue", "000075_register_entity_and_master_data_read"}
+var templatePublishers = []string{"000097_register_dispute_roster_and_share_filing_actions", "000096_register_esignature_and_filing_reject_actions", "000095_register_leg04_to_leg08_actions", "000093_register_meeting_and_corporate_record_actions", "000092_register_beneficial_owner_actions", "000091_legal_register_role_templates", "000052_jurisdiction_rules_templates", "000062_register_obligation_clock_actions", "000074_auditor_reads_access_catalogue", "000075_register_entity_and_master_data_read"}
 
 // newPermCatalog is the permission catalogue used by alias tests. It is a
 // function, not a package-level var: a var would be initialised before

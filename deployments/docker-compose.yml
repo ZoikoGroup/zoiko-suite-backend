@@ -1602,7 +1602,9 @@ services:
       # still admitted on its headers, so the port must not answer the LAN.
       - "127.0.0.1:8088:8088"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8088"
+      ENVIRONMENT: "dev"
       DB_HOST: postgres
       DB_PORT: "5432"
       DB_NAME: obligations
@@ -1631,6 +1633,9 @@ services:
       # linked to it (fail closed: unset refuses every link).
       POLICY_SERVICE_URL: "${OBLIGATIONS_POLICY_SERVICE_URL:-http://policy-svc:8085}"
       KAFKA_CALENDAR_TOPIC: "zoiko.jurisdiction.events"
+      # LEG-12 register feed: register events feed the obligation calendar.
+      # Unset disables the feed (the service logs a warning).
+      KAFKA_REGISTER_TOPICS: "${OBLIGATIONS_REGISTER_TOPICS:-zoiko.filing-tracker.events,zoiko.contract.events,zoiko.corporate-actions.events}"
       CLOCK_SWEEP_INTERVAL_SECONDS: "${OBLIGATIONS_CLOCK_SWEEP_INTERVAL_SECONDS:-60}"
       SERVICE_PRINCIPAL_ID: "svc-obligations"
       # Identity gate (X5 / X-R3): the signed envelope is verified when sent
@@ -4658,6 +4663,10 @@ services:
     ports:
       - "8119:8119"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
+      # The kind of environment must be named explicitly; the service refuses to start without it. This stack is
+      # for local development only, which is the only place plain HTTP between services is allowed.
+      ENVIRONMENT: "dev"
       PORT: "8119"
       DATABASE_URL: "postgres://${DB_USER_CONTRACT_LIFECYCLE:-app_contract_lifecycle}:${DB_PASSWORD:-postgres}@postgres:5432/contract_lifecycle?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
@@ -4665,6 +4674,12 @@ services:
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
       GOVERNANCE_LOG_URL: "http://governance-svc:8083"
+      # Template-linked contracts read clause-template-svc (CLAUSE_TEMPLATE_URL
+      # unset leaves that integration off).
+      CLAUSE_TEMPLATE_URL: "http://clause-template-svc:8120"
+      # What blocks closing a legal matter: deadlines, holds, workstreams or
+      # none (holds always block). Code default is deadlines,holds.
+      LEGAL_MATTER_CLOSE_BLOCKERS: "${LEGAL_MATTER_CLOSE_BLOCKERS:-deadlines,holds}"
       # Activation verifies its governance decision over mTLS (D2-2.F07) as
       # this service's own principal, which holds GOVERNANCE_DECISION_READ.
       GOVERNANCE_LOG_MTLS_URL: "${CONTRACT_LIFECYCLE_DECISION_LOG_MTLS_URL:-https://governance-decision-log-svc:8450}"
@@ -4698,14 +4713,15 @@ services:
 
   clause-template-svc:
     build:
-      context: ../services/clause-template-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: clause-template-svc/Dockerfile
     container_name: clause-template-svc
     mem_limit: 256m
     cpus: "0.5"
     ports:
       - "8120:8120"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8120"
       DATABASE_URL: "postgres://${DB_USER_CLAUSE_TEMPLATE:-app_clause_template}:${DB_PASSWORD:-postgres}@postgres:5432/clause_template?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
@@ -4729,20 +4745,28 @@ services:
 
   obligation-tracking-svc:
     build:
-      context: ../services/obligation-tracking-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: obligation-tracking-svc/Dockerfile
     container_name: obligation-tracking-svc
     mem_limit: 256m
     cpus: "0.5"
     ports:
       - "8121:8121"
     environment:
+      ENVIRONMENT: "dev"
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8121"
       DATABASE_URL: "postgres://${DB_USER_OBLIGATION_TRACKING:-app_obligation_tracking}:${DB_PASSWORD:-postgres}@postgres:5432/obligation_tracking?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.obligation-tracking.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
+      # Contract-sourced obligations are confirmed against contract-lifecycle-svc.
+      CONTRACT_LIFECYCLE_URL: "http://contract-lifecycle-svc:8119"
+      # OBLIGATION_REQUIRE_EVIDENCE=true makes completion demand evidence;
+      # OBLIGATION_DUE_SWEEP_INTERVAL is a Go duration ("0" disables the sweep).
+      OBLIGATION_REQUIRE_EVIDENCE: "true" # always enforced (S7); false refuses startup
+      OBLIGATION_DUE_SWEEP_INTERVAL: "${OBLIGATION_DUE_SWEEP_INTERVAL:-1h}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -4760,15 +4784,17 @@ services:
 
   board-resolutions-svc:
     build:
-      context: ../services/board-resolutions-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: board-resolutions-svc/Dockerfile
     container_name: board-resolutions-svc
     mem_limit: 256m
     cpus: "0.5"
     ports:
       - "8122:8122"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8122"
+      ENVIRONMENT: "dev"
       DATABASE_URL: "postgres://${DB_USER_BOARD_RESOLUTIONS:-app_board_resolutions}:${DB_PASSWORD:-postgres}@postgres:5432/board_resolutions?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.board-resolutions.events"
@@ -4777,6 +4803,9 @@ services:
       # and the value here named jurisdiction-rules-svc on :8081 — which is
       # tenant-entity-registry-svc's port. jurisdiction-rules-svc is :8082.
       EVIDENCE_REQ_URL: "http://evidence-requirements-svc:8130"
+      # Roster sync: directors/voters are read from corporate-actions-svc's
+      # registers; unset leaves rosters UNVERIFIED (NOT_CONFIGURED).
+      CORPORATE_ACTIONS_URL: "http://corporate-actions-svc:8123"
     depends_on:
       postgres:
         condition: service_healthy
@@ -4796,21 +4825,32 @@ services:
 
   corporate-actions-svc:
     build:
-      context: ../services/corporate-actions-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: corporate-actions-svc/Dockerfile
     container_name: corporate-actions-svc
     mem_limit: 256m
     cpus: "0.5"
     ports:
       - "8123:8123"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8123"
+      ENVIRONMENT: "dev"
       DATABASE_URL: "postgres://${DB_USER_CORPORATE_ACTIONS:-app_corporate_actions}:${DB_PASSWORD:-postgres}@postgres:5432/corporate_actions?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.corporate-actions.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
       EVIDENCE_REQ_URL: "http://evidence-requirements-svc:8130"
+      BOARD_RESOLUTIONS_URL: "http://board-resolutions-svc:8122"
+      # Corporate-record / register-evidence checks (document and retention
+      # lookups); unset leaves those checks unconfigured.
+      DOCUMENT_VAULT_URL: "http://document-vault-svc:8094"
+      RETENTION_REGISTRY_URL: "http://retention-registry-svc:8148"
+      # Registry callbacks (POST /v1/registry-callbacks/share-filings) are refused (503) until BOTH are set:
+      #   REGISTRY_CALLBACK_KEYS:      id=secret keyring for HMAC-SHA256 request signing (>=32 byte secrets; supply from the secret store; not set here)
+      #   REGISTRY_CALLBACK_AUDIENCE:  audience the registry must sign
+      #   REGISTRY_CALLBACK_WORKLOADS: comma-separated allow-list of registry workload ids (no empty tokens)
     depends_on:
       postgres:
         condition: service_healthy
@@ -6763,8 +6803,8 @@ services:
 
   esignature-integration-svc:
     build:
-      context: ../services/esignature-integration-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: esignature-integration-svc/Dockerfile
     container_name: esignature-integration-svc
     mem_limit: 256m
     cpus: "0.5"
@@ -6773,11 +6813,17 @@ services:
     ports:
       - "8200:8148"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
+      # The kind of environment must be named explicitly; the service refuses to start without it. This stack is
+      # for local development only, which is the only place plain HTTP between services is allowed.
+      ENVIRONMENT: "dev"
       PORT: "8148"
       DATABASE_URL: "postgres://${DB_USER_ESIGNATURE_INTEGRATION:-app_esignature_integration}:${APP_DB_PASSWORD:-postgres}@postgres:5432/esignature_integration?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.esignature.integration.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Completed envelopes are linked back to their contract.
+      CONTRACT_LIFECYCLE_URL: "http://contract-lifecycle-svc:8119"
     depends_on:
       postgres:
         condition: service_healthy
@@ -6893,8 +6939,8 @@ services:
 
   filing-tracker-svc:
     build:
-      context: ../services/filing-tracker-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: filing-tracker-svc/Dockerfile
     container_name: filing-tracker-svc
     mem_limit: 256m
     cpus: "0.5"
@@ -6903,12 +6949,15 @@ services:
     ports:
       - "8204:8131"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8131"
+      ENVIRONMENT: "dev"
       DATABASE_URL: "postgres://${DB_USER_FILING_TRACKER:-app_filing_tracker}:${APP_DB_PASSWORD:-postgres}@postgres:5432/filing_tracker?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.filing-tracker.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
-      JURISDICTION_RULES_URL: "http://authorization-svc:8089"
+      # Was authorization-svc:8089 (wrong service); jurisdiction-rules-svc is :8082.
+      JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
     depends_on:
       postgres:
         condition: service_healthy

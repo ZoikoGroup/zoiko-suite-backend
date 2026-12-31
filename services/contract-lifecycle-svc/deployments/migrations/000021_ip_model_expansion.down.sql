@@ -1,0 +1,13 @@
+BEGIN;
+DROP TABLE IF EXISTS ip_encumbrances;
+DROP TABLE IF EXISTS ip_asset_territories;
+DROP TABLE IF EXISTS ip_asset_classes;
+DROP TABLE IF EXISTS ip_ownership;
+DROP FUNCTION IF EXISTS ip_model_guard();
+DROP TRIGGER IF EXISTS trg_ip_priority_guard ON ip_assets;
+DROP FUNCTION IF EXISTS ip_priority_guard();
+ALTER TABLE ip_assets DROP CONSTRAINT IF EXISTS ck_ip_priority;
+ALTER TABLE ip_assets DROP COLUMN IF EXISTS priority_application_no;
+ALTER TABLE ip_assets DROP COLUMN IF EXISTS priority_country;
+ALTER TABLE ip_assets DROP COLUMN IF EXISTS priority_date;
+COMMIT;

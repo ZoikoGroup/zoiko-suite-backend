@@ -33,7 +33,8 @@ func esignFixture(t *testing.T, es SignatureEvidenceClient, required bool) http.
 	}
 	h := New(st, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop()).
 		WithSignerAuthority(&stubSigner{}, true).
-		WithSignatureEvidence(es, required)
+		WithSignatureEvidence(es, required).
+		WithContainmentGuard(allowGuard{})
 	return newChiRouter(h)
 }
 
@@ -55,21 +56,21 @@ var completed = &esign.Status{ContractID: "ctr-001", Completed: true, Envelopes:
 	{EnvelopeID: "e1", Status: "SIGNED", EvidenceSealed: true, CompletedArtifactHash: strings.Repeat("aa", 32)},
 }}
 
-// Until a provider exists the check is advisory: it reports BLOCKED but the
-// contract is still ready, so execution is not refused for something that cannot
-// yet be satisfied.
-func TestSignatureCheck_AdvisoryByDefault_DoesNotBlock(t *testing.T) {
-	rd := readiness(t, esignFixture(t, &stubEsign{st: noEnvelope}, false), "")
-	if checkStatus(rd, domain.CheckSignatureCompleted) != domain.CheckBlocked {
-		t.Fatalf("want BLOCKED reported, got %+v", rd.Checks)
-	}
-	if !rd.Ready {
-		t.Error("an advisory check must not make the contract not ready")
+// Round 2 Q13: "required=false" (the old CONTRACT_REQUIRE_COMPLETED_SIGNATURE=false) no longer makes the check advisory.
+// With no completed envelope the contract is not ready and execution is refused, whatever the flag said.
+func TestSignatureCheck_FlagOffNeverBypasses_NoCompletedEnvelopeBlocks(t *testing.T) {
+	r := esignFixture(t, &stubEsign{st: noEnvelope}, false)
+	rd := readiness(t, r, "")
+	if checkStatus(rd, domain.CheckSignatureCompleted) != domain.CheckBlocked || rd.Ready {
+		t.Fatalf("want BLOCKED and not ready with the flag off, got %+v", rd.Checks)
 	}
 	for _, c := range rd.Checks {
-		if c.Code == domain.CheckSignatureCompleted && !c.Advisory {
-			t.Error("check must be marked advisory")
+		if c.Code == domain.CheckSignatureCompleted && c.Advisory {
+			t.Error("check must never be advisory")
 		}
+	}
+	if w := do(r, http.MethodPost, "/v1/contracts/ctr-001/record-execution", execBody(), ""); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("flag-off execution without a completed envelope: want 422, got %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -116,16 +117,16 @@ func TestSignatureCheck_Required_FailsClosedWhenServiceDown(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("want 503 fail-closed, got %d: %s", w.Code, w.Body.String())
 	}
-	// Not required: the same outage is reported but does not refuse execution.
+	// Flag off: the same outage still refuses execution (Q13).
 	w = do(esignFixture(t, &stubEsign{err: errors.New("down")}, false), http.MethodPost, "/v1/contracts/ctr-001/record-execution", execBody(), "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("advisory outage must not block: %d %s", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("flag-off outage must still refuse execution: %d %s", w.Code, w.Body.String())
 	}
 }
 
 func TestSignatureCheck_NoClientConfigured(t *testing.T) {
 	rd := readiness(t, esignFixture(t, nil, false), "")
-	if checkStatus(rd, domain.CheckSignatureCompleted) != domain.CheckUnavailable || !rd.Ready {
-		t.Fatalf("unconfigured advisory check: %+v", rd.Checks)
+	if checkStatus(rd, domain.CheckSignatureCompleted) != domain.CheckUnavailable || rd.Ready {
+		t.Fatalf("an unconfigured signature check must block, never pass: %+v", rd.Checks)
 	}
 }

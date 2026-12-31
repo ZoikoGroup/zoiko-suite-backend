@@ -120,7 +120,7 @@ func main() {
 	// service, different endpoint.
 	authzClient := authz.NewClient(cfg.AuthorizationServiceURL)
 
-	h := handler.New(pgStore, governanceClient, accessClient, workflowClient, workflowHistoryClient, publisher, authzClient, log)
+	h := handler.New(pgStore, governanceClient, accessClient, workflowClient, workflowHistoryClient, publisher, authzClient, log).WithLegalStore(pgStore)
 	healthH := health.New(pool)
 
 	r := chi.NewRouter()

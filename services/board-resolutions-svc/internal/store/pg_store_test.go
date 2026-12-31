@@ -45,12 +45,23 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	_, filename, _, _ := runtime.Caller(0)
 	base := filepath.Dir(filename)
 
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS board_resolution_votes, board_resolution_voter_roster, board_resolutions, board_meetings CASCADE;`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS outbox_requeues, outbox_redrive_decisions, outbox_redrive_requests, outbox_events, board_resolution_proxy_revocations, board_resolution_external_adoptions, board_resolution_certifications, board_resolution_voting_restarts, board_resolution_ballot_rejections, board_resolution_ballots, board_resolution_entitlement_conflicts, board_resolution_proxy_delegations, board_resolution_entitlements, board_resolution_entitlement_snapshots, board_identity_bindings, board_voting_policies, board_resolution_roster_snapshots, board_resolution_conflicts, board_resolution_vote_invalidations, board_resolution_text_versions, board_meeting_transitions, board_resolution_votes, board_resolution_voter_roster, board_resolutions, board_meetings CASCADE;`)
 
 	for _, name := range []string{
 		"000001_initial_schema.up.sql",
 		"000002_force_rls_and_constraints.up.sql",
 		"000003_quorum_and_vote_ledger.up.sql",
+		"000005_meeting_transitions.up.sql",
+		"000006_resolution_lifecycle.up.sql",
+		"000007_row_version.up.sql",
+		"000008_roster_snapshots.up.sql",
+		"000009_voting_policy_entitlements.up.sql",
+		"000010_proxy_revocations.up.sql",
+		"000011_containment_switches.up.sql",
+		"000012_outbox_and_certification_containment.up.sql",
+		"000013_opened_entitlement_snapshot_immutable.up.sql",
+		"000014_outbox_governed_redrive.up.sql",
+		"000015_tenant_wide_containment.up.sql",
 	} {
 		sql, err := os.ReadFile(filepath.Join(base, "../../deployments/migrations", name))
 		if err != nil {
@@ -293,10 +304,10 @@ func TestPgStore_CastVote_RefusesNonRosterVoter(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1", "director-2"}, 2); err != nil {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1", "director-2"}, 2, ""); err != nil {
 		t.Fatalf("open voting: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "not-a-director", domain.VoteFor, "not-a-director"); !errors.Is(err, domain.ErrNotEligibleVoter) {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "not-a-director", domain.VoteFor, "not-a-director", false); !errors.Is(err, domain.ErrNotEligibleVoter) {
 		t.Fatalf("non-roster vote returned %v, want ErrNotEligibleVoter", err)
 	}
 }
@@ -312,13 +323,13 @@ func TestPgStore_CastVote_RefusesDoubleVote(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 1); err != nil {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 1, ""); err != nil {
 		t.Fatalf("open voting: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1"); err != nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1", false); err != nil {
 		t.Fatalf("first vote: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteAgainst, "director-1"); !errors.Is(err, domain.ErrAlreadyVoted) {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteAgainst, "director-1", false); !errors.Is(err, domain.ErrAlreadyVoted) {
 		t.Fatalf("second vote returned %v, want ErrAlreadyVoted", err)
 	}
 }
@@ -333,7 +344,7 @@ func TestPgStore_CastVote_RefusedBeforeVotingOpens(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1"); !errors.Is(err, domain.ErrResolutionNotOpen) {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1", false); !errors.Is(err, domain.ErrResolutionNotOpen) {
 		t.Fatalf("vote before OpenVoting returned %v, want ErrResolutionNotOpen", err)
 	}
 }
@@ -350,13 +361,13 @@ func TestPgStore_OpenVoting_ValidatesRosterAndThreshold(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, nil, 1); !errors.Is(err, domain.ErrEmptyRoster) {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, nil, 1, ""); !errors.Is(err, domain.ErrEmptyRoster) {
 		t.Fatalf("empty roster returned %v, want ErrEmptyRoster", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 2); !errors.Is(err, domain.ErrInvalidQuorumThreshold) {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 2, ""); !errors.Is(err, domain.ErrInvalidQuorumThreshold) {
 		t.Fatalf("threshold above roster size returned %v, want ErrInvalidQuorumThreshold", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 0); !errors.Is(err, domain.ErrInvalidQuorumThreshold) {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 0, ""); !errors.Is(err, domain.ErrInvalidQuorumThreshold) {
 		t.Fatalf("zero threshold returned %v, want ErrInvalidQuorumThreshold", err)
 	}
 }
@@ -373,10 +384,10 @@ func TestPgStore_CloseVoting_FailsWhenQuorumNotMet(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1", "director-2", "director-3"}, 2); err != nil {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1", "director-2", "director-3"}, 2, ""); err != nil {
 		t.Fatalf("open voting: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1"); err != nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1", false); err != nil {
 		t.Fatalf("vote: %v", err)
 	}
 
@@ -399,13 +410,13 @@ func TestPgStore_CloseVoting_PassesWhenQuorumMetAndForMajority(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1", "director-2", "director-3"}, 2); err != nil {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1", "director-2", "director-3"}, 2, ""); err != nil {
 		t.Fatalf("open voting: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1"); err != nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1", false); err != nil {
 		t.Fatalf("vote 1: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-2", domain.VoteFor, "director-2"); err != nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-2", domain.VoteFor, "director-2", false); err != nil {
 		t.Fatalf("vote 2: %v", err)
 	}
 
@@ -431,13 +442,13 @@ func TestPgStore_CloseVoting_FailsWhenAgainstMajority(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1", "director-2"}, 2); err != nil {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1", "director-2"}, 2, ""); err != nil {
 		t.Fatalf("open voting: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1"); err != nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1", false); err != nil {
 		t.Fatalf("vote 1: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-2", domain.VoteAgainst, "director-2"); err != nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-2", domain.VoteAgainst, "director-2", false); err != nil {
 		t.Fatalf("vote 2: %v", err)
 	}
 
@@ -460,10 +471,10 @@ func TestPgStore_CloseVoting_RefusedOnceFinal(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 1); err != nil {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 1, ""); err != nil {
 		t.Fatalf("open voting: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1"); err != nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1", false); err != nil {
 		t.Fatalf("vote: %v", err)
 	}
 	if _, err := s.CloseVoting(ctx, r.ResolutionID, "chairperson-1", &domain.CloseVotingRequest{}); err != nil {
@@ -486,7 +497,7 @@ func TestPgStore_CloseVoting_SelfApprovalIsRefusedAtTheWrite(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 1); err != nil {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 1, ""); err != nil {
 		t.Fatalf("open voting: %v", err)
 	}
 	if _, err := s.CloseVoting(ctx, r.ResolutionID, "drafter-1", &domain.CloseVotingRequest{}); !errors.Is(err, domain.ErrSelfApprovalNotAllowed) {
@@ -518,25 +529,46 @@ func TestPgStore_SupersedeResolution_MarksSupersededAndRecordsReplacement(t *tes
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 1); err != nil {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 1, ""); err != nil {
 		t.Fatalf("open voting: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1"); err != nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1", false); err != nil {
 		t.Fatalf("vote: %v", err)
 	}
 	if _, err := s.CloseVoting(ctx, r.ResolutionID, "chairperson-1", &domain.CloseVotingRequest{}); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 
-	res, err := s.SupersedeResolution(ctx, r.ResolutionID, &domain.SupersedeResolutionRequest{SupersededBy: "res-999"})
+	// The replacing resolution must itself be a decided (passed/executed) resolution of the same entity.
+	repl := newResolution("le-us", "drafter-1")
+	if err := s.CreateResolution(ctx, repl); err != nil {
+		t.Fatalf("create replacement: %v", err)
+	}
+	if _, err := s.SupersedeResolution(ctx, r.ResolutionID, &domain.SupersedeResolutionRequest{SupersededBy: repl.ResolutionID}); !errors.Is(err, domain.ErrInvalidSupersession) {
+		t.Fatalf("supersede by a merely proposed resolution returned %v, want ErrInvalidSupersession", err)
+	}
+	if _, err := s.OpenVoting(ctx, repl.ResolutionID, []string{"director-1"}, 1, ""); err != nil {
+		t.Fatalf("open replacement: %v", err)
+	}
+	if _, err := s.CastVote(ctx, repl.ResolutionID, "director-1", domain.VoteFor, "director-1", false); err != nil {
+		t.Fatalf("vote replacement: %v", err)
+	}
+	if _, err := s.CloseVoting(ctx, repl.ResolutionID, "chairperson-1", &domain.CloseVotingRequest{}); err != nil {
+		t.Fatalf("close replacement: %v", err)
+	}
+	if _, err := s.SupersedeResolution(ctx, r.ResolutionID, &domain.SupersedeResolutionRequest{SupersededBy: r.ResolutionID}); !errors.Is(err, domain.ErrInvalidSupersession) {
+		t.Fatalf("self-supersession returned %v, want ErrInvalidSupersession", err)
+	}
+
+	res, err := s.SupersedeResolution(ctx, r.ResolutionID, &domain.SupersedeResolutionRequest{SupersededBy: repl.ResolutionID})
 	if err != nil {
 		t.Fatalf("supersede: %v", err)
 	}
 	if res.Status != domain.ResolutionStatusSuperseded {
 		t.Fatalf("status is %s, want SUPERSEDED", res.Status)
 	}
-	if res.SupersededBy == nil || *res.SupersededBy != "res-999" {
-		t.Fatalf("superseded_by is %v, want res-999", res.SupersededBy)
+	if res.SupersededBy == nil || *res.SupersededBy != repl.ResolutionID {
+		t.Fatalf("superseded_by is %v, want %s", res.SupersededBy, repl.ResolutionID)
 	}
 }
 
@@ -551,13 +583,13 @@ func TestPgStore_GetQuorumEvidence_ReportsFrozenStateAndTally(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1", "director-2", "director-3"}, 2); err != nil {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1", "director-2", "director-3"}, 2, ""); err != nil {
 		t.Fatalf("open voting: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1"); err != nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.VoteFor, "director-1", false); err != nil {
 		t.Fatalf("vote 1: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-2", domain.VoteAgainst, "director-2"); err != nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-2", domain.VoteAgainst, "director-2", false); err != nil {
 		t.Fatalf("vote 2: %v", err)
 	}
 
@@ -583,10 +615,10 @@ func TestPgStore_Transitions_AreTenantScoped(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	if _, err := s.OpenVoting(tenantCtx("tenant-b"), r.ResolutionID, []string{"director-1"}, 1); !errors.Is(err, domain.ErrResolutionNotFound) {
+	if _, err := s.OpenVoting(tenantCtx("tenant-b"), r.ResolutionID, []string{"director-1"}, 1, ""); !errors.Is(err, domain.ErrResolutionNotFound) {
 		t.Fatalf("cross-tenant open voting returned %v, want ErrResolutionNotFound", err)
 	}
-	if _, err := s.CastVote(tenantCtx("tenant-b"), r.ResolutionID, "director-1", domain.VoteFor, "director-1"); !errors.Is(err, domain.ErrResolutionNotFound) {
+	if _, err := s.CastVote(tenantCtx("tenant-b"), r.ResolutionID, "director-1", domain.VoteFor, "director-1", false); !errors.Is(err, domain.ErrResolutionNotFound) {
 		t.Fatalf("cross-tenant vote returned %v, want ErrResolutionNotFound", err)
 	}
 	if _, err := s.CloseVoting(tenantCtx("tenant-b"), r.ResolutionID, "chairperson-1", &domain.CloseVotingRequest{}); !errors.Is(err, domain.ErrResolutionNotFound) {
@@ -663,10 +695,10 @@ func TestPgStore_CastVote_UnknownVoteValueRejectedBySchema(t *testing.T) {
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 1); err != nil {
+	if _, err := s.OpenVoting(ctx, r.ResolutionID, []string{"director-1"}, 1, ""); err != nil {
 		t.Fatalf("open voting: %v", err)
 	}
-	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.Vote("MAYBE"), "director-1"); err == nil {
+	if _, err := s.CastVote(ctx, r.ResolutionID, "director-1", domain.Vote("MAYBE"), "director-1", false); err == nil {
 		t.Fatal("the schema accepted an unknown vote value")
 	}
 }

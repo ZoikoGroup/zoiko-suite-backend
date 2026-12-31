@@ -5,13 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 
 	"zoiko.io/contract-lifecycle-svc/internal/authz"
+	"zoiko.io/contract-lifecycle-svc/internal/clauses"
+	"zoiko.io/contract-lifecycle-svc/internal/containment"
+	"zoiko.io/contract-lifecycle-svc/internal/boardresolutions"
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/evidencemanifest"
 	"zoiko.io/contract-lifecycle-svc/internal/governancelog"
+	"zoiko.io/contract-lifecycle-svc/internal/jurisdictions"
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
 )
@@ -50,6 +56,11 @@ type Handler struct {
 	governanceLog GovernanceLogClient
 	logger        *zap.Logger
 
+	// contain and guard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
+	contain *containment.API
+	tenantContain *containment.TenantAPI
+	guard   containment.Guard
+
 	// signer is the execution gate's signatory-authority check; see
 	// WithSignerAuthority. Nil means the gate cannot pass.
 	signer             SignerAuthorityClient
@@ -66,6 +77,34 @@ type Handler struct {
 	purchaseOrders PurchaseOrderReader
 	// requireVariation refuses direct amendment; see WithRequireApprovedVariation.
 	requireVariation bool
+	// importScanner is the (unimplemented, unwired) malware scanner for imported instruments. Nil means no scanner is
+	// configured: an import reads NOT_CONFIGURED. Either way an import is quarantined and never verified.
+	importScanner domain.Scanner
+	// jurisdictions answers jurisdiction code checks; nil leaves codes NOT_CHECKED.
+	jurisdictions jurisdictions.Checker
+	// ext serves the LEG-05 completion routes; nil leaves them unregistered.
+	ext store.LifecycleExtStore
+	// clauses answers clause checks when a contract is linked to a clause; nil leaves links NOT_CHECKED.
+	clauses clauses.Checker
+	// manifest answers the sealed-evidence-manifest gate checks (T49 contract execution, T50 matter archive); nil
+	// means NOT_CONFIGURED. The required flags make the check block instead of only report.
+	manifest                 evidencemanifest.Checker
+	manifestRequiredContract bool
+	manifestRequiredMatter   bool
+	// refs verify template_id, document_vault_id and jurisdiction against the services that own them.
+	refs *referenceVerifiers
+	// jprofiles reads contract jurisdiction profiles (separate jurisdiction fields and review state); nil means none.
+	jprofiles store.JurisdictionProfileStore
+	// exec serves execution policies and external execution evidence (Q11); nil leaves the gate NOT_CONFIGURED (blocking).
+	exec store.ExecutionStore
+	// Q7: signing authority profiles and whether a contract with no covering profile may be executed.
+	authority               store.AuthorityStore
+	requireAuthorityProfile bool
+	hist                    store.HistoricalEvidenceStore
+	// D11: board resolutions are verified through board-resolutions-svc; nil = NOT_CONFIGURED. requireVerifiedBoardRes
+	// false is shadow mode (recorded, stated reference still accepted).
+	boardRes                boardresolutions.Checker
+	requireVerifiedBoardRes bool
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -83,14 +122,15 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/summary", h.ContractSummary)
 		r.Get("/commercial", h.ListCommercial)
 		r.Get("/{id}", h.GetContract)
-		r.Put("/{id}", h.UpdateContract)
-		r.Post("/{id}/submit-review", h.SubmitReview)
-		r.Post("/{id}/approve", h.ApproveContract)
-		r.Post("/{id}/send-for-signature", h.SendForSignature)
-		r.Post("/{id}/record-execution", h.RecordExecution)
-		r.Post("/{id}/amend", h.AmendContract)
-		r.Post("/{id}/renew", h.RenewContract)
-		r.Post("/{id}/terminate", h.TerminateContract)
+		r.Get("/{id}/jurisdiction-gate", h.JurisdictionGate)
+		r.Put("/{id}", withExpectedVersion(h.UpdateContract))
+		r.Post("/{id}/submit-review", withExpectedVersion(h.SubmitReview))
+		r.Post("/{id}/approve", withExpectedVersion(h.ApproveContract))
+		r.Post("/{id}/send-for-signature", withExpectedVersion(h.SendForSignature))
+		r.Post("/{id}/record-execution", withExpectedVersion(h.RecordExecution))
+		r.Post("/{id}/amend", withExpectedVersion(h.AmendContract))
+		r.Post("/{id}/renew", withExpectedVersion(h.RenewContract))
+		r.Post("/{id}/terminate", withExpectedVersion(h.TerminateContract))
 		r.Get("/{id}/versions", h.ListContractVersions)
 
 		// Execution gate and the deviations that feed it.
@@ -107,7 +147,17 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/variations/{variation_id}/approve", h.decideVariation(domain.VariationDecisionApprove))
 		r.Post("/{id}/variations/{variation_id}/reject", h.decideVariation(domain.VariationDecisionReject))
 		r.Post("/{id}/variations/{variation_id}/withdraw", h.decideVariation(domain.VariationDecisionWithdraw))
-		r.Post("/{id}/variations/{variation_id}/apply", h.ApplyVariation)
+		r.Post("/{id}/variations/{variation_id}/apply", withExpectedVersion(h.ApplyVariation))
+
+		if h.ext != nil {
+			registerLifecycleExt(r, h)
+		}
+		if h.exec != nil {
+			registerExecution(r, h)
+		}
+		if h.hist != nil {
+			registerHistoricalEvidence(r, h)
+		}
 	})
 }
 
@@ -116,6 +166,11 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 	tenantID := middleware.GetTenantID(r.Context())
 
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/") {
+		writeCoded(w, http.StatusUnsupportedMediaType, CodeImportFileUnsupported,
+			"file upload is not supported; upload the instrument to the document vault and import it by reference")
+		return
+	}
 	var req domain.CreateContractRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -128,10 +183,17 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 
 	jurisdiction, err := domain.NormalizeJurisdiction(req.Jurisdiction)
 	if err != nil {
-		writeCoded(w, http.StatusBadRequest, "invalid_jurisdiction", err.Error())
+		writeCoded(w, http.StatusUnprocessableEntity, "invalid_jurisdiction", err.Error())
 		return
 	}
 	req.Jurisdiction = jurisdiction
+	profile, perr := profileFromCreate(&req)
+	if writeJurisdictionFieldErr(w, perr) {
+		return
+	}
+	if profile.Provenance == domain.ProvenanceImportedUnverified {
+		profile.ScanStatus = h.importScanStatus()
+	}
 	if err := domain.ValidateRenewalNotice(req.RenewalNoticeDays); err != nil {
 		writeCoded(w, http.StatusBadRequest, "invalid_renewal_notice_days", err.Error())
 		return
@@ -144,8 +206,27 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 	if !requireActor(w, principalID, req.CreatedBy) {
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionContractCreate); err != nil {
+	// S1: importing an externally executed instrument is its own permission, CONTRACT_IMPORT, not CONTRACT_CREATE.
+	createAction := actionContractCreate
+	if req.ImportedExecutedInstrument {
+		createAction = actionContractImport
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, createAction); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	// L23: an import by source reference is authorized against, and verified in, the document vault (never fetched).
+	if req.ImportedExecutedInstrument && !h.verifyImportSource(w, r, principalID, &req) {
+		return
+	}
+
+	// References are checked against the services that own them: a template or jurisdiction that service says does
+	// not exist is refused; one it cannot answer for is recorded NOT_CHECKED.
+	refChecks := []*domain.ReferenceCheck{
+		h.checkTemplateRef(r.Context(), principalID, req.TemplateID),
+		h.checkJurisdictionRef(r.Context(), principalID, req.Jurisdiction),
+	}
+	if refuseMismatch(w, refChecks) {
 		return
 	}
 
@@ -167,12 +248,15 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 		TemplateID:        req.TemplateID,
 		AutoRenew:         req.AutoRenew,
 		RenewalNoticeDays: req.RenewalNoticeDays,
+		JurisdictionProfile: profile,
 	}
 
 	if err := h.store.CreateContract(r.Context(), c, auditOf(r, principalID)); err != nil {
 		h.writeLifecycleErr(w, "failed to create contract", err)
 		return
 	}
+	h.recordReferenceChecks(r.Context(), c, refChecks, auditOf(r, principalID))
+	c.JurisdictionProfile.WithWarning(c.Jurisdiction)
 
 	writeJSON(w, http.StatusCreated, c)
 }
@@ -187,6 +271,9 @@ func (h *Handler) GetContract(w http.ResponseWriter, r *http.Request) {
 		h.writeLifecycleErr(w, "failed to get contract", err)
 		return
 	}
+	h.attachReferenceChecks(r.Context(), c)
+	h.attachJurisdiction(r.Context(), c)
+	h.attachExecution(r, c)
 	writeJSON(w, http.StatusOK, c)
 }
 
@@ -221,6 +308,8 @@ func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only a reference this request changes is checked again.
+	var refChecks []*domain.ReferenceCheck
 	if req.Title != "" {
 		existing.Title = req.Title
 	}
@@ -242,13 +331,15 @@ func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
 	if req.Jurisdiction != "" {
 		j, err := domain.NormalizeJurisdiction(req.Jurisdiction)
 		if err != nil {
-			writeCoded(w, http.StatusBadRequest, "invalid_jurisdiction", err.Error())
+			writeCoded(w, http.StatusUnprocessableEntity, "invalid_jurisdiction", err.Error())
 			return
 		}
 		existing.Jurisdiction = j
+		refChecks = append(refChecks, h.checkJurisdictionRef(r.Context(), principalID, j))
 	}
 	if req.TemplateID != "" {
 		existing.TemplateID = req.TemplateID
+		refChecks = append(refChecks, h.checkTemplateRef(r.Context(), principalID, req.TemplateID))
 	}
 	if req.AutoRenew != nil {
 		existing.AutoRenew = *req.AutoRenew
@@ -261,10 +352,22 @@ func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
 		existing.RenewalNoticeDays = req.RenewalNoticeDays
 	}
 
+	if refuseMismatch(w, refChecks) {
+		return
+	}
+	if h.jprofiles != nil {
+		profile, perr := patchProfile(h.profileOf(r.Context(), existing.ContractID), &req, existing.Jurisdiction)
+		if writeJurisdictionFieldErr(w, perr) {
+			return
+		}
+		existing.JurisdictionProfile = profile
+	}
 	if err := h.store.UpdateContract(r.Context(), existing, req.ChangeSummary, auditOf(r, principalID)); err != nil {
 		h.writeLifecycleErr(w, "failed to update contract", err)
 		return
 	}
+	h.recordReferenceChecks(r.Context(), existing, refChecks, auditOf(r, principalID))
+	h.attachJurisdiction(r.Context(), existing)
 
 	writeJSON(w, http.StatusOK, existing)
 }
@@ -335,6 +438,9 @@ func (h *Handler) ApproveContract(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
 		return
 	}
+	if h.rulesDependencyDown(w, r, existing, principalID) {
+		return
+	}
 
 	// A contract must not go APPROVED on reviewer say-so alone — verify the
 	// governance decision the caller cites was actually GRANTED for this
@@ -344,11 +450,33 @@ func (h *Handler) ApproveContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c, err := h.store.ApproveContract(r.Context(), id, req.GovernanceDecisionID, auditOf(r, principalID))
+	hash, err := domain.NormalizeDocumentHash(req.DocumentHash)
+	if err != nil {
+		writeCoded(w, http.StatusBadRequest, "invalid_document_hash", err.Error())
+		return
+	}
+	if hash != "" && req.DocumentVaultID == "" {
+		writeCoded(w, http.StatusBadRequest, "document_hash_needs_vault", domain.ErrDocumentHashNeedsVault.Error())
+		return
+	}
+	vaultCheck := h.checkVaultRef(r.Context(), principalID, r.Header.Get("X-Correlation-ID"), req.DocumentVaultID, hash)
+	if refuseMismatch(w, []*domain.ReferenceCheck{vaultCheck}) {
+		return
+	}
+	var c *domain.Contract
+	if h.ext != nil {
+		c, err = h.ext.ApproveContractSealed(r.Context(), id, req.GovernanceDecisionID, req.DocumentVaultID, hash, auditOf(r, principalID))
+	} else if hash != "" || req.DocumentVaultID != "" {
+		writeCoded(w, http.StatusNotImplemented, "sealing_unavailable", "sealing the document digest at approval is not available")
+		return
+	} else {
+		c, err = h.store.ApproveContract(r.Context(), id, req.GovernanceDecisionID, auditOf(r, principalID))
+	}
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to approve contract", err)
 		return
 	}
+	h.recordReferenceChecks(r.Context(), c, []*domain.ReferenceCheck{vaultCheck}, auditOf(r, principalID))
 	writeJSON(w, http.StatusOK, c)
 }
 
@@ -367,6 +495,12 @@ func (h *Handler) SendForSignature(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionContractSendForSig); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassSignatureDispatch) {
+		return
+	}
+	if h.rulesDependencyDown(w, r, existing, principalID) {
 		return
 	}
 
@@ -421,6 +555,12 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassExecutionCertification) {
+		return
+	}
+	if h.rulesDependencyDown(w, r, existing, principalID) {
+		return
+	}
 
 	// Wrong status and unsent signature keep their own 409s; the gate then
 	// judges deviations and signing authority.
@@ -434,8 +574,18 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	if gate := h.evaluateGate(r.Context(), existing, gateInput{
 		Signatory: req.SignatoryPrincipalID, DocumentHash: req.DocumentHash, Principal: principalID,
+		Correlation: r.Header.Get("X-Correlation-ID"),
 	}); !gate.Ready {
 		writeGateRefusal(w, gate)
+		return
+	}
+
+	var vaultRef string
+	if req.DocumentVaultID != nil {
+		vaultRef = *req.DocumentVaultID
+	}
+	vaultCheck := h.checkVaultRef(r.Context(), principalID, r.Header.Get("X-Correlation-ID"), vaultRef, req.DocumentHash)
+	if refuseMismatch(w, []*domain.ReferenceCheck{vaultCheck}) {
 		return
 	}
 
@@ -444,6 +594,7 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 		h.writeLifecycleErr(w, "failed to record contract execution", err)
 		return
 	}
+	h.recordReferenceChecks(r.Context(), c, []*domain.ReferenceCheck{vaultCheck}, auditOf(r, principalID))
 	writeJSON(w, http.StatusOK, c)
 }
 
@@ -626,6 +777,15 @@ func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 // writeLifecycleErr maps a store lifecycle-transition failure to the status
 // it deserves, shared by every command that advances status.
 func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err error) {
+	if writeVersionConflict(w, err) {
+		return
+	}
+	if writeJurisdictionBlock(w, err) {
+		return
+	}
+	if writeExecutionErr(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, http.StatusUnauthorized, "tenant scope missing")
@@ -654,6 +814,9 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 	case errors.Is(err, domain.ErrVariationSelfDecision), errors.Is(err, domain.ErrVariationWithdrawNotProposer):
 		writeError(w, http.StatusForbidden, err.Error())
 	default:
+		if writeExtErr(w, err) {
+			return
+		}
 		h.logger.Error(what, zap.Error(err))
 		writeError(w, http.StatusInternalServerError, what)
 	}

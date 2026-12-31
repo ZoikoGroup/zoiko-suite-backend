@@ -1,0 +1,11 @@
+# Build context is services/ (see Dockerfile). Send only what the build reads.
+*
+!filing-tracker-svc
+!eventing
+filing-tracker-svc/deployments
+**/*_test.go
+*.env
+.env*
+tmp/
+*.test
+*.exe

@@ -35,11 +35,12 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("failed to connect to postgres: %v", err)
 	}
 	t.Cleanup(pool.Close)
+	lastTestPool = pool
 
 	_, filename, _, _ := runtime.Caller(0)
 	base := filepath.Dir(filename)
 
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS contract_variations, contract_deviations, contract_versions, contracts, outbox_events, idempotency_keys CASCADE;`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS signing_authority_profiles, contract_execution_records, contract_execution_reviews, contract_execution_submissions, execution_policies, contract_jurisdiction_profiles, contract_reference_checks, contract_renewal_notices, legal_matter_workstream_history, legal_matter_workstream_notes, legal_matter_workstreams, legal_matter_spend_links, legal_matter_parties, contract_clauses, contract_reviews, contract_review_policies, contract_novations, contract_parties, contract_approval_trail, ip_backfill_marks, ip_encumbrances, ip_asset_territories, ip_asset_classes, ip_ownership, ip_lead_profiles, legal_matter_access, ip_asset_fees, ip_events, ip_evidence, ip_licences, ip_asset_deadlines, ip_assets, legal_matter_events, legal_matter_hold_requests, legal_matter_evidence, legal_matter_deadlines, legal_matter_issues, legal_matter_counsel, legal_matters, contract_variations, contract_deviations, contract_versions, contracts, outbox_events, idempotency_keys CASCADE;`)
 
 	// Every forward migration, in order — the same set init-db.sh applies.
 	ups, err := filepath.Glob(filepath.Join(base, "../../deployments/migrations", "*.up.sql"))
@@ -134,6 +135,7 @@ func TestPgStore_FullLifecycle_ReachesEffective(t *testing.T) {
 		t.Fatalf("lifecycle status changed by SendForSignature: %s, want still APPROVED (orthogonal dimensions)", sent.Status)
 	}
 
+	allowExec(t, ctx, c)
 	executed, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "counterparty-signer"}, store.Audit{ActorID: "legal-lead-1"})
 	if err != nil {
 		t.Fatalf("record execution: %v", err)
@@ -229,6 +231,7 @@ func TestPgStore_AmendAndRenew_StayEffective(t *testing.T) {
 	if _, err := s.SendForSignature(ctx, c.ContractID, store.Audit{ActorID: "legal-lead-1"}); err != nil {
 		t.Fatalf("send for signature: %v", err)
 	}
+	allowExec(t, ctx, c)
 	if _, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "counterparty-signer"}, store.Audit{ActorID: "legal-lead-1"}); err != nil {
 		t.Fatalf("record execution: %v", err)
 	}
@@ -338,6 +341,7 @@ func TestPgStore_RecordExecution_RefusedWhileADeviationIsOpen(t *testing.T) {
 	c := approvedAndSent(t, s, ctx, "le-us")
 	d := raiseDeviation(t, s, ctx, c.ContractID, "drafter-1")
 
+	allowExec(t, ctx, c)
 	if _, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "x", SignatoryPrincipalID: "signer-1"}, store.Audit{ActorID: "legal-lead-1"}); !errors.Is(err, domain.ErrDeviationsUncleared) {
 		t.Fatalf("execution with an open deviation returned %v, want ErrDeviationsUncleared", err)
 	}
@@ -382,6 +386,7 @@ func TestPgStore_Deviation_RejectedBlocksUntilWithdrawnByRaiser(t *testing.T) {
 	if _, err := s.DecideDeviation(ctx, c.ContractID, d.DeviationID, domain.DeviationDecisionReject, "no", store.Audit{ActorID: "counsel-2"}); err != nil {
 		t.Fatalf("reject: %v", err)
 	}
+	allowExec(t, ctx, c)
 	req := &domain.RecordExecutionRequest{SignedBy: "x", SignatoryPrincipalID: "signer-1"}
 	if _, err := s.RecordExecution(ctx, c.ContractID, req, store.Audit{ActorID: "legal-lead-1"}); !errors.Is(err, domain.ErrDeviationsUncleared) {
 		t.Fatalf("a rejected deviation must keep blocking, got %v", err)
@@ -406,6 +411,7 @@ func TestPgStore_Deviation_CannotBeRaisedAgainstAnExecutedContract(t *testing.T)
 	s := store.NewPgStore(pool)
 	ctx := tenantCtx("tenant-a")
 	c := approvedAndSent(t, s, ctx, "le-us")
+	allowExec(t, ctx, c)
 	if _, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "x", SignatoryPrincipalID: "signer-1"}, store.Audit{ActorID: "legal-lead-1"}); err != nil {
 		t.Fatalf("execute: %v", err)
 	}

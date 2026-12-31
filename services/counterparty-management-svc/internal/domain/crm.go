@@ -70,6 +70,7 @@ type Relationship struct {
 	ClosedBy                 string             `json:"closed_by,omitempty"`
 	ClosedAt                 *time.Time         `json:"closed_at,omitempty"`
 	ClosureReason            string             `json:"closure_reason,omitempty"`
+	RowVersion               int64              `json:"row_version"`
 }
 
 type Interaction struct {
@@ -122,6 +123,7 @@ type Opportunity struct {
 	ClosedBy         string            `json:"closed_by,omitempty"`
 	ClosedAt         *time.Time        `json:"closed_at,omitempty"`
 	CloseReason      string            `json:"close_reason,omitempty"`
+	RowVersion       int64             `json:"row_version"`
 }
 
 // OpportunityStageTransition is the append-only "versioned pipeline"

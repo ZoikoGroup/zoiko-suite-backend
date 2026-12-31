@@ -12,12 +12,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 
+	"zoiko.io/esignature-integration-svc/internal/approval"
 	"zoiko.io/esignature-integration-svc/internal/authz"
 	"zoiko.io/esignature-integration-svc/internal/config"
 	"zoiko.io/esignature-integration-svc/internal/events"
 	"zoiko.io/esignature-integration-svc/internal/handler"
 	"zoiko.io/esignature-integration-svc/internal/idempotency"
 	"zoiko.io/esignature-integration-svc/internal/mtls"
+	"zoiko.io/esignature-integration-svc/internal/outbox"
 	"zoiko.io/esignature-integration-svc/internal/provider"
 	"zoiko.io/esignature-integration-svc/internal/router"
 	"zoiko.io/esignature-integration-svc/internal/store"
@@ -37,6 +39,15 @@ func main() {
 	defer func() { _ = logger.Sync() }()
 
 	cfg := config.Load()
+	if cfg.EventResidencyRegion == "" {
+		logger.Fatal("EVENT_RESIDENCY_REGION is required")
+	}
+	if err := cfg.Validate(); err != nil {
+		logger.Fatal("configuration refused", zap.Error(err))
+	}
+	events.SetResidencyRegion(cfg.EventResidencyRegion)
+	events.SetStrictPayload(cfg.EventStrictPayload)
+	logger.Info("legal event payload validation", zap.Bool("event_strict_payload", cfg.EventStrictPayload))
 	logger.Info("starting esignature-integration-svc", zap.String("port", cfg.Port))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -86,17 +97,37 @@ func main() {
 	if !providers.Configured() {
 		logger.Warn("no e-signature provider configured: envelope send and provider-asserted status changes will return 503")
 	}
-	h := handler.New(st, publisher, authzClient, logger).WithProviders(providers)
+	governanceStore := store.NewPgGovernanceStore(dbpool)
+	approvalClient := approval.NewClient(cfg.ContractLifecycleURL)
+	if approvalClient == nil {
+		logger.Warn("CONTRACT_LIFECYCLE_URL not set: contract approval before signature is recorded as NOT_CONFIGURED")
+	}
+	h := handler.New(st, publisher, authzClient, logger).WithProviders(providers).WithGovernance(governanceStore, approvalClient)
 	orchestrationStore := store.NewPgOrchestrationStore(dbpool)
-	oh := handler.NewOrchestrationHandler(orchestrationStore, st, publisher, authzClient, logger).WithProviders(providers)
+	oh := handler.NewOrchestrationHandler(orchestrationStore, st, publisher, authzClient, logger).WithProviders(providers).WithGovernance(governanceStore)
+	gh := handler.NewGovernanceHandler(governanceStore, st, publisher, authzClient, logger).WithProviders(providers).WithApproval(approvalClient)
+
+	redriveCfg, err := handler.RedriveConfigFromEnv()
+	if err != nil {
+		logger.Fatal("invalid outbox redrive configuration", zap.Error(err))
+	}
 
 	r := router.New(router.Deps{
+		Redrive:       handler.NewOutboxRedriveHandler(authzClient, st, logger, redriveCfg),
 		DB:            dbpool,
 		Idem:          idempotency.NewPgStore(dbpool),
 		Handler:       h,
 		Orchestration: oh,
+		Governance:    gh,
 		Logger:        logger,
 	})
+
+	// Transactional outbox relay: delivers the events each store write committed into outbox_events, retrying until
+	// Kafka accepts them (at-least-once; consumers de-duplicate on event_id / X-Event-ID).
+	relayCtx, stopRelay := context.WithCancel(context.Background())
+	defer stopRelay()
+	go outbox.NewRelay(dbpool, publisher, cfg.OutboxPollInterval, cfg.OutboxBatchSize, logger).
+		WithBackoff(cfg.OutboxBaseBackoff, cfg.OutboxMaxBackoff).Start(relayCtx)
 
 	srv := &http.Server{
 		Addr: ":" + cfg.Port, Handler: r,

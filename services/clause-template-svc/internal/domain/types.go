@@ -95,6 +95,7 @@ type Clause struct {
 	CreatedBy    string     `json:"created_by"`
 	CreatedAt    time.Time  `json:"created_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
+	RowVersion   int64      `json:"row_version"`
 }
 
 // ClauseVersion is an immutable snapshot of a clause at a point in time —
@@ -143,6 +144,7 @@ const (
 	DeviationStatusProposed DeviationStatus = "PROPOSED"
 	DeviationStatusApproved DeviationStatus = "APPROVED"
 	DeviationStatusRejected DeviationStatus = "REJECTED"
+	DeviationStatusRetired  DeviationStatus = "RETIRED"
 )
 
 // DeviationRule records a proposed departure from a clause's approved
@@ -163,6 +165,16 @@ type DeviationRule struct {
 	ProposedAt         time.Time          `json:"proposed_at"`
 	ApprovedBy         *string            `json:"approved_by,omitempty"`
 	ApprovedAt         *time.Time         `json:"approved_at,omitempty"`
+	// FallbackText is the position to fall back to, and ApprovalRequirement says who must approve using the
+	// deviation. Both are stated by whoever proposed the rule; neither is defaulted.
+	FallbackText        *string    `json:"fallback_text,omitempty"`
+	ApprovalRequirement *string    `json:"approval_requirement,omitempty"`
+	DecidedBy           *string    `json:"decided_by,omitempty"`
+	DecidedAt           *time.Time `json:"decided_at,omitempty"`
+	DecisionNote        *string    `json:"decision_note,omitempty"`
+	RetiredBy           *string    `json:"retired_by,omitempty"`
+	RetiredAt           *time.Time `json:"retired_at,omitempty"`
+	RowVersion          int64      `json:"row_version"`
 }
 
 type ContractTemplate struct {
@@ -183,6 +195,7 @@ type ContractTemplate struct {
 	CreatedBy      string     `json:"created_by"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
+	RowVersion     int64      `json:"row_version"`
 }
 
 type CreateClauseRequest struct {
@@ -241,6 +254,8 @@ type CreateDeviationRuleRequest struct {
 	RiskClassification RiskClassification `json:"risk_classification"`
 	Description        string             `json:"description"`
 	ProposedBy         string             `json:"proposed_by"`
+	FallbackText        string            `json:"fallback_text,omitempty"`
+	ApprovalRequirement string            `json:"approval_requirement,omitempty"`
 }
 
 type ApproveDeviationRuleRequest struct {
@@ -268,3 +283,8 @@ type UpdateTemplateRequest struct {
 	EffectiveTo    *string  `json:"effective_to,omitempty"`
 	UpdatedBy      string   `json:"updated_by"`
 }
+
+// ErrHumanReviewRequired means AI-authored clause language was taken toward approval or activation without a human
+// legal reviewer's confirmation (LEG-06 §8.1: "LLM-generated draft language can never be promoted to approved
+// clause status without human legal review").
+var ErrHumanReviewRequired = errors.New("AI-authored clause language needs a human legal reviewer's confirmation before it can be approved or activated")

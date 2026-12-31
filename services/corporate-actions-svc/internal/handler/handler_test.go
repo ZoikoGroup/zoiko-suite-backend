@@ -13,7 +13,6 @@ import (
 
 	"zoiko.io/corporate-actions-svc/internal/boardresolutions"
 	"zoiko.io/corporate-actions-svc/internal/domain"
-	"zoiko.io/corporate-actions-svc/internal/events"
 	"zoiko.io/corporate-actions-svc/internal/evidencereq"
 )
 
@@ -71,14 +70,6 @@ func (s *stubStore) ExecuteAction(_ context.Context, id string, req *domain.Exec
 	return a, nil
 }
 
-type stubPublisher struct{}
-
-func (p *stubPublisher) Publish(_ context.Context, _ events.PublishParams) error {
-	return nil
-}
-
-var _ events.Publisher = (*stubPublisher)(nil)
-
 type stubAuthzClient struct{}
 
 func (s *stubAuthzClient) CheckAllowed(_ context.Context, _, _, _ string) error {
@@ -112,7 +103,7 @@ func (s *stubResolutions) VerifyPassedResolution(_ context.Context, caller board
 
 func newTestHandler() *Handler {
 	logger, _ := zap.NewDevelopment()
-	return New(newStubStore(), &stubPublisher{}, &stubAuthzClient{}, &stubEvidenceReq{}, &stubResolutions{}, logger)
+	return New(newStubStore(), &stubAuthzClient{}, &stubEvidenceReq{}, &stubResolutions{}, logger)
 }
 
 func buildRequest(method, path string, body interface{}) *http.Request {
@@ -254,7 +245,7 @@ func TestExecuteAction(t *testing.T) {
 
 func TestExecuteAction_EvidenceMissing_Returns422(t *testing.T) {
 	logger, _ := zap.NewDevelopment()
-	h := New(newStubStore(), &stubPublisher{}, &stubAuthzClient{}, &stubEvidenceReq{err: evidencereq.ErrEvidenceMissing}, &stubResolutions{}, logger)
+	h := New(newStubStore(), &stubAuthzClient{}, &stubEvidenceReq{err: evidencereq.ErrEvidenceMissing}, &stubResolutions{}, logger)
 	r := chi.NewRouter()
 	RegisterRoutes(r, h)
 
@@ -282,7 +273,7 @@ func TestExecuteAction_EvidenceMissing_Returns422(t *testing.T) {
 
 func TestExecuteAction_EvidenceServiceUnavailable_Returns503(t *testing.T) {
 	logger, _ := zap.NewDevelopment()
-	h := New(newStubStore(), &stubPublisher{}, &stubAuthzClient{}, &stubEvidenceReq{err: evidencereq.ErrServiceUnavailable}, &stubResolutions{}, logger)
+	h := New(newStubStore(), &stubAuthzClient{}, &stubEvidenceReq{err: evidencereq.ErrServiceUnavailable}, &stubResolutions{}, logger)
 	r := chi.NewRouter()
 	RegisterRoutes(r, h)
 
@@ -383,7 +374,7 @@ func TestUpdateAction_StatusGuard(t *testing.T) {
 func createWithResolution(t *testing.T, rv *stubResolutions) *httptest.ResponseRecorder {
 	t.Helper()
 	logger := zap.NewNop()
-	h := New(newStubStore(), &stubPublisher{}, &stubAuthzClient{}, &stubEvidenceReq{}, rv, logger)
+	h := New(newStubStore(), &stubAuthzClient{}, &stubEvidenceReq{}, rv, logger)
 	body := domain.CreateCorporateActionRequest{
 		LegalEntityID: "le-001",
 		Title:         "Dividend declaration",
@@ -434,7 +425,7 @@ func TestCreateAction_UnverifiableResolutionIsRefused(t *testing.T) {
 func TestCreateAction_WithoutResolutionDoesNotCallBoardResolutions(t *testing.T) {
 	rv := &stubResolutions{err: boardresolutions.ErrServiceUnavailable}
 	logger := zap.NewNop()
-	h := New(newStubStore(), &stubPublisher{}, &stubAuthzClient{}, &stubEvidenceReq{}, rv, logger)
+	h := New(newStubStore(), &stubAuthzClient{}, &stubEvidenceReq{}, rv, logger)
 	body := domain.CreateCorporateActionRequest{
 		LegalEntityID: "le-001", Title: "No resolution", ActionType: domain.ActionTypeMerger, EffectiveDate: "2026-06-01",
 	}

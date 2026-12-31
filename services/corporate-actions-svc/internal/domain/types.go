@@ -31,7 +31,6 @@ var (
 	ErrSelfAttributionMismatch = errors.New("created_by must match the authenticated principal (X-Principal-Id)")
 )
 
-
 type ActionType string
 
 const (
@@ -73,6 +72,8 @@ type CorporateAction struct {
 	CreatedBy       string       `json:"created_by"`
 	CreatedAt       time.Time    `json:"created_at"`
 	UpdatedAt       time.Time    `json:"updated_at"`
+	// RowVersion counts the changes the action has been through; send it back as expected_version.
+	RowVersion int64 `json:"row_version"`
 }
 
 type CreateCorporateActionRequest struct {
@@ -105,3 +106,16 @@ type ExecuteCorporateActionRequest struct {
 	ExecutedBy      string  `json:"executed_by"`
 	DocumentVaultID *string `json:"document_vault_id,omitempty"`
 }
+
+// ErrVersionConflict is the cause of a VersionConflict, for errors.Is.
+var ErrVersionConflict = errors.New("version_conflict")
+
+// VersionConflict reports that the caller's expected_version is not the row's current row_version. Nothing was
+// changed. Current is the row_version the caller should re-read against.
+type VersionConflict struct {
+	Expected int64
+	Current  int64
+}
+
+func (e *VersionConflict) Error() string { return ErrVersionConflict.Error() }
+func (e *VersionConflict) Unwrap() error { return ErrVersionConflict }

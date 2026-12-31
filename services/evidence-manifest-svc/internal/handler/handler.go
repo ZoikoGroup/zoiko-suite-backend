@@ -119,6 +119,7 @@ type Handler struct {
 	workflowHistory WorkflowHistorySource
 	publisher       Publisher
 	authz           AuthzChecker
+	legal           LegalStore
 	log             *zap.Logger
 }
 
@@ -173,6 +174,10 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{manifestID}/records", h.ListRecords)
 		r.Post("/{manifestID}/verify", h.VerifyManifest)
 		r.Get("/{manifestID}/download", h.DownloadManifestZip)
+	})
+	r.Route("/v1/legal-evidence-manifests", func(r chi.Router) {
+		r.Post("/", h.CreateLegalManifest)
+		r.Get("/readiness", h.LegalManifestReadiness)
 	})
 	r.Route("/v1/audit-populations", func(r chi.Router) {
 		r.Post("/", h.DefinePopulation)
@@ -637,6 +642,13 @@ func (h *Handler) DownloadManifestZip(w http.ResponseWriter, r *http.Request) {
 	records, err := h.store.ListRecords(r.Context(), manifestID)
 	if err != nil {
 		h.handleStoreError(w, err)
+		return
+	}
+
+	// A legal export package is available only until its access expiry
+	// (LEG-CTRL-039, T50). Verify and the read routes stay available.
+	if m.AccessExpiresAt != nil && m.Purpose != nil && *m.Purpose == string(domain.PurposeExport) && !m.AccessExpiresAt.After(time.Now()) {
+		writeError(w, http.StatusGone, "access_expired", "the access window for this export package has closed")
 		return
 	}
 

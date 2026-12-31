@@ -3,9 +3,14 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 type Config struct {
+	// RequireExpectedVersion (REQUIRE_EXPECTED_VERSION) makes expected_version / X-Expected-Version mandatory on every
+	// versioned command (428 expected_version_required without it). Unset or blank is false; any value other than
+	// "true" or "false" refuses startup, so a typo cannot silently leave the guard off.
+	RequireExpectedVersion bool
 	Port                 string
 	DatabaseURL          string
 	KafkaBrokers         string
@@ -43,7 +48,12 @@ func Load() (*Config, error) {
 	if region == "" {
 		return nil, fmt.Errorf("EVENT_RESIDENCY_REGION is required (e.g. uk, eu-west): every emitted event must carry its residency region")
 	}
+	reqEV, err := parseRequireExpectedVersion(os.Getenv("REQUIRE_EXPECTED_VERSION"))
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
+		RequireExpectedVersion: reqEV,
 		EventResidencyRegion: region,
 		Env:                  getEnvOrDefault("ENV", "local"),
 		Port:                 port,
@@ -68,4 +78,17 @@ func getEnvOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+
+// parseRequireExpectedVersion reads REQUIRE_EXPECTED_VERSION. Unset or blank is false; only "true" and "false" are
+// accepted, so a typo ("True", "1", "ture") refuses startup instead of silently leaving the guard off.
+func parseRequireExpectedVersion(raw string) (bool, error) {
+	switch strings.TrimSpace(raw) {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("REQUIRE_EXPECTED_VERSION must be \"true\" or \"false\", got %q", raw)
 }

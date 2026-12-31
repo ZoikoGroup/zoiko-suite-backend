@@ -110,6 +110,7 @@ func (h *crmHandler) GetRelationship(w http.ResponseWriter, r *http.Request) {
 
 type confirmPartyLinkRequest struct {
 	CounterpartyID string `json:"counterparty_id"`
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
 }
 
 // ConfirmPartyLink — a gap-fill (see internal/domain/crm.go's own doc
@@ -130,6 +131,10 @@ func (h *crmHandler) ConfirmPartyLink(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "counterparty_id is required")
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	relationshipID := chi.URLParam(r, "relationship_id")
 	existing, err := h.store.GetRelationship(r.Context(), relationshipID)
 	if err != nil {
@@ -141,7 +146,7 @@ func (h *crmHandler) ConfirmPartyLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rel, err := h.store.ConfirmPartyLink(r.Context(), domain.ConfirmPartyLinkParams{
+	rel, err := h.store.ConfirmPartyLink(ctx, domain.ConfirmPartyLinkParams{
 		RelationshipID: relationshipID, TenantID: middleware.GetTenantID(r.Context()), ActorPrincipalID: principalID, CounterpartyID: req.CounterpartyID,
 	})
 	if err != nil {
@@ -277,6 +282,7 @@ func (h *crmHandler) GetOpportunity(w http.ResponseWriter, r *http.Request) {
 type updateStageRequest struct {
 	Stage  domain.OpportunityStage `json:"stage"`
 	Reason string                  `json:"reason,omitempty"`
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
 }
 
 // UpdateStage — BIZ-06's own UpdateStage command.
@@ -294,6 +300,10 @@ func (h *crmHandler) UpdateStage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "stage is required")
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	opportunityID := chi.URLParam(r, "opportunity_id")
 	existing, err := h.store.GetOpportunity(r.Context(), opportunityID)
 	if err != nil {
@@ -305,7 +315,7 @@ func (h *crmHandler) UpdateStage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	opp, err := h.store.UpdateStage(r.Context(), domain.UpdateStageParams{CorrelationID: r.Header.Get("X-Correlation-ID"), 
+	opp, err := h.store.UpdateStage(ctx, domain.UpdateStageParams{CorrelationID: r.Header.Get("X-Correlation-ID"), 
 		OpportunityID: opportunityID, TenantID: middleware.GetTenantID(r.Context()), ActorPrincipalID: principalID, Stage: req.Stage, Reason: req.Reason,
 	})
 	if err != nil {
@@ -318,6 +328,7 @@ func (h *crmHandler) UpdateStage(w http.ResponseWriter, r *http.Request) {
 type closeOpportunityRequest struct {
 	Won    bool   `json:"won"`
 	Reason string `json:"reason,omitempty"`
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
 }
 
 // CloseOpportunity — BIZ-06's own CloseOpportunity command.
@@ -331,6 +342,10 @@ func (h *crmHandler) CloseOpportunity(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	opportunityID := chi.URLParam(r, "opportunity_id")
 	existing, err := h.store.GetOpportunity(r.Context(), opportunityID)
 	if err != nil {
@@ -342,7 +357,7 @@ func (h *crmHandler) CloseOpportunity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	opp, err := h.store.CloseOpportunity(r.Context(), domain.CloseOpportunityParams{
+	opp, err := h.store.CloseOpportunity(ctx, domain.CloseOpportunityParams{
 		OpportunityID: opportunityID, TenantID: middleware.GetTenantID(r.Context()), ActorPrincipalID: principalID, Won: req.Won, Reason: req.Reason,
 	})
 	if err != nil {
@@ -382,10 +397,23 @@ func (h *crmHandler) ListPipeline(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"opportunities": pipeline, "total": len(pipeline)})
 }
 
+type activateRelationshipRequest struct {
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
+}
+
 // ActivateRelationship — a gap-fill; see internal/domain/crm.go's own
 // doc comment.
 func (h *crmHandler) ActivateRelationship(w http.ResponseWriter, r *http.Request) {
 	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var req activateRelationshipRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
 	if !ok {
 		return
 	}
@@ -400,7 +428,7 @@ func (h *crmHandler) ActivateRelationship(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	rel, err := h.store.ActivateRelationship(r.Context(), domain.ActivateRelationshipParams{
+	rel, err := h.store.ActivateRelationship(ctx, domain.ActivateRelationshipParams{
 		RelationshipID: relationshipID, TenantID: middleware.GetTenantID(r.Context()), ActorPrincipalID: principalID,
 	})
 	if err != nil {
@@ -412,6 +440,7 @@ func (h *crmHandler) ActivateRelationship(w http.ResponseWriter, r *http.Request
 
 type markDormantRequest struct {
 	Reason string `json:"reason,omitempty"`
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
 }
 
 // MarkDormant — a gap-fill; see internal/domain/crm.go's own doc
@@ -426,6 +455,10 @@ func (h *crmHandler) MarkDormant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	relationshipID := chi.URLParam(r, "relationship_id")
 	existing, err := h.store.GetRelationship(r.Context(), relationshipID)
 	if err != nil {
@@ -437,7 +470,7 @@ func (h *crmHandler) MarkDormant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rel, err := h.store.MarkDormant(r.Context(), domain.MarkDormantParams{
+	rel, err := h.store.MarkDormant(ctx, domain.MarkDormantParams{
 		RelationshipID: relationshipID, TenantID: middleware.GetTenantID(r.Context()), ActorPrincipalID: principalID, Reason: req.Reason,
 	})
 	if err != nil {
@@ -449,6 +482,7 @@ func (h *crmHandler) MarkDormant(w http.ResponseWriter, r *http.Request) {
 
 type closeRelationshipRequest struct {
 	ClosureReason string `json:"closure_reason,omitempty"`
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
 }
 
 // CloseRelationship — a gap-fill; see internal/domain/crm.go's own doc
@@ -463,6 +497,10 @@ func (h *crmHandler) CloseRelationship(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	relationshipID := chi.URLParam(r, "relationship_id")
 	existing, err := h.store.GetRelationship(r.Context(), relationshipID)
 	if err != nil {
@@ -474,7 +512,7 @@ func (h *crmHandler) CloseRelationship(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rel, err := h.store.CloseRelationship(r.Context(), domain.CloseRelationshipParams{CorrelationID: r.Header.Get("X-Correlation-ID"), 
+	rel, err := h.store.CloseRelationship(ctx, domain.CloseRelationshipParams{CorrelationID: r.Header.Get("X-Correlation-ID"), 
 		RelationshipID: relationshipID, TenantID: middleware.GetTenantID(r.Context()), ActorPrincipalID: principalID, ClosureReason: req.ClosureReason,
 	})
 	if err != nil {
@@ -486,6 +524,7 @@ func (h *crmHandler) CloseRelationship(w http.ResponseWriter, r *http.Request) {
 
 type mergeCRMProfileRequest struct {
 	TargetRelationshipID string `json:"target_relationship_id"`
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
 }
 
 // MergeCRMProfile — BIZ-06's own MergeCRMProfile command. The
@@ -505,6 +544,10 @@ func (h *crmHandler) MergeCRMProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "target_relationship_id is required")
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	sourceRelationshipID := chi.URLParam(r, "relationship_id")
 	existing, err := h.store.GetRelationship(r.Context(), sourceRelationshipID)
 	if err != nil {
@@ -516,7 +559,7 @@ func (h *crmHandler) MergeCRMProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	merged, err := h.store.MergeCRMProfile(r.Context(), domain.MergeCRMProfileParams{
+	merged, err := h.store.MergeCRMProfile(ctx, domain.MergeCRMProfileParams{
 		SourceRelationshipID: sourceRelationshipID, TargetRelationshipID: req.TargetRelationshipID,
 		TenantID: middleware.GetTenantID(r.Context()), ActorPrincipalID: principalID,
 	})
@@ -668,7 +711,10 @@ func (h *crmHandler) authorizeRelationshipRead(w http.ResponseWriter, r *http.Re
 }
 
 func (h *crmHandler) writeCRMErr(w http.ResponseWriter, err error) {
+	var vc *domain.VersionConflictError
 	switch {
+	case errors.As(err, &vc):
+		writeVersionConflict(w, vc)
 	case errors.Is(err, domain.ErrRelationshipNotFound):
 		writeError(w, http.StatusNotFound, "relationship not found")
 	case errors.Is(err, domain.ErrRelationshipInvalidState):

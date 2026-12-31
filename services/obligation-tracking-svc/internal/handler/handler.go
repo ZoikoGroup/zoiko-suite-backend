@@ -5,15 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 
 	"zoiko.io/obligation-tracking-svc/internal/authz"
+	"zoiko.io/obligation-tracking-svc/internal/containment"
+	"zoiko.io/obligation-tracking-svc/internal/contracts"
 	"zoiko.io/obligation-tracking-svc/internal/domain"
 	"zoiko.io/obligation-tracking-svc/internal/middleware"
+	"zoiko.io/obligation-tracking-svc/internal/retention"
 	"zoiko.io/obligation-tracking-svc/internal/store"
 )
+
+// headerOnBehalfOf optionally names the human subject a delegate acts for. Dispute independence is checked on it as
+// well as on X-Principal-Id, so a delegate of the originator cannot review or resolve the originator's case.
+const headerOnBehalfOf = "X-On-Behalf-Of"
 
 const (
 	actionObligationCreate     = "OBLIGATION_CREATE"
@@ -38,6 +46,20 @@ type Handler struct {
 	store  store.Store
 	authz  AuthZClient
 	logger *zap.Logger
+
+	ext       store.ExtStore
+	contracts contracts.Checker
+	// holds is the legal-hold check consulted on a dispute withdrawal; nil is NOT_CONFIGURED (a withdrawal then needs review, B9).
+	holds           retention.Checker
+	requireEvidence bool
+	disputes        store.DisputeStore
+	// splitActions is LEGAL_SPLIT_ACTIONS_ENFORCED (E5); false enforces the legacy actions exactly as before.
+	splitActions bool
+
+	// contain and guard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
+	contain       *containment.API
+	tenantContain *containment.TenantAPI
+	guard         containment.Guard
 }
 
 // Events are not published from here: every store write emits its event into
@@ -68,8 +90,68 @@ func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 // by every command in this handler.
 func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err error) {
 	switch {
+	case errors.As(err, new(domain.VersionConflict)):
+		var vc domain.VersionConflict
+		errors.As(err, &vc)
+		writeVersionConflict(w, vc)
 	case errors.Is(err, domain.ErrSegregationOfDuties):
 		writeCoded(w, http.StatusForbidden, "segregation_of_duties", domain.ErrSegregationOfDuties.Error())
+	case errors.Is(err, domain.ErrDisputeSegregationOfDuties):
+		writeCoded(w, http.StatusForbidden, "segregation_of_duties", err.Error())
+	case errors.Is(err, domain.ErrDisputeWithdrawOnlyRaiser):
+		writeCoded(w, http.StatusForbidden, "withdraw_requires_raiser", err.Error())
+	case errors.Is(err, domain.ErrDisputeNotFound):
+		writeCoded(w, http.StatusNotFound, "dispute_not_found", err.Error())
+	case errors.As(err, new(domain.DisputeBlocks)):
+		writeCoded(w, http.StatusConflict, "dispute_blocks_command", err.Error())
+	case errors.Is(err, domain.ErrDisputeOpen):
+		writeCoded(w, http.StatusConflict, "dispute_open", err.Error())
+	case errors.Is(err, domain.ErrDisputeTargetClosed):
+		writeCoded(w, http.StatusConflict, "obligation_closed", err.Error())
+	case errors.Is(err, domain.ErrDisputeNeedsReconciliation):
+		writeCoded(w, http.StatusConflict, "dispute_needs_reconciliation", err.Error())
+	case errors.Is(err, domain.ErrDisputeNotReconcilable):
+		writeCoded(w, http.StatusConflict, "dispute_not_reconcilable", err.Error())
+	case errors.Is(err, domain.ErrDisputeOverrideExists):
+		writeCoded(w, http.StatusConflict, "deadline_override_exists", err.Error())
+	case errors.Is(err, domain.ErrDisputeOverrideMismatch):
+		writeCoded(w, http.StatusConflict, "original_due_date_mismatch", err.Error())
+	case errors.Is(err, domain.ErrDisputeResolutionScope):
+		writeCoded(w, http.StatusUnprocessableEntity, "resolution_scope_outside_dispute", err.Error())
+	case errors.Is(err, domain.ErrExpectedVersionRequired):
+		writeCoded(w, http.StatusPreconditionRequired, "expected_version_required", err.Error())
+	case errors.Is(err, domain.ErrQuarantineMakerChecker), errors.Is(err, domain.ErrQuarantineProposerNotIndependent), errors.Is(err, domain.ErrQuarantineOriginalDecider):
+		writeCoded(w, http.StatusForbidden, "segregation_of_duties", err.Error())
+	case errors.Is(err, domain.ErrQuarantineSuccessorConflict):
+		writeCoded(w, http.StatusConflict, "quarantine_successor_conflict", err.Error())
+	case errors.Is(err, domain.ErrDisputeNotQuarantined):
+		writeCoded(w, http.StatusConflict, "dispute_not_quarantined", err.Error())
+	case errors.Is(err, domain.ErrQuarantineReconciliationPending):
+		writeCoded(w, http.StatusConflict, "quarantine_reconciliation_pending", err.Error())
+	case errors.Is(err, domain.ErrQuarantineReconciliationDecided):
+		writeCoded(w, http.StatusConflict, "quarantine_reconciliation_decided", err.Error())
+	case errors.Is(err, domain.ErrQuarantineReconciliationNotFound):
+		writeCoded(w, http.StatusNotFound, "quarantine_reconciliation_not_found", err.Error())
+	case errors.Is(err, domain.ErrWithdrawalNeedsReview):
+		writeCoded(w, http.StatusConflict, "withdrawal_needs_review", err.Error())
+	case errors.Is(err, domain.ErrWithdrawalReviewPending):
+		writeCoded(w, http.StatusConflict, "withdrawal_review_already_pending", err.Error())
+	case errors.Is(err, domain.ErrWithdrawalReviewNotFound):
+		writeCoded(w, http.StatusNotFound, "withdrawal_review_not_found", err.Error())
+	case errors.Is(err, domain.ErrWithdrawalReviewNotPending):
+		writeCoded(w, http.StatusConflict, "withdrawal_review_decided", err.Error())
+	case errors.Is(err, domain.ErrWithdrawalReviewVoided):
+		writeCoded(w, http.StatusConflict, "withdrawal_review_voided", err.Error())
+	case errors.Is(err, domain.ErrRemedyNotOrdered):
+		writeCoded(w, http.StatusUnprocessableEntity, "remedy_not_ordered", err.Error())
+	case errors.Is(err, domain.ErrIdempotencyKeyReused):
+		writeCoded(w, http.StatusConflict, "idempotency_key_reuse", err.Error())
+	case errors.Is(err, domain.ErrIdempotencyKeyRequired):
+		writeCoded(w, http.StatusBadRequest, "idempotency_key_required", err.Error())
+	case errors.Is(err, domain.ErrDisputeNotDecided):
+		writeCoded(w, http.StatusConflict, "dispute_not_decided", err.Error())
+	case errors.Is(err, domain.ErrDisputeWrongStatus):
+		writeCoded(w, http.StatusConflict, "dispute_wrong_status", err.Error())
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, http.StatusUnauthorized, "tenant scope missing")
 	case errors.Is(err, domain.ErrObligationNotFound):
@@ -78,6 +160,16 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeError(w, http.StatusConflict, domain.ErrWrongStatus.Error())
 	case errors.Is(err, domain.ErrAmbiguousDueDateBasis):
 		writeError(w, http.StatusBadRequest, domain.ErrAmbiguousDueDateBasis.Error())
+	case errors.Is(err, domain.ErrContractNotExecuted):
+		writeCoded(w, http.StatusUnprocessableEntity, "contract_not_executed", err.Error())
+	case errors.Is(err, domain.ErrEvidenceRequired):
+		writeCoded(w, http.StatusUnprocessableEntity, "evidence_required", err.Error())
+	case errors.As(err, new(domain.CodedFact)):
+		var cf domain.CodedFact
+		errors.As(err, &cf)
+		writeCoded(w, http.StatusBadRequest, cf.Code, cf.Msg)
+	case errors.As(err, new(domain.InvalidFact)):
+		writeCoded(w, http.StatusBadRequest, "invalid_request", err.Error())
 	case errors.Is(err, domain.ErrWaiverAuthorityRequired):
 		writeError(w, http.StatusBadRequest, domain.ErrWaiverAuthorityRequired.Error())
 	default:
@@ -104,6 +196,15 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/dispute", h.Dispute)
 		r.Post("/{id}/supersede", h.Supersede)
 	})
+	if h.ext != nil {
+		registerExt(r, h)
+	}
+	if h.disputes != nil {
+		registerDisputes(r, h)
+	}
+	if h.contain != nil {
+		RegisterContainmentRoutes(r, h)
+	}
 }
 
 func (h *Handler) CreateObligation(w http.ResponseWriter, r *http.Request) {
@@ -188,8 +289,8 @@ func (h *Handler) UpdateObligation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req domain.UpdateObligationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 
@@ -244,6 +345,10 @@ func (h *Handler) UpdateObligation(w http.ResponseWriter, r *http.Request) {
 // gate.
 func (h *Handler) ValidateExtractedObligation(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, nil); !ok {
+		return
+	}
 
 	existing, err := h.store.GetObligation(r.Context(), id)
 	if err != nil {
@@ -279,8 +384,8 @@ func (h *Handler) Schedule(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req domain.ScheduleObligationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 
@@ -301,6 +406,13 @@ func (h *Handler) Schedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if existing.SourceType == string(domain.SourceTypeContract) {
+		req.SourceCheck = contracts.Check(r.Context(), h.contracts, middleware.GetTenantID(r.Context()), principalID, existing.SourceID)
+		if req.SourceCheck == contracts.NotExecuted {
+			writeCoded(w, http.StatusUnprocessableEntity, "contract_not_executed", domain.ErrContractNotExecuted.Error())
+			return
+		}
+	}
 	o, err := h.store.Schedule(auditCtx(r, principalID), id, &req)
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to schedule obligation", err)
@@ -311,6 +423,10 @@ func (h *Handler) Schedule(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) MarkDue(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, nil); !ok {
+		return
+	}
 
 	existing, err := h.store.GetObligation(r.Context(), id)
 	if err != nil {
@@ -336,6 +452,10 @@ func (h *Handler) MarkDue(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) MarkInProgress(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, nil); !ok {
+		return
+	}
 
 	existing, err := h.store.GetObligation(r.Context(), id)
 	if err != nil {
@@ -361,6 +481,10 @@ func (h *Handler) MarkInProgress(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) Complete(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, nil); !ok {
+		return
+	}
 
 	existing, err := h.store.GetObligation(r.Context(), id)
 	if err != nil {
@@ -376,6 +500,17 @@ func (h *Handler) Complete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.requireEvidence && h.ext != nil {
+		n, err := h.ext.CountEvidence(r.Context(), id, domain.EvidenceCompletion)
+		if err != nil {
+			h.writeLifecycleErr(w, "failed to check completion evidence", err)
+			return
+		}
+		if n == 0 {
+			writeCoded(w, http.StatusUnprocessableEntity, "evidence_required", domain.ErrEvidenceRequired.Error())
+			return
+		}
+	}
 	o, err := h.store.Complete(auditCtx(r, principalID), id, principalID)
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to complete obligation", err)
@@ -390,8 +525,8 @@ func (h *Handler) Waive(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req domain.WaiveObligationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 
@@ -432,8 +567,8 @@ func (h *Handler) RecordBreach(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req domain.RecordBreachRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 
@@ -466,8 +601,8 @@ func (h *Handler) Dispute(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req domain.DisputeObligationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 
@@ -500,8 +635,8 @@ func (h *Handler) Supersede(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req domain.SupersedeObligationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 	if req.SupersededBy == "" {
@@ -557,7 +692,8 @@ func requireActor(w http.ResponseWriter, principalID, bodyActor string) bool {
 // auditCtx attaches the write attribution (principal + correlation id) that
 // the store stamps on the outbox event it writes in the same transaction.
 func auditCtx(r *http.Request, principalID string) context.Context {
-	return store.WithAudit(r.Context(), store.Audit{ActorID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID")})
+	return store.WithAudit(r.Context(), store.Audit{ActorID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID"),
+		SubjectID: strings.TrimSpace(r.Header.Get(headerOnBehalfOf))})
 }
 
 // writeCoded is writeError plus a stable machine-readable code.

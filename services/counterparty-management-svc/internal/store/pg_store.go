@@ -95,6 +95,7 @@ func (s *PgStore) CreateCounterparty(ctx context.Context, c *domain.Counterparty
 	if err != nil {
 		return fmt.Errorf("insert counterparty: %w", err)
 	}
+	c.RowVersion = 1
 
 	return tx.Commit(ctx)
 }
@@ -116,13 +117,13 @@ func (s *PgStore) GetCounterparty(ctx context.Context, id string) (*domain.Count
 		SELECT counterparty_id, tenant_id, legal_entity_id, name, counterparty_type, COALESCE(registration_number,''),
 		       COALESCE(tax_id,''), jurisdiction_id, risk_category, status, COALESCE(contact_email,''),
 		       COALESCE(phone,''), COALESCE(address,''), compliance_status, effective_from::text, effective_to::text,
-		       created_by, created_at, updated_at
+		       created_by, created_at, updated_at, row_version
 		FROM counterparties WHERE counterparty_id = $1 AND tenant_id = $2`, id, tenantID,
 	).Scan(
 		&c.CounterpartyID, &c.TenantID, &c.LegalEntityID, &c.Name, &ctype, &c.RegistrationNumber,
 		&c.TaxID, &c.JurisdictionID, &risk, &status, &c.ContactEmail,
 		&c.Phone, &c.Address, &c.ComplianceStatus, &c.EffectiveFrom, &c.EffectiveTo,
-		&c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
+		&c.CreatedBy, &c.CreatedAt, &c.UpdatedAt, &c.RowVersion,
 	)
 	if err != nil {
 		if errorsIs(err, pgx.ErrNoRows) {
@@ -152,7 +153,7 @@ func (s *PgStore) ListCounterparties(ctx context.Context, legalEntityID, counter
 		SELECT counterparty_id, tenant_id, legal_entity_id, name, counterparty_type, COALESCE(registration_number,''),
 		       COALESCE(tax_id,''), jurisdiction_id, risk_category, status, COALESCE(contact_email,''),
 		       COALESCE(phone,''), COALESCE(address,''), compliance_status, effective_from::text, effective_to::text,
-		       created_by, created_at, updated_at
+		       created_by, created_at, updated_at, row_version
 		FROM counterparties
 		WHERE tenant_id = $4
 		  AND ($1 = '' OR legal_entity_id = $1)
@@ -173,7 +174,7 @@ func (s *PgStore) ListCounterparties(ctx context.Context, legalEntityID, counter
 			&c.CounterpartyID, &c.TenantID, &c.LegalEntityID, &c.Name, &ctype, &c.RegistrationNumber,
 			&c.TaxID, &c.JurisdictionID, &risk, &stat, &c.ContactEmail,
 			&c.Phone, &c.Address, &c.ComplianceStatus, &c.EffectiveFrom, &c.EffectiveTo,
-			&c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
+			&c.CreatedBy, &c.CreatedAt, &c.UpdatedAt, &c.RowVersion,
 		); err != nil {
 			return nil, err
 		}
@@ -199,14 +200,22 @@ func (s *PgStore) UpdateCounterparty(ctx context.Context, c *domain.Counterparty
 	c.UpdatedAt = time.Now().UTC()
 	tenantID := middleware.GetTenantID(ctx)
 
-	_, err = tx.Exec(ctx, `
+	if err := checkCounterpartyVersion(ctx, tx, c.CounterpartyID, tenantID); err != nil {
+		return err
+	}
+
+	err = tx.QueryRow(ctx, `
 		UPDATE counterparties
 		SET name=$1, counterparty_type=$2, registration_number=$3, tax_id=$4, jurisdiction_id=$5,
 		    risk_category=$6, status=$7, contact_email=$8, phone=$9, address=$10, effective_to=$11, updated_at=$12
-		WHERE counterparty_id=$13 AND tenant_id=$14`,
+		WHERE counterparty_id=$13 AND tenant_id=$14
+		RETURNING row_version`,
 		c.Name, string(c.CounterpartyType), c.RegistrationNumber, c.TaxID, c.JurisdictionID,
 		string(c.RiskCategory), string(c.Status), c.ContactEmail, c.Phone, c.Address, c.EffectiveTo, c.UpdatedAt, c.CounterpartyID, tenantID,
-	)
+	).Scan(&c.RowVersion)
+	if errorsIs(err, pgx.ErrNoRows) {
+		return domain.ErrCounterpartyNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("update counterparty: %w", err)
 	}
@@ -233,12 +242,20 @@ func (s *PgStore) UpdateComplianceStatus(ctx context.Context, id, complianceStat
 	c.UpdatedAt = time.Now().UTC()
 	tenantID := middleware.GetTenantID(ctx)
 
-	_, err = tx.Exec(ctx, `
+	if err := checkCounterpartyVersion(ctx, tx, id, tenantID); err != nil {
+		return nil, err
+	}
+
+	err = tx.QueryRow(ctx, `
 		UPDATE counterparties
 		SET compliance_status=$1, updated_at=$2
-		WHERE counterparty_id=$3 AND tenant_id=$4`,
+		WHERE counterparty_id=$3 AND tenant_id=$4
+		RETURNING row_version`,
 		c.ComplianceStatus, c.UpdatedAt, id, tenantID,
-	)
+	).Scan(&c.RowVersion)
+	if errorsIs(err, pgx.ErrNoRows) {
+		return nil, domain.ErrCounterpartyNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -247,6 +264,24 @@ func (s *PgStore) UpdateComplianceStatus(ctx context.Context, id, complianceStat
 		return nil, err
 	}
 	return c, nil
+}
+
+// checkCounterpartyVersion applies the optional expected version. Only when one was stated does it lock the row and
+// compare, inside the same transaction as the update that follows; otherwise it does nothing, so a caller that states
+// none gets exactly the behaviour it always had.
+func checkCounterpartyVersion(ctx context.Context, tx pgx.Tx, id, tenantID string) error {
+	if _, ok := domain.ExpectedVersionFrom(ctx); !ok {
+		return nil
+	}
+	var current int64
+	err := tx.QueryRow(ctx, `SELECT row_version FROM counterparties WHERE counterparty_id=$1 AND tenant_id=$2 FOR UPDATE`, id, tenantID).Scan(&current)
+	if errorsIs(err, pgx.ErrNoRows) {
+		return domain.ErrCounterpartyNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return domain.CheckExpectedVersion(ctx, current)
 }
 
 func errorsIs(err, target error) bool {

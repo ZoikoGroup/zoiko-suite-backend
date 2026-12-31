@@ -11,6 +11,7 @@ import (
 
 	kafka "github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
+	eventingenvelope "zoiko.io/eventing/envelope"
 )
 
 // Event is this platform's event contract (Doc 03 §19): every published
@@ -34,8 +35,13 @@ type Event struct {
 	Jurisdiction  string      `json:"jurisdiction,omitempty"`
 	ActorID       string      `json:"actor_id,omitempty"`
 	CorrelationID string      `json:"correlation_id,omitempty"`
+	// CausationID: additive member, absent when neither a cause nor a command correlation is known.
+	CausationID string `json:"causation_id,omitempty"`
 	OccurredAt    time.Time   `json:"occurred_at"`
 	Payload       interface{} `json:"payload"`
+
+	// legal is the A10 context for the canonical envelope; it is not part of the legacy wire shape.
+	legal legalFacts
 }
 
 // PublishParams carries the envelope-level fields a call site supplies,
@@ -48,6 +54,13 @@ type PublishParams struct {
 	Jurisdiction  string
 	ActorID       string
 	CorrelationID string
+	// CausationID is the id of what caused the event: an inbound event id, or (when empty) the correlation id of the
+	// command that triggered it.
+	CausationID string
+	// AggregateRowVersion is the row_version of the aggregate EntityID names after the write; nil when unknown.
+	// EffectiveAt is the domain effective time of a certifying event; nil when unknown.
+	AggregateRowVersion *int64
+	EffectiveAt         *time.Time
 	Payload       interface{}
 }
 
@@ -67,8 +80,10 @@ func NewEvent(outboxEventID string, params PublishParams) Event {
 		Jurisdiction:  params.Jurisdiction,
 		ActorID:       params.ActorID,
 		CorrelationID: params.CorrelationID,
+		CausationID:   firstNonEmpty(params.CausationID, params.CorrelationID),
 		OccurredAt:    time.Now().UTC(),
 		Payload:       params.Payload,
+		legal:         legalFacts{aggregateID: params.EntityID, rowVersion: params.AggregateRowVersion, effectiveAt: params.EffectiveAt},
 	}
 }
 
@@ -107,6 +122,11 @@ func NewKafkaPublisherWithWriter(writer MessageWriter, topic string, logger *zap
 // failure is RETURNED (the outbox relay keeps the row and retries) — the old
 // Publish logged it and returned nil, dropping the event.
 func (p *KafkaPublisher) PublishOutbox(ctx context.Context, outboxEventID, aggregateID string, payload []byte) error {
+	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
+	payload = eventingenvelope.Reseal(payload)
+	if err := checkPublication(p.logger, outboxEventID, payload); err != nil {
+		return err
+	}
 	err := p.writer.WriteMessages(ctx, kafka.Message{
 		Key:     []byte(aggregateID),
 		Value:   payload,

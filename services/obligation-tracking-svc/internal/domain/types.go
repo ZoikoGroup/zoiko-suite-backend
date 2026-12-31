@@ -167,11 +167,21 @@ type Obligation struct {
 
 	SupersededBy *string `json:"superseded_by,omitempty"`
 
+	// EffectiveStatus is Status with the dispute overlay applied: DISPUTED while a case is open (or the legacy terminal
+	// DISPUTED status is still stored), otherwise Status. Derived, never stored. Status itself stays the underlying
+	// fulfilment/breach state.
+	EffectiveStatus string          `json:"effective_status"`
+	DisputeOverlay  *DisputeOverlay `json:"dispute_overlay,omitempty"`
+
 	EffectiveFrom string    `json:"effective_from"`
 	EffectiveTo   *string   `json:"effective_to,omitempty"`
 	CreatedBy     string    `json:"created_by"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
+
+	// RowVersion is the optimistic-concurrency token: 1 on creation, +1 on every change (database trigger). Send it back
+	// as expected_version / X-Expected-Version to refuse a stale write.
+	RowVersion int64 `json:"row_version"`
 }
 
 type CreateObligationRequest struct {
@@ -215,6 +225,8 @@ type ScheduleObligationRequest struct {
 	TriggerDescription string  `json:"trigger_description"`
 	CalculationMethod  string  `json:"calculation_method"`
 	ScheduledBy        string  `json:"scheduled_by"`
+	// ScheduleBasis records the clause span and source contract version the due date was certified from.
+	ScheduleBasis
 }
 
 type MarkDueRequest struct {
@@ -242,6 +254,10 @@ type RecordBreachRequest struct {
 type DisputeObligationRequest struct {
 	DisputedBy    string `json:"disputed_by"`
 	DisputeReason string `json:"dispute_reason"`
+	// EvidenceRefs and DisputedScope are optional on this legacy command; it opens a case through the same path as
+	// POST /v1/obligations/{id}/disputes.
+	EvidenceRefs  []string     `json:"evidence_refs,omitempty"`
+	DisputedScope DisputeScope `json:"disputed_scope,omitempty"`
 }
 
 type SupersedeObligationRequest struct {

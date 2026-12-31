@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,13 +17,17 @@ import (
 	"zoiko.io/board-resolutions-svc/internal/events"
 	"zoiko.io/board-resolutions-svc/internal/evidencereq"
 	"zoiko.io/board-resolutions-svc/internal/middleware"
+	"zoiko.io/board-resolutions-svc/internal/store"
 )
 
 type stubStore struct {
+	// VotingStore is the Q10 surface; tests that use it set a fake, others never reach it (nil panics loudly).
+	store.VotingStore
 	meetings    map[string]*domain.BoardMeeting
 	resolutions map[string]*domain.BoardResolution
 	roster      map[string]map[string]bool
 	votes       map[string][]domain.CastVoteRecord
+	snapshots   map[string][]domain.RosterSnapshot
 
 	lastMeetingFilter    domain.MeetingFilter
 	lastResolutionFilter domain.ResolutionFilter
@@ -91,7 +96,7 @@ func (s *stubStore) ListResolutions(_ context.Context, f domain.ResolutionFilter
 	return out, nil
 }
 
-func (s *stubStore) OpenVoting(_ context.Context, id string, voterPrincipalIDs []string, quorumThreshold int) (*domain.BoardResolution, error) {
+func (s *stubStore) OpenVoting(_ context.Context, id string, voterPrincipalIDs []string, quorumThreshold int, _ string) (*domain.BoardResolution, error) {
 	r, ok := s.resolutions[id]
 	if !ok {
 		return nil, domain.ErrResolutionNotFound
@@ -119,7 +124,7 @@ func (s *stubStore) OpenVoting(_ context.Context, id string, voterPrincipalIDs [
 	return r, nil
 }
 
-func (s *stubStore) CastVote(_ context.Context, id, voterPrincipalID string, vote domain.Vote, castBy string) (*domain.CastVoteRecord, error) {
+func (s *stubStore) CastVote(_ context.Context, id, voterPrincipalID string, vote domain.Vote, castBy string, _ bool) (*domain.CastVoteRecord, error) {
 	r, ok := s.resolutions[id]
 	if !ok {
 		return nil, domain.ErrResolutionNotFound
@@ -263,7 +268,7 @@ var _ EvidenceReqClient = (*stubEvidenceReq)(nil)
 // bug, which is precisely the class of bug this service had.
 func newTestRouter(s *stubStore, pub *stubPublisher, az *stubAuthz, er *stubEvidenceReq) chi.Router {
 	logger := zap.NewNop()
-	h := New(s, pub, az, er, logger)
+	h := New(s, pub, az, er, logger).WithContainmentGuard(allowGuard{})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContextMiddleware)
 	RegisterRoutes(r, h)
@@ -359,13 +364,13 @@ func openAndVote(t *testing.T, r chi.Router, resolutionID, voterID string) {
 	t.Helper()
 	wOpen := httptest.NewRecorder()
 	r.ServeHTTP(wOpen, buildRequest(http.MethodPost, "/v1/resolutions/"+resolutionID+"/open-voting",
-		domain.OpenVotingRequest{VoterPrincipalIDs: []string{voterID}, QuorumThreshold: 1}))
+		domain.OpenVotingRequest{VotingPolicyID: "pol-1", EntitlementSnapshotID: "snap-1"}))
 	if wOpen.Code != http.StatusOK {
 		t.Fatalf("setup: open-voting: expected 200, got %d — %s", wOpen.Code, wOpen.Body.String())
 	}
 	wVote := httptest.NewRecorder()
 	r.ServeHTTP(wVote, buildRequestAs(http.MethodPost, "/v1/resolutions/"+resolutionID+"/vote",
-		domain.CastVoteRequest{Vote: domain.VoteFor}, voterID, testTenant))
+		domain.CastVoteRequest{Vote: domain.VoteFor, EntitlementID: "ent-" + voterID}, voterID, testTenant))
 	if wVote.Code != http.StatusOK {
 		t.Fatalf("setup: vote: expected 200, got %d — %s", wVote.Code, wVote.Body.String())
 	}
@@ -447,14 +452,14 @@ func TestCastVote_NonRosterVoter_Returns403(t *testing.T) {
 	created := createResolution(t, r, "drafter-001")
 	wOpen := httptest.NewRecorder()
 	r.ServeHTTP(wOpen, buildRequest(http.MethodPost, "/v1/resolutions/"+created.ResolutionID+"/open-voting",
-		domain.OpenVotingRequest{VoterPrincipalIDs: []string{"director-001"}, QuorumThreshold: 1}))
+		domain.OpenVotingRequest{VotingPolicyID: "pol-1", EntitlementSnapshotID: "snap-1"}))
 	if wOpen.Code != http.StatusOK {
 		t.Fatalf("setup: open-voting: expected 200, got %d", wOpen.Code)
 	}
 
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, buildRequestAs(http.MethodPost, "/v1/resolutions/"+created.ResolutionID+"/vote",
-		domain.CastVoteRequest{Vote: domain.VoteFor}, "not-a-director", testTenant))
+		domain.CastVoteRequest{Vote: domain.VoteFor, EntitlementID: "ent-director-001"}, "not-a-director", testTenant))
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for a non-roster voter, got %d — %s", w.Code, w.Body.String())
 	}
@@ -472,15 +477,25 @@ func TestCastVote_InvalidValue_Returns400(t *testing.T) {
 	}
 }
 
-func TestOpenVoting_EmptyRoster_Returns400(t *testing.T) {
-	r, _ := newDefaultRouter()
-	created := createResolution(t, r, "drafter-001")
-
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/resolutions/"+created.ResolutionID+"/open-voting",
-		domain.OpenVotingRequest{VoterPrincipalIDs: nil, QuorumThreshold: 1}))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for an empty roster, got %d — %s", w.Code, w.Body.String())
+// Breaking change (Q10): opening voting without a voting policy fails closed with a stable code, whether the
+// request carries an empty roster, an asserted roster or nothing at all.
+func TestOpenVoting_WithoutPolicy_FailsClosed422(t *testing.T) {
+	for name, body := range map[string]domain.OpenVotingRequest{
+		"empty":        {},
+		"empty roster": {VoterPrincipalIDs: nil, QuorumThreshold: 1},
+		"asserted":     {VoterPrincipalIDs: []string{"director-001"}, QuorumThreshold: 1},
+	} {
+		s := newStubStore()
+		r := newTestRouter(s, &stubPublisher{}, &stubAuthz{}, &stubEvidenceReq{})
+		created := createResolution(t, r, "drafter-001")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/resolutions/"+created.ResolutionID+"/open-voting", body))
+		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), `"code":"voting_policy_required"`) {
+			t.Fatalf("%s: expected 422 voting_policy_required, got %d — %s", name, w.Code, w.Body.String())
+		}
+		if s.resolutions[created.ResolutionID].Status != domain.ResolutionStatusProposed {
+			t.Fatalf("%s: a refused open must leave the resolution PROPOSED", name)
+		}
 	}
 }
 
