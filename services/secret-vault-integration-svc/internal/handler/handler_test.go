@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1011,6 +1012,64 @@ func TestRotate_PolicyNotFound(t *testing.T) {
 	}
 }
 
+// A path with no stored material cannot be rotated. That is the caller's
+// state, not an outage: it used to answer 503 store_unavailable, which the
+// console showed as "could not reach its database".
+func TestRotate_NoStoredMaterial_IsAConflictNotAnOutage(t *testing.T) {
+	s := &stubStore{
+		findPolicyResult: &domain.SecretPolicy{SecretPolicyID: "11111111-0000-4000-8000-000000000001", SecretClass: "DATABASE_CREDENTIAL", SecretPath: "kv/empty"},
+		revokedByPath: []*domain.SecretLease{
+			{LeaseID: "33333333-0000-4000-8000-000000000001", SecretPath: "kv/empty"},
+		},
+	}
+	v := &stubVault{rotateErr: vault.ErrSecretMaterialNotFound}
+	pub := &stubPublisher{}
+	r := newTestRouter(s, v, pub)
+
+	body := `{"request_id":"rot-empty","rotated_by_principal_id":"admin-1"}`
+	req := authed(httptest.NewRequest(http.MethodPost, "/v1/secret-policies/11111111-0000-4000-8000-000000000001/rotate", strings.NewReader(body)))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "secret_material_not_found") {
+		t.Errorf("expected code secret_material_not_found, got %s", w.Body.String())
+	}
+	if len(s.auditEntries) != 0 {
+		t.Errorf("nothing was rotated, so no audit entry may be written; got %+v", s.auditEntries)
+	}
+	if pub.rotationCalls != 0 {
+		t.Errorf("nothing was rotated, so no rotation event may be published; got %d", pub.rotationCalls)
+	}
+}
+
+// Any other vault backend failure is the backend's fault and says so, as the
+// openapi documents, instead of blaming the database.
+func TestRotate_VaultBackendFailure_IsVaultBackendUnavailable(t *testing.T) {
+	s := &stubStore{
+		findPolicyResult: &domain.SecretPolicy{SecretPolicyID: "11111111-0000-4000-8000-000000000001", SecretClass: "DATABASE_CREDENTIAL", SecretPath: "kv/db"},
+	}
+	v := &stubVault{rotateErr: errors.New("kms unreachable")}
+	r := newTestRouter(s, v, &stubPublisher{})
+
+	body := `{"request_id":"rot-kms","rotated_by_principal_id":"admin-1"}`
+	req := authed(httptest.NewRequest(http.MethodPost, "/v1/secret-policies/11111111-0000-4000-8000-000000000001/rotate", strings.NewReader(body)))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "vault_backend_unavailable") {
+		t.Errorf("expected code vault_backend_unavailable, got %s", w.Body.String())
+	}
+	if len(s.auditEntries) != 0 {
+		t.Errorf("nothing was rotated, so no audit entry may be written; got %+v", s.auditEntries)
+	}
+}
+
 // ── ListAuditLog ─────────────────────────────────────────────────────────────
 
 func TestListAuditLog_EmptyReturnsArray(t *testing.T) {
@@ -1498,7 +1557,9 @@ func TestCreateSharedSecretException_Created(t *testing.T) {
 		exceptionCreated: true,
 	}
 	r := defaultRouter(s)
-	body := `{"secret_path":"kv/db","reason":"incident INC-42 manual remediation","evidence_reference":"ticket/INC-42","expires_at":"2027-01-01T00:00:00Z"}`
+	// A window a day from now: a fixed date here expired on 1 Jan 2027 and broke this test.
+	future := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	body := `{"secret_path":"kv/db","reason":"incident INC-42 manual remediation","evidence_reference":"ticket/INC-42","expires_at":"` + future + `"}`
 	req := authed(httptest.NewRequest(http.MethodPost, "/v1/shared-secret-exceptions", bytes.NewBufferString(body)))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
@@ -1509,7 +1570,8 @@ func TestCreateSharedSecretException_Created(t *testing.T) {
 
 func TestCreateSharedSecretException_MissingEvidence_Rejected(t *testing.T) {
 	r := defaultRouter(&stubStore{})
-	body := `{"secret_path":"kv/db","reason":"no evidence","expires_at":"2027-01-01T00:00:00Z"}`
+	future := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	body := `{"secret_path":"kv/db","reason":"no evidence","expires_at":"` + future + `"}`
 	req := authed(httptest.NewRequest(http.MethodPost, "/v1/shared-secret-exceptions", bytes.NewBufferString(body)))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)

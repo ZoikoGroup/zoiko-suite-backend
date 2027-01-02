@@ -1434,6 +1434,14 @@ func (h *Handler) Rotate(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, domain.ErrSecretPolicyNotFound):
 			writeError(w, r, http.StatusNotFound, "secret_policy_not_found", secretPolicyID)
+		case errors.Is(err, vault.ErrSecretMaterialNotFound):
+			// Nothing was ever stored for this path, so there is nothing to
+			// replace. This is the caller's state, not an outage: it used to
+			// answer 503 store_unavailable, which told operators the database
+			// was down. Nothing was rotated and no lease was revoked.
+			writeError(w, r, http.StatusConflict, "secret_material_not_found", "store a value for this path before rotating it")
+		case errors.Is(err, errVaultBackendRotate):
+			writeError(w, r, http.StatusServiceUnavailable, "vault_backend_unavailable", "")
 		default:
 			h.log.Error("Rotate: store unavailable", zap.String("correlation_id", correlationID), zap.Error(err))
 			writeError(w, r, http.StatusServiceUnavailable, "store_unavailable", "")
@@ -1459,8 +1467,16 @@ func (h *Handler) Rotate(w http.ResponseWriter, r *http.Request) {
 // rotatedByPrincipalID names the human/operator driving the rotation;
 // correlationID ties it to the caller. For sweeper-driven rotations the
 // actor is the sweeper's own system identity. The idempotency check on
+// errVaultBackendRotate marks a vault backend failure inside PerformRotation,
+// so Rotate answers 503 vault_backend_unavailable rather than store_unavailable.
+var errVaultBackendRotate = errors.New("vault backend rotate failed")
+
 // request_id is the caller's responsibility — PerformRotation is only ever
 // called after a confirmed-new rotation request id.
+//
+// Errors: vault.ErrSecretMaterialNotFound when nothing was ever stored for the
+// path, errVaultBackendRotate for any other vault backend failure, otherwise a
+// store error. In every case nothing was rotated and no lease was revoked.
 func (h *Handler) PerformRotation(ctx context.Context, secretPolicyID, rotatedByPrincipalID string, tenantScope *string, requestID, correlationID string) (string, int, time.Time, error) {
 	policy, err := h.store.FindSecretPolicyByID(ctx, secretPolicyID)
 	if err != nil {
@@ -1468,9 +1484,15 @@ func (h *Handler) PerformRotation(ctx context.Context, secretPolicyID, rotatedBy
 	}
 
 	if err := h.vault.Rotate(ctx, policy.SecretPath); err != nil {
+		if errors.Is(err, vault.ErrSecretMaterialNotFound) {
+			// No material to replace: the caller's state, not a backend fault,
+			// so it is not counted as a vault backend error.
+			h.log.Warn("PerformRotation: no material stored for path", zap.String("secret_path", policy.SecretPath))
+			return "", 0, time.Time{}, fmt.Errorf("vault rotate: %w", err)
+		}
 		h.log.Error("PerformRotation: vault backend rotate failed", zap.String("secret_path", policy.SecretPath), zap.Error(err))
 		h.metrics.VaultBackendError("rotate")
-		return "", 0, time.Time{}, fmt.Errorf("vault rotate: %w", err)
+		return "", 0, time.Time{}, fmt.Errorf("%w: %w", errVaultBackendRotate, err)
 	}
 
 	revokedLeases, err := h.store.RevokeLeasesBySecretPath(ctx, policy.SecretPath)

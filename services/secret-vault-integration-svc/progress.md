@@ -537,3 +537,24 @@ ACTIVE version's automated rotation schedule: `rotation_interval_seconds` and
 - Additive to the response; no migration. Store test
   `TestPgStore_FindApplicableVersions_CarriesTheRotationSchedule` (scheduled
   version carries both fields, unscheduled carries neither, by-path agrees).
+
+## 2027-01-02 - rotating a path with no stored value is a conflict, not an outage
+
+`POST /v1/secret-policies/{id}/rotate` on a path that never had material stored
+used to answer `503 store_unavailable`, which the console showed as "could not
+reach its database". It now answers `409 secret_material_not_found` (store a
+value first). Any other vault backend failure answers `503
+vault_backend_unavailable`, as the openapi already documented; a database
+failure stays `503 store_unavailable`.
+
+- How: `PerformRotation` passes `vault.ErrSecretMaterialNotFound` through and
+  wraps other backend errors in `errVaultBackendRotate`; the no-material case
+  is logged as a warning and not counted as a vault backend error. In every
+  failure nothing is rotated, no lease is revoked, no audit row or event is
+  written. The sweeper's error handling is unchanged.
+- Tests: `TestRotate_NoStoredMaterial_IsAConflictNotAnOutage`,
+  `TestRotate_VaultBackendFailure_IsVaultBackendUnavailable`. Also fixed two
+  shared-secret exception tests whose fixed `expires_at` (2027-01-01) had
+  become a past date.
+- Found in the console hand test: the "Needs attention" panel offers Rotate on
+  overdue secrets, and the local probe secrets hold no value.

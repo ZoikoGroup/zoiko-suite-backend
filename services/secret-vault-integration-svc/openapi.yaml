@@ -610,8 +610,20 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
+        "409":
+          description: |
+            `secret_material_not_found` - nothing was ever stored for this path,
+            so there is nothing to replace. Store a value first
+            (`PUT /v1/secret-policies/{secret_policy_id}/material`). Nothing was
+            rotated and no lease was revoked.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
         "503":
-          description: "`vault_backend_unavailable` - nothing was rotated and no lease was revoked."
+          description: |
+            `vault_backend_unavailable` (the vault backend failed) or
+            `store_unavailable` (the database failed) - nothing was rotated and
+            no lease was revoked.
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
